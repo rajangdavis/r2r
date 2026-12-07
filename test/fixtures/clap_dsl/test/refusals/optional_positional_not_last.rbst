@@ -1,0 +1,12 @@
+# expect: 4:1: positional `a` is optional, so it must be the last positional argument; make it an `option`
+cli "t", version: "0.1.0" do
+  args :P do
+    arg :a, :string, optional: true
+    arg :b, :string
+  end
+  command :hi do
+    run do
+      "hi"
+    end
+  end
+end

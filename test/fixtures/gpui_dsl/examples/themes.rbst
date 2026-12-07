@@ -1,0 +1,54 @@
+# A theme editor: adjust a design system's tokens (color pickers, font dropdowns, steppers), see components use
+# them, and save/load named themes. The current theme is stored: it is restored the next time the app starts.
+#
+# The token names and default (dark) values are Oat's (https://oat.ink, MIT, by Kailash Nadh): color pairs, a
+# spacing unit, a radius, a text size and two font families. The editor panel uses fixed colors so it stays
+# readable whatever the theme does; the preview reads every token, so it re-renders as they change.
+ui "themes" do
+  # The tag input's tags (Forms tab).
+  record :Tag, key: :id do
+    field :id, :i64
+    field :name, :string
+  end
+
+  state do
+    field :name, :string, default: "oat-dark", stored: true
+    # Whether the colors are inverted (toggle_invert); stored with them, so the checkbox matches after a restart.
+    field :inverted, :bool, default: false, stored: true
+    field :status, :string, default: "Your last theme is restored at start. Type a name and press Enter to save it; pick a saved one to load it."
+
+    # The preview's own state: which tab is shown, and the interactive components' values. Not stored.
+    field :tab, :i64, default: 0
+    field :wifi, :bool, default: true
+    field :notifications, :bool, default: false
+    field :open_section, :i64, default: 1
+    field :page, :i64, default: 2
+    field :nav_item, :i64, default: 0
+    field :next_tag, :i64, default: 4
+    field :size_choice, :string, default: "Medium"
+    field :dialog_open, :bool, default: false
+    field :toast, :string, default: ""
+    field :picked_file, :string, default: "No file chosen"
+    field :agree, :bool, default: false
+    field :newsletter, :bool, default: true
+    field :plan, :string, default: "Pro"
+    field :notes, :string, default: ""
+    field :volume, :i64, default: 60
+    # The Motion tab.
+    field :progress, :i64, default: 30
+    field :moved, :bool, default: false
+    field :color_step, :i64, default: 0
+    field :grown, :bool, default: false
+    field :show_card, :bool, default: false
+    list :tags, of: :Tag
+  end
+
+  # The rest of the app is in examples/themes/: each `require_relative` splices that file's calls in here.
+  require_relative "themes/tokens"
+  require_relative "themes/actions"
+  require_relative "themes/editor"
+  require_relative "themes/preview"
+  require_relative "themes/tabs/*"
+
+  window :Editor, title: "Themes", width: 1100, height: 760
+end

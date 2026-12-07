@@ -1,0 +1,8 @@
+# expect: 5:7: body must return a string, got Integer; end it in the string to print (use .to_s)
+cli "t", version: "0.1.0" do
+  command :hi do
+    run do
+      1 + 2
+    end
+  end
+end

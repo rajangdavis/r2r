@@ -1,0 +1,87 @@
+# Part of examples/themes.rbst (required from its `ui` block): the Navigation tab.
+
+fragment dsl: :ui do
+  # Breadcrumb, Pagination, Sidebar (and the Tabs above).
+  view :NavPage do
+    column gap: @space * 8, pb: @space * 8 do
+      row :items_center, gap: @space * 2, text_size: @text_size * 7 / 8 do
+        text "Home", color: :muted_foreground, hover: { color: :foreground }
+        text "›", color: :muted_foreground
+        text "Library", color: :muted_foreground, hover: { color: :foreground }
+        text "›", color: :muted_foreground
+        text "Data", color: :foreground, weight: :medium
+      end
+
+      column gap: @space * 2 do
+        row :items_center, gap: :space do
+          button "‹", :border_1, on_click: :prev_page, px: @space * 3, py: @space * 2, rounded: :radius,
+                      text_size: @text_size * 7 / 8, color: :foreground, border_color: :border, hover: { bg: :accent }
+          button "1", :border_1, on_click: [:go_page, 1], px: @space * 3, py: @space * 2, rounded: :radius,
+                      text_size: @text_size * 7 / 8, weight: :medium, bg: (@page == 1 ? @primary : @background),
+                      color: (@page == 1 ? @primary_foreground : @foreground), border_color: (@page == 1 ? @primary : @border)
+          button "2", :border_1, on_click: [:go_page, 2], px: @space * 3, py: @space * 2, rounded: :radius,
+                      text_size: @text_size * 7 / 8, weight: :medium, bg: (@page == 2 ? @primary : @background),
+                      color: (@page == 2 ? @primary_foreground : @foreground), border_color: (@page == 2 ? @primary : @border)
+          button "3", :border_1, on_click: [:go_page, 3], px: @space * 3, py: @space * 2, rounded: :radius,
+                      text_size: @text_size * 7 / 8, weight: :medium, bg: (@page == 3 ? @primary : @background),
+                      color: (@page == 3 ? @primary_foreground : @foreground), border_color: (@page == 3 ? @primary : @border)
+          button "4", :border_1, on_click: [:go_page, 4], px: @space * 3, py: @space * 2, rounded: :radius,
+                      text_size: @text_size * 7 / 8, weight: :medium, bg: (@page == 4 ? @primary : @background),
+                      color: (@page == 4 ? @primary_foreground : @foreground), border_color: (@page == 4 ? @primary : @border)
+          button "5", :border_1, on_click: [:go_page, 5], px: @space * 3, py: @space * 2, rounded: :radius,
+                      text_size: @text_size * 7 / 8, weight: :medium, bg: (@page == 5 ? @primary : @background),
+                      color: (@page == 5 ? @primary_foreground : @foreground), border_color: (@page == 5 ? @primary : @border)
+          button "›", :border_1, on_click: :next_page, px: @space * 3, py: @space * 2, rounded: :radius,
+                      text_size: @text_size * 7 / 8, color: :foreground, border_color: :border, hover: { bg: :accent }
+        end
+        text "Page #{@page} of 5", text_size: @text_size * 3 / 4, color: :muted_foreground
+      end
+
+      row :border_1, :overflow_hidden, w: :full, max_w: 560, min_h: 240, rounded: :radius, border_color: :border do
+        column :flex_none, w: 200, px: @space * 2, py: @space * 3, gap: :space, bg: :background, border_r: 1, border_color: :border,
+                       text_size: @text_size * 7 / 8 do
+          row on_click: [:pick_nav, 0], px: @space * 3, py: :space, rounded: :radius,
+              bg: (@nav_item == 0 ? @accent : @background), hover: { bg: :accent } do
+            text "Inbox"
+          end
+          row on_click: [:pick_nav, 1], px: @space * 3, py: :space, rounded: :radius,
+              bg: (@nav_item == 1 ? @accent : @background), hover: { bg: :accent } do
+            text "Drafts"
+          end
+          row on_click: [:pick_nav, 2], px: @space * 3, py: :space, rounded: :radius,
+              bg: (@nav_item == 2 ? @accent : @background), hover: { bg: :accent } do
+            text "Sent"
+          end
+          row on_click: [:pick_nav, 3], px: @space * 3, py: :space, rounded: :radius,
+              bg: (@nav_item == 3 ? @accent : @background), hover: { bg: :accent } do
+            text "Archive"
+          end
+        end
+        column :flex_1, min_w: 0, p: @space * 6, gap: @space * 2 do
+          text (@nav_item == 0 ? "Inbox" : (@nav_item == 1 ? "Drafts" : (@nav_item == 2 ? "Sent" : "Archive"))),
+               text_size: @text_size * 9 / 8, weight: :semibold
+          if @nav_item == 0
+            text "3 unread", text_size: @text_size * 3 / 4, color: :muted_foreground
+            text "Ada: Review the new tokens", text_size: @text_size * 7 / 8
+            text "Grace: Ship notes for 0.2", text_size: @text_size * 7 / 8
+            text "Linus: Lunch on Friday?", text_size: @text_size * 7 / 8
+          end
+          if @nav_item == 1
+            text "2 drafts, saved a moment ago", text_size: @text_size * 3 / 4, color: :muted_foreground
+            text "Re: Theme review (unfinished)", text_size: @text_size * 7 / 8
+            text "Release announcement", text_size: @text_size * 7 / 8
+          end
+          if @nav_item == 2
+            text "Sent this week", text_size: @text_size * 3 / 4, color: :muted_foreground
+            text "To Ada: New color pairs", text_size: @text_size * 7 / 8
+            text "To Grace: Changelog draft", text_size: @text_size * 7 / 8
+          end
+          if @nav_item == 3
+            text "Nothing archived yet. Archived threads land here.", text_size: @text_size * 7 / 8,
+                                                                      color: :muted_foreground
+          end
+        end
+      end
+    end
+  end
+end

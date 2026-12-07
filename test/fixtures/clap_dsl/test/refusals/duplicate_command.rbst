@@ -1,0 +1,13 @@
+# expect: 8:3: duplicate command `hi`
+cli "t", version: "0.1.0" do
+  command :hi do
+    run do
+      "hi"
+    end
+  end
+  command :hi do
+    run do
+      "hi"
+    end
+  end
+end

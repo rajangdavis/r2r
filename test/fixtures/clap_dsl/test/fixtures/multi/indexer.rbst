@@ -1,0 +1,27 @@
+# typed: true
+mcp "indexer", version: "0.1.0" do
+  setting :index_port, env: "INDEXER_PORT", default: 18422, type: :i64
+
+  params :DoubleParams do
+    field :n, :i32
+  end
+
+  params :AddParams do
+    field :a, :i32
+    field :b, :i32
+  end
+
+  tool :add, params: :AddParams, description: "Add two integers and 100" do
+    body do |a, b|
+      (a + b + 100).to_s
+    end
+  end
+
+  tool :double, params: :DoubleParams, description: "Double an integer" do
+    body do |n|
+      (n + n).to_s
+    end
+  end
+
+  transport :http, port: setting(:index_port)
+end

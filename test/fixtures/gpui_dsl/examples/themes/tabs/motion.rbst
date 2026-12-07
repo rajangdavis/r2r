@@ -1,0 +1,91 @@
+# Part of examples/themes.rbst (required from its `ui` block): the Motion tab.
+
+fragment dsl: :ui do
+  # Motion: `transition:` moves a style to its new value instead of jumping (any size, spacing or color whose value
+  # is an expression); `appear:`, `pulse:` and `spinner` are the one-shot and looping kinds.
+  view :MotionPage do
+    column gap: @space * 8, pb: @space * 8 do
+      column gap: @space * 3 do
+        text "Transitions", text_size: @text_size * 3 / 2, weight: :semibold
+        text "Each control changes a value; the styles that read it move there over `transition:` milliseconds. " \
+             "Change it again mid-way and it turns around from where it is.", color: :muted_foreground,
+                                                                                  text_size: @text_size * 7 / 8
+        row :items_center, gap: @space * 3 do
+          button "-10", on_click: :progress_less, px: @space * 3, py: @space * 2, rounded: :radius, bg: :secondary,
+                        color: :secondary_foreground, hover: { bg: :accent }
+          div w: 320, h: 8, rounded: :full, bg: :muted do
+            div h: 8, rounded: :full, bg: :primary, w: @progress * 32 / 10, transition: 400
+          end
+          button "+10", on_click: :progress_more, px: @space * 3, py: @space * 2, rounded: :radius, bg: :secondary,
+                        color: :secondary_foreground, hover: { bg: :accent }
+          text "#{@progress}%", text_size: @text_size * 7 / 8, color: :muted_foreground
+        end
+      end
+
+      column gap: @space * 3 do
+        row :items_center, gap: @space * 3 do
+          text "Easing", weight: :semibold
+          button (@moved ? "Back" : "Run"), on_click: :toggle_moved, px: @space * 3, py: @space * 2, rounded: :radius,
+                                            bg: :primary, color: :primary_foreground
+        end
+        row :items_center, gap: @space * 3 do
+          text "linear", w: 96, text_size: @text_size * 7 / 8, color: :muted_foreground
+          div h: 16, w: (@moved ? 240 : 0), transition: { ms: 800, ease: :linear }
+          div w: 16, h: 16, rounded: :full, bg: :primary
+        end
+        row :items_center, gap: @space * 3 do
+          text "ease_in", w: 96, text_size: @text_size * 7 / 8, color: :muted_foreground
+          div h: 16, w: (@moved ? 240 : 0), transition: { ms: 800, ease: :ease_in }
+          div w: 16, h: 16, rounded: :full, bg: :primary
+        end
+        row :items_center, gap: @space * 3 do
+          text "ease_out", w: 96, text_size: @text_size * 7 / 8, color: :muted_foreground
+          div h: 16, w: (@moved ? 240 : 0), transition: { ms: 800, ease: :ease_out }
+          div w: 16, h: 16, rounded: :full, bg: :primary
+        end
+        row :items_center, gap: @space * 3 do
+          text "ease_in_out", w: 96, text_size: @text_size * 7 / 8, color: :muted_foreground
+          div h: 16, w: (@moved ? 240 : 0), transition: { ms: 800, ease: :ease_in_out }
+          div w: 16, h: 16, rounded: :full, bg: :primary
+        end
+      end
+
+      column gap: @space * 3 do
+        text "Color and size", weight: :semibold
+        row :items_center, gap: @space * 3 do
+          row :items_center, :justify_center, on_click: :next_color, w: (@grown ? 240 : 140), h: (@grown ? 120 : 72),
+                                                rounded: (@grown ? 24 : 4), color: :primary_foreground,
+                                                bg: (@color_step == 0 ? @primary : (@color_step == 1 ? @success : @danger)),
+                                                transition: 500 do
+            text "Click to recolor", text_size: @text_size * 7 / 8, weight: :medium
+          end
+          button (@grown ? "Shrink" : "Grow"), on_click: :toggle_grown, px: @space * 3, py: @space * 2, rounded: :radius,
+                                               bg: :secondary, color: :secondary_foreground, hover: { bg: :accent }
+        end
+      end
+
+      column gap: @space * 3 do
+        row :items_center, gap: @space * 3 do
+          text "Entrances and loops", weight: :semibold
+          button (@show_card ? "Hide card" : "Show card"), on_click: :toggle_card, px: @space * 3, py: @space * 2,
+                                                           rounded: :radius, bg: :secondary,
+                                                           color: :secondary_foreground, hover: { bg: :accent }
+        end
+        if @show_card
+          column gap: @space * 2, p: @space * 6, w: 360, rounded: :radius, border: 1, border_color: :border, bg: :card,
+                 appear: true do
+            text "appear: true", weight: :semibold
+            text "Fades in and rises when it first shows.", color: :muted_foreground, text_size: @text_size * 7 / 8
+          end
+        end
+        row :items_center, gap: @space * 6 do
+          spinner size: 24, color: :primary, track: :muted
+          column gap: @space * 2, w: 240, pulse: true do
+            div h: 12, rounded: :radius, bg: :muted
+            div h: 12, w: 160, rounded: :radius, bg: :muted
+          end
+        end
+      end
+    end
+  end
+end

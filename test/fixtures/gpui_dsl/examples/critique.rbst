@@ -1,0 +1,122 @@
+# The benchmarks of "A critique of GPUI" (blog.zortax.de/posts/a-critique-of-gpui) at the article's scale, so
+# gpui_dsl's numbers can stand beside its own: 3,000 live rows (no `virtual:`, so every row is a view gpui keeps and
+# lays out each frame, as the article's rows were) and 60 panels that each read their own state and one shared field.
+# The article's figures, from hand-written GPUI with a cached view per row: one label 8.4 ms, and a hover or an
+# equal-value write about the same (0.9 us with a hand-written guard); about 3 ms more per 1,000 live rows.
+#
+#   ruby -Ilib exe/gpui_dsl bench examples/critique.rbst   (on an idle machine: a busy one inflates the times)
+ui "critique" do
+  record :Item, key: :id do
+    field :id, :i64
+    field :n, :i64
+  end
+
+  record :Panel, key: :id do
+    field :id, :i64
+    field :value, :i64
+  end
+
+  state do
+    list :items, of: :Item
+    list :panels, of: :Panel
+    field :shared, :i64
+  end
+
+  init do
+    (1..3000).each do |i|
+      @items << Item.new(id: i, n: 0)
+    end
+    (1..60).each do |i|
+      @panels << Panel.new(id: i, value: 0)
+    end
+  end
+
+  # One row's label changes (its count goes up, so every run is a real change).
+  action :bump, id: :i64 do
+    @items[id].n = @items[id].n + 1
+  end
+
+  # A write of the value already there.
+  action :set_n, id: :i64, n: :i64 do
+    @items[id].n = n
+  end
+
+  action :bump_all do
+    @items.each do |i|
+      @items[i.id].n = i.n + 1
+    end
+  end
+
+  # The 60-panel cases: one panel's own state, or the field every panel reads.
+  action :bump_panel, id: :i64 do
+    @panels[id].value = @panels[id].value + 1
+  end
+
+  action :bump_shared do
+    @shared = @shared + 1
+  end
+
+  view :Main do
+    row :size_full, bg: 0x1e1e2e, color: 0xcdd6f4 do
+      item_list
+      row :flex_1, :flex_wrap, gap: 1, p: 2 do
+        @panels.each do |p|
+          panel_box p
+        end
+      end
+    end
+  end
+
+  # Every row live: a plain `each`, in a scrolling column. The rows sit in a view of their own, of a fixed size so gpui
+  # can cache it: a change outside the list (a panel) re-renders Main but reuses the list whole, instead of walking its
+  # 3,000 rows (each frame they cost ~20 ms when Main held them directly).
+  view :ItemList do
+    column :flex_none, w: 300, h: 800, scroll: :y do
+      @items.each do |i|
+        item_row i
+      end
+    end
+  end
+
+  view :ItemRow, row: :items do |item|
+    row :w_full, :items_center, h: 24, px: 2, hover: { bg: 0x313244 } do
+      text "Row #{item.id}: #{item.n}"
+    end
+  end
+
+  view :PanelBox, row: :panels do |panel|
+    column w: 128, h: 56, p: 1, border: 1, border_color: 0x45475a do
+      text "Panel #{panel.id}"
+      text "#{panel.value} / #{@shared}"
+    end
+  end
+
+  # The article's cases. Row 1 is the top row, under the mouse at (150, 12); row 2 is never changed before
+  # equal_write writes its 0 again.
+  bench :one_label do
+    bump 1
+  end
+
+  bench :equal_write do
+    set_n 2, 0
+  end
+
+  bench :hover do
+    hover 150, 12
+  end
+
+  bench :every_row, times: 10 do
+    bump_all
+  end
+
+  # 60 panels: one changes its own state (one panel should render), or the field all 60 read changes (all 60).
+  bench :one_panel do
+    bump_panel 7
+  end
+
+  bench :shared_field do
+    bump_shared
+  end
+
+  window :Main, title: "Critique", width: 1200, height: 800
+end

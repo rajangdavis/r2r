@@ -1,0 +1,121 @@
+# frozen_string_literal: true
+
+tui "counter", backend: :buffer do
+  theme do
+    color :accent, 0x89b4fa
+    color :muted, 0x6c7086
+    color :danger, 0xf38ba8
+  end
+
+  state do
+    field :count, :i64, default: 0
+    field :focus, :string, default: "main"
+    field :ticks, :i64, default: 0
+    derive :doubled, :i64 do
+      @count * 2
+    end
+  end
+
+  on_start do
+    @count = 0
+  end
+
+  on_tick every: 500 do
+    @ticks = @ticks + 1
+  end
+
+  action :inc do
+    @count = @count + 1
+  end
+
+  action :dec do
+    @count = @count - 1
+  end
+
+  action :ask_reset do
+    @focus = "confirm"
+  end
+
+  action :confirm_reset do
+    @count = 0
+    @focus = "main"
+  end
+
+  action :cancel_modal do
+    @focus = "main"
+  end
+
+  action :quit do
+    quit!
+  end
+
+  key "ctrl-c", :quit, always: true
+  key "+", :inc
+  key "-", :dec
+  key "r", :ask_reset
+  key "q", :quit
+
+  keys in: :confirm, modal: true do
+    key "y", :confirm_reset
+    key "esc", :cancel_modal
+  end
+
+  view :Main do
+    vstack do
+      pane title: "Counter", borders: :all, border_color: :accent, len: 5 do
+        hstack do
+          text "Count: #{@count}", bold: true, fg: :accent, len: 16
+          spacer fill: 1
+          text "Doubled: #{@doubled}", fg: :cyan, len: 16
+        end
+        text "Ticks: #{@ticks}", fg: :muted, len: 1
+      end
+      spacer fill: 1
+      text "[+] inc  [-] dec  [r] reset  [q] quit", fg: :muted, len: 1
+    end
+
+    if @focus == "confirm"
+      popup width_pct: 60, height_pct: 50, title: "Confirm", border_color: :danger do
+        text "Reset counter?", bold: true, fg: :danger, len: 1
+        spacer fill: 1
+        text "[y] Yes   [esc] Cancel", fg: :muted, len: 1
+      end
+    end
+  end
+
+  law :increment_and_derive do
+    press("+")
+    @count == 1 && @doubled == 2
+  end
+
+  law :modal_traps_non_modal_keys do
+    press("+")
+    press("r")
+    press("+")
+    press("q")
+    trapped = @focus == "confirm" && @count == 1 && !quit?
+    press("y")
+    trapped && @focus == "main" && @count == 0
+  end
+
+  law :always_ctrl_c_escapes_modal do
+    press("r")
+    press("ctrl-c")
+    @focus == "confirm" && quit?
+  end
+
+  law :tick_advances_counter do
+    tick
+    tick
+    @ticks == 2
+  end
+
+  law :headless_screen_renders_count_and_popup do
+    press("+")
+    render(50, 12)
+    base_ok = screen.contains?("Count: 1") && screen.contains?("Doubled: 2") && screen.at(0, 0) == "┌"
+    press("r")
+    render(50, 12)
+    base_ok && screen.contains?("Reset counter?")
+  end
+end

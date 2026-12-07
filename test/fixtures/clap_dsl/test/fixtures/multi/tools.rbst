@@ -1,0 +1,12 @@
+# typed: true
+cli "tools", version: "0.1.0", about: "Tools" do
+  args :Word do
+    arg :word, :string, help: "the word to shout"
+  end
+
+  command :shout, args: :Word, about: "Shout a word" do
+    run do |word|
+      "#{word}!"
+    end
+  end
+end

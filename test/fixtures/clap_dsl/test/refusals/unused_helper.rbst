@@ -1,0 +1,11 @@
+# expect: 3:1: helper `twice` is never used; call it from a command or a law, or remove it
+cli "t", version: "0.1.0" do
+  helper :twice, args: %i[i64], returns: :i64 do |n|
+    n * 2
+  end
+  command :hi do
+    run do
+      "hi"
+    end
+  end
+end

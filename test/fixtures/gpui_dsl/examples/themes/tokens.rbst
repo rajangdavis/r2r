@@ -1,0 +1,31 @@
+# Part of examples/themes.rbst (required from its `ui` block): the design tokens.
+
+fragment dsl: :ui do
+  # The design tokens (Oat's names and dark defaults). The preview names them by symbol, `bg: :card`, and
+  # reads them as fields, `@space * 4`, where it computes; the editor binds and sets them like any field.
+  theme stored: true do
+    color :background, 0x09090b
+    color :foreground, 0xe5e5e5
+    color :card, 0x18181b
+    color :primary, 0xe5e5e5
+    color :primary_foreground, 0x18181b
+    color :secondary, 0x27272a
+    color :secondary_foreground, 0xfafafa
+    color :muted_foreground, 0xa1a1aa
+    color :danger, 0xf4807b
+    color :success, 0x6cc070
+    color :warning, 0xf0a030
+    color :border, 0x303036
+    color :muted, 0x27272a
+    color :accent, 0x27272a
+    color :input, 0x3f3f46
+    color :ring, 0xa1a1aa
+    color :danger_foreground, 0x18181b
+
+    font :font_sans, ".SystemUIFont"
+    font :font_mono, "Menlo"
+    size :text_size, 16
+    size :space, 4
+    size :radius, 4
+  end
+end

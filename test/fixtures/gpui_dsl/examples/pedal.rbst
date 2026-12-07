@@ -1,0 +1,228 @@
+# A guitar pedal's controls: three knobs, each sending a MIDI control change (CC) when it turns. A deliberately
+# plain model to build on: one field per knob, an action per knob that notes the CC message it would send, and the
+# values shown as the bytes of a sysex message (the real app keeps its state as those bytes).
+#
+# An expression pedal (the slider; not part of the sysex) sweeps gain and tone between two bounds each, kept in the
+# sysex: heel and toe. The bounds do not move with the expression; the knobs show where the sweep is,
+# heel + (toe - heel) * expression / 127, and turn with it. Turning a knob sets its heel with the expression in the
+# lower half (0-63) and its toe in the upper half (64-127), as macrocosm_v2's slider-knob.js does (which divides by
+# 128 instead, so it never quite reaches the toe).
+#
+# The knob is the app's own component (examples/pedal/knob.rbst), written in the DSL: press or drag across it.
+ui "pedal" do
+  require_relative "pedal/knob"
+  # Hex.byte(n): a byte as two hex digits (examples/bindings/hex.rb), for the sysex and the CC messages.
+  use_bindings :hex
+  # Midi.send_cc(port, channel, cc, value) and Midi.send_sysex(port, hex), sent when the action returns, and
+  # Midi.connect(port, then: :action), which hands the action whether the port opened, and Midi.outputs, the ports a
+  # dropdown lists (examples/bindings/midi.rb).
+  use_bindings :midi
+
+  # The look: the theme builder's tokens (examples/themes/tokens.rbst), those this page uses, with its own colors
+  # as defaults. At start it loads the builder's saved "test" theme, so restyling that in the builder restyles the
+  # pedal on its next launch; without the file it keeps these.
+  theme do
+    color :background, 0x2b2b2b
+    color :foreground, 0xf2f2f2
+    color :primary, 0x000000
+    color :primary_foreground, 0xffffff
+    color :muted, 0x555555
+    color :muted_foreground, 0xa1a1aa
+    font :font_sans, ".SystemUIFont"
+    font :font_mono, "Menlo"
+  end
+
+  init do
+    load(data_path("themes/test.json", app: "themes"))
+    # The port this app last used (a stored field), opened at start.
+    if @port != ""
+      Midi.connect(@port, then: :set_connected)
+    end
+  end
+
+  state do
+    field :gain_heel, :i64, default: 64
+    field :gain_toe, :i64, default: 110
+    field :tone_heel, :i64, default: 40
+    field :tone_toe, :i64, default: 90
+    field :level, :i64, default: 100
+    field :expression, :i64, default: 0
+    # The gain and tone in effect: heel at expression 0, toe at 127, a straight line between.
+    derive :gain, :i64 do
+      @gain_heel + (@gain_toe - @gain_heel) * @expression / 127
+    end
+    derive :tone, :i64 do
+      @tone_heel + (@tone_toe - @tone_heel) * @expression / 127
+    end
+    # The sysex: what is stored, never the sweep. F0, a made-up header, the gain and tone heels, the level, the gain
+    # and tone toes, F7. The expression is not in it, and moving it changes nothing here.
+    derive :sysex, :string do
+      "F0 00 20 6B #{Hex.byte(@gain_heel)} #{Hex.byte(@tone_heel)} #{Hex.byte(@level)} #{Hex.byte(@gain_toe)} #{Hex.byte(@tone_toe)} F7"
+    end
+    field :last, :string, default: "Turn a knob: press or drag across it"
+    # The MIDI output the knobs send to, by name (remembered between launches), and whether it is open.
+    field :port, :string, default: "", stored: true
+    field :connected, :bool, default: false
+    derive :midi_status, :string do
+      @port == "" ? "No MIDI output yet: pick one" : (@connected ? "Sending to #{@port}" : "No MIDI output named #{@port}")
+    end
+  end
+
+  action :connect_to, name: :string do
+    @port = name
+    @connected = false
+    Midi.connect(name, then: :set_connected)
+  end
+
+  # What Midi.connect answered.
+  action :set_connected, ok: :bool do
+    @connected = ok
+  end
+
+  # The whole sysex message, as the pedal stores it.
+  action :send_sysex do
+    Midi.send_sysex(@port, @sysex)
+  end
+
+  # A knob emits its new value; each action stores it and notes the MIDI message (CC number, value).
+  # The heel with the expression in the lower half, the toe in the upper half; the CC is sent either way.
+  action :set_gain, v: :i64 do
+    if @expression <= 63
+      @gain_heel = v
+    else
+      @gain_toe = v
+    end
+    @last = "CC 14 = #{v}: B0 0E #{Hex.byte(v)}"
+    Midi.send_cc(@port, 1, 14, v)
+  end
+
+  action :set_tone, v: :i64 do
+    if @expression <= 63
+      @tone_heel = v
+    else
+      @tone_toe = v
+    end
+    @last = "CC 15 = #{v}: B0 0F #{Hex.byte(v)}"
+    Midi.send_cc(@port, 1, 15, v)
+  end
+
+  # The expression pedal: not sent in the sysex; the knobs it moves are.
+  action :set_expression, v: :i64 do
+    @expression = v
+    Midi.send_cc(@port, 1, 4, v)
+  end
+
+  action :set_level, v: :i64 do
+    @level = v
+    @last = "CC 16 = #{v}: B0 10 #{Hex.byte(v)}"
+    Midi.send_cc(@port, 1, 16, v)
+  end
+
+  view :Pedal do
+    column :size_full, :items_center, gap: 6, p: 6, bg: :background, color: :foreground, font: :font_sans do
+      text "MACRO", text_size: :xl, weight: :bold
+      row gap: 6 do
+        knob value: @gain, label: "Gain", test_id: :gain, on_change: :set_gain, show_slider: false,
+             disc: @primary, pointer: @primary_foreground, muted: @muted_foreground
+        knob value: @tone, label: "Tone", test_id: :tone, on_change: :set_tone, show_slider: false,
+             disc: @primary, pointer: @primary_foreground, muted: @muted_foreground
+        knob value: @level, label: "Level", inverted: true, test_id: :level, on_change: :set_level, show_slider: false,
+             disc: @primary, pointer: @primary_foreground, muted: @muted_foreground
+      end
+      column :items_center, gap: 3, w: 320 do
+        text "Expression #{@expression} (heel 0, toe 127)", text_size: :sm
+        slider value: @expression, min: 0, max: 127, track: @muted, thumb: @foreground, test_id: :expression,
+               on_change: :set_expression, w: 320
+        text "Gain heel #{@gain_heel}, toe #{@gain_toe}", text_size: :xs, color: :muted_foreground
+        text "Tone heel #{@tone_heel}, toe #{@tone_toe}", text_size: :xs, color: :muted_foreground
+      end
+      text @last, text_size: :sm, color: :muted_foreground
+      text @sysex, font: :font_mono, text_size: :sm
+      row :items_center, gap: 2 do
+        # The MIDI outputs there are when it opens; picking one opens it.
+        select bind: :port, options: Midi.outputs, on_change: :connect_to, w: 220, px: 2, rounded: :sm, bg: :muted
+        button "Send sysex", on_click: :send_sysex, px: 2, rounded: :sm, bg: :muted
+      end
+      text @midi_status, text_size: :sm, color: :muted_foreground
+    end
+  end
+
+  # Window laws: the app in a headless window, driven with the mouse (`gpui_dsl test`). A knob, once pressed, has the
+  # drag: past either end of its slider it holds at max or min, and the knobs it passes over do not turn.
+  law :a_knob_dragged_past_its_end_holds_at_max, window: true do
+    press :gain
+    move_to 2000, 160
+    release
+    @gain == 127 && @tone == 40 && @level == 100
+  end
+
+  law :a_knob_dragged_past_its_start_holds_at_min, window: true do
+    press :level
+    move_to -2000, 160
+    release
+    @level == 0 && @gain == 64 && @tone == 40
+  end
+
+  law :dragging_over_other_knobs_turns_only_the_pressed_one, window: true do
+    press :gain
+    move_to 240, 100
+    move_to 440, 100
+    release
+    @tone == 40 && @level == 100
+  end
+
+  # The expression sweep, on the state: the knobs read heel at 0 and toe at 127.
+  law :a_turn_sets_heel_in_the_lower_half_and_toe_in_the_upper do
+    set_expression 63
+    set_gain 20
+    set_expression 64
+    set_gain 100
+    @gain_heel == 20 && @gain_toe == 100
+  end
+
+  law :the_sysex_does_not_change_with_the_expression do
+    before = @sysex
+    set_expression 127
+    set_expression 40
+    @sysex == before
+  end
+
+  # What turning sends: a control change on channel 1 to the chosen port, the knob's CC with the value it turned to.
+  law :turning_gain_sends_cc_14_with_its_value do
+    connect_to "Macrocosm"
+    set_gain 72
+    sent?(Midi.send_cc("Macrocosm", 1, 14, 72))
+  end
+
+  # Choosing a port asks to open it, and the status follows the answer.
+  law :choosing_a_port_opens_it_and_shows_whether_it_did do
+    connect_to "Macrocosm"
+    asked = sent?(Midi.connect("Macrocosm", then: :set_connected))
+    missing = @midi_status == "No MIDI output named Macrocosm"
+    set_connected true
+    asked && missing && @midi_status == "Sending to Macrocosm"
+  end
+
+  law :send_sysex_sends_the_stored_message do
+    connect_to "Macrocosm"
+    send_sysex
+    sent?(Midi.send_sysex("Macrocosm", @sysex))
+  end
+
+  law :the_bounds_do_not_move_with_the_expression do
+    set_expression 127
+    set_expression 30
+    set_expression 0
+    @gain_heel == 64 && @gain_toe == 110 && @gain == 64
+  end
+
+  # Dragging the expression slider turns the gain and tone knobs.
+  law :the_expression_slider_turns_the_knobs, window: true do
+    press :expression
+    move_to 2000, 250
+    release
+    @expression == 127 && @gain == 110 && @tone == 90
+  end
+
+  window :Pedal, title: "Pedal", width: 480, height: 600
+end

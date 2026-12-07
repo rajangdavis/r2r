@@ -1,0 +1,115 @@
+# typed: true
+# Seal Beach Door-1 Pilot Demo: Leisure World CDBG Bathroom Accessibility Grant
+# Eligibility & Medical-Need Priority Pre-Screener (2025-2026 HUD 80% AMI Rules).
+#
+# Built as a glass-box, zero-network, zero-escape native CLI:
+# - set :rust, :none    -> zero hand-written Rust / FFI escape hatches
+# - set :fips, :strict  -> runtime-scoped Cargo.lock & source FIPS 140-3 audit
+# - set :pqc, :strict   -> CNSA 2.0 post-quantum crypto policy gate
+# - 6 non-vacuous laws  -> verified via proptest + companion Kani symbolic proofs
+cli "sb_cdbg_verify", version: "0.1.0", about: "Seal Beach Leisure World CDBG eligibility & priority verifier (offline, zero-network)" do
+  set :rust, :none
+  set :fips, :strict
+  set :pqc, :strict
+
+  args :IncomePair do
+    arg :annual_income, :i64, help: "gross annual household income (USD)", min: 0, max: 1_000_000
+    arg :total_assets, :i64, help: "total household countable assets (USD)", min: 0, max: 5_000_000
+  end
+
+  args :Applicant do
+    arg :age, :i64, help: "applicant age in years", min: 0, max: 120
+    arg :household_size, :i64, help: "household size (1..4)", min: 1, max: 4
+    arg :annual_income, :i64, help: "gross annual household income (USD)", min: 0, max: 1_000_000
+    arg :total_assets, :i64, help: "total household countable assets (USD)", min: 0, max: 5_000_000
+    option :mobility_score, :i64, short: "m", help: "physician mobility/fall-risk score (0..3)", default: 1, min: 0, max: 3
+    flag :owns_lw_unit, short: "o", help: "applicant owns and resides in a Leisure World Seal Beach unit"
+    flag :doctor_form, short: "d", help: "licensed physician Doctor's Analysis Form submitted"
+  end
+
+  # 2025/2026 Orange County HUD 80% Area Median Income limits (Seal Beach CDBG application).
+  helper :hud_income_limit, args: %i[i64], returns: :i64 do |size|
+    if size == 1
+      94_750
+    elsif size == 2
+      108_300
+    elsif size == 3
+      121_850
+    else
+      135_350
+    end
+  end
+
+  # Seal Beach CDBG worksheet Line 3: Line 1 (annual income) + Line 2 (2% of total assets).
+  # Integer floor division avoids floating-point rounding drift across CPUs.
+  helper :effective_income, args: %i[i64 i64], returns: :i64 do |annual_income, total_assets|
+    annual_income + ((total_assets * 2) / 100)
+  end
+
+  # Program eligibility: age >= 55, Leisure World homeowner-resident, and effective income <= HUD 80% AMI.
+  helper :is_eligible, args: %i[i64 bool i64 i64 i64], returns: :bool do |age, owns_lw_unit, size, annual_income, total_assets|
+    age >= 55 && owns_lw_unit && effective_income(annual_income, total_assets) <= hud_income_limit(size)
+  end
+
+  # Fair medical-need prioritization (per City of Seal Beach CDBG Program Step 3).
+  helper :priority_tier, args: %i[bool bool i64 i64], returns: :string do |eligible, doctor_form, mobility_score, age|
+    if !eligible
+      "INELIGIBLE"
+    elsif !doctor_form
+      "PENDING_DOCTOR_FORM"
+    elsif mobility_score >= 3 || (mobility_score >= 2 && age >= 80)
+      "PRIORITY_1_URGENT"
+    elsif mobility_score >= 2
+      "PRIORITY_2_HIGH"
+    else
+      "PRIORITY_3_STANDARD"
+    end
+  end
+
+  command :check, args: :Applicant, about: "Evaluate Seal Beach CDBG eligibility and priority tier" do
+    run do |age, household_size, annual_income, total_assets, mobility_score, owns_lw_unit, doctor_form|
+      eff = effective_income(annual_income, total_assets)
+      lim = hud_income_limit(household_size)
+      ok = is_eligible(age, owns_lw_unit, household_size, annual_income, total_assets)
+      tier = priority_tier(ok, doctor_form, mobility_score, age)
+      "eligible=#{ok} tier=#{tier} effective_income=#{eff} hud_limit=#{lim}"
+    end
+  end
+
+  command :about, about: "Print offline program & audit summary" do
+    run do
+      "sb_cdbg_verify: offline Seal Beach Leisure World CDBG verifier (0 network calls, pure DSL, FIPS+PQC strict)"
+    end
+  end
+
+  # --- Non-vacuous property & example laws (compiled into proptest) ---
+
+  law :effective_income_non_decreasing, forall: :IncomePair do |annual_income, total_assets|
+    effective_income(annual_income, total_assets) >= annual_income
+  end
+
+  law :zero_assets_equals_annual_income, forall: :IncomePair do |annual_income|
+    effective_income(annual_income, 0) == annual_income
+  end
+
+  law :under_55_never_eligible, forall: :Applicant do |age, household_size, annual_income, total_assets, owns_lw_unit|
+    age >= 55 || !is_eligible(age, owns_lw_unit, household_size, annual_income, total_assets)
+  end
+
+  law :non_owner_never_eligible, forall: :Applicant do |age, household_size, annual_income, total_assets|
+    !is_eligible(age, false, household_size, annual_income, total_assets)
+  end
+
+  law :ineligible_never_prioritized, forall: :Applicant do |age, mobility_score, doctor_form|
+    priority_tier(false, doctor_form, mobility_score, age) == "INELIGIBLE"
+  end
+
+  law :hud_2025_thresholds do
+    hud_income_limit(1) == 94_750 &&
+      hud_income_limit(2) == 108_300 &&
+      is_eligible(72, true, 1, 90_000, 200_000) &&
+      !is_eligible(72, true, 1, 90_000, 300_000) &&
+      priority_tier(true, true, 2, 82) == "PRIORITY_1_URGENT" &&
+      priority_tier(true, false, 3, 85) == "PENDING_DOCTOR_FORM"
+  end
+end

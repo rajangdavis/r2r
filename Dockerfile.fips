@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1
+# Opt-in D10 FIPS 140-3 & Post-Quantum (CNSA 2.0) hardened container image for r2r.
+# Build with: docker build -f Dockerfile.fips -t ghcr.io/rajangdavis/r2r:fips .
+# Strictly opt-in and orthogonal to the default r2r image.
+
+FROM rust:1.100.0-bookworm AS fips-build
+RUN cargo install cargo-auditable --locked
+WORKDIR /src/r2r
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+ENV CARGO_TARGET_DIR=/target \
+    RUSTFLAGS="-Dwarnings"
+# Compile the native r2r binary with locked deps and embedded cargo-auditable metadata.
+RUN cargo auditable build --release --locked -p r2r-cli --bin r2r
+# Build-time D10 FIPS 140-3 + CNSA 2.0 KAT & policy self-test gate (fail-closed).
+RUN /target/release/r2r doctor --fips --pqc
+
+# Hardened distroless non-root runtime (UID 65532, no shell, compatible with --read-only).
+FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+
+LABEL org.opencontainers.image.source="https://github.com/rajangdavis/r2r" \
+      org.opencontainers.image.licenses="AGPL-3.0-only" \
+      org.opencontainers.image.title="r2r-fips" \
+      org.opencontainers.image.description="r2r native compiler (opt-in D10 FIPS 140-3 + CNSA 2.0 posture)"
+
+WORKDIR /work
+COPY --from=fips-build /target/release/r2r /usr/local/bin/r2r
+COPY LICENSE /opt/r2r/LICENSE
+
+ENV R2R_FIPS=strict \
+    R2R_PQC=strict \
+    OPENSSL_FORCE_FIPS_MODE=1 \
+    AWS_LC_FIPS_MODE=1
+
+ENTRYPOINT ["/usr/local/bin/r2r"]
+CMD ["doctor", "--fips", "--pqc"]

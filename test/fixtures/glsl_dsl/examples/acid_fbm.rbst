@@ -1,0 +1,146 @@
+# frozen_string_literal: true
+
+shader "acid_fbm" do
+  precision :highp
+  target :glsl_es300, :wgsl
+
+  uniform :u_res,     :vec2,  default: [1280.0, 720.0], label: "Viewport Resolution"
+  uniform :u_time,    :float, default: 0.0,  range: 0.0..3600.0, label: "Elapsed Time"
+  uniform :u_warp,    :float, default: 1.35, range: 0.0..4.0,    label: "Domain Warp"
+  uniform :u_freq,    :float, default: 5.5,  range: 1.0..20.0,   label: "Stripe Frequency"
+  uniform :u_grain,   :float, default: 0.06, range: 0.0..0.25,   label: "Film Grain"
+  uniform :u_palette, :int,   default: 0,    range: 0..2,        label: "Palette Index"
+
+  const :ROT3, :mat3, mat3(
+    0.0,  0.8,  0.6,
+   -0.8,  0.36, -0.48,
+   -0.6, -0.48,  0.64
+  )
+
+  fn :hash21, p: :vec2, returns: :float do
+    q = fract(p * vec2(123.34, 456.21))
+    q = q + vec2(dot(q, q + vec2(45.32)))
+    fract(q.x * q.y)
+  end
+
+  fn :hash31, p: :vec3, returns: :float do
+    q = fract(p * vec3(0.1031, 0.1030, 0.0973))
+    q = q + vec3(dot(q, q.yzx + vec3(33.33)))
+    fract((q.x + q.y) * q.z)
+  end
+
+  fn :noise3, p: :vec3, returns: :float do
+    i = floor(p)
+    f = fract(p)
+    u = f * f * (vec3(3.0) - vec3(2.0) * f)
+
+    n000 = hash31(i + vec3(0.0, 0.0, 0.0))
+    n100 = hash31(i + vec3(1.0, 0.0, 0.0))
+    n010 = hash31(i + vec3(0.0, 1.0, 0.0))
+    n110 = hash31(i + vec3(1.0, 1.0, 0.0))
+    n001 = hash31(i + vec3(0.0, 0.0, 1.0))
+    n101 = hash31(i + vec3(1.0, 0.0, 1.0))
+    n011 = hash31(i + vec3(0.0, 1.0, 1.0))
+    n111 = hash31(i + vec3(1.0, 1.0, 1.0))
+
+    nx00 = mix(n000, n100, u.x)
+    nx10 = mix(n010, n110, u.x)
+    nx01 = mix(n001, n101, u.x)
+    nx11 = mix(n011, n111, u.x)
+
+    nxy0 = mix(nx00, nx10, u.y)
+    nxy1 = mix(nx01, nx11, u.y)
+    mix(nxy0, nxy1, u.z)
+  end
+
+  fn :fbm, p: :vec3, returns: :float do
+    acc = 0.0
+    amp = 0.5
+    pos = p
+    5.times do |_i|
+      acc += amp * noise3(pos)
+      pos = ROT3 * pos * 2.02 + vec3(1.7, 9.2, 4.3)
+      amp *= 0.5
+    end
+    acc
+  end
+
+  fn :blend5, t: :float, c0: :vec3, c1: :vec3, c2: :vec3, c3: :vec3, c4: :vec3, returns: :vec3 do
+    s = clamp(t, 0.0, 1.0) * 4.0
+    if s < 1.0
+      return mix(c0, c1, s)
+    elsif s < 2.0
+      return mix(c1, c2, s - 1.0)
+    elsif s < 3.0
+      return mix(c2, c3, s - 2.0)
+    else
+      return mix(c3, c4, s - 3.0)
+    end
+  end
+
+  fn :sample_palette, t: :float, idx: :int, returns: :vec3 do
+    if idx == 0
+      return blend5(
+        t,
+        vec3(0.04, 0.02, 0.08),
+        vec3(0.18, 0.05, 0.32),
+        vec3(0.86, 0.14, 0.42),
+        vec3(0.98, 0.62, 0.16),
+        vec3(0.85, 1.00, 0.72)
+      )
+    elsif idx == 1
+      return blend5(
+        t,
+        vec3(0.02, 0.06, 0.08),
+        vec3(0.04, 0.28, 0.34),
+        vec3(0.10, 0.74, 0.62),
+        vec3(0.68, 0.96, 0.34),
+        vec3(0.96, 0.99, 0.88)
+      )
+    else
+      return blend5(
+        t,
+        vec3(0.05, 0.03, 0.04),
+        vec3(0.32, 0.06, 0.12),
+        vec3(0.78, 0.16, 0.22),
+        vec3(0.96, 0.46, 0.34),
+        vec3(1.00, 0.88, 0.76)
+      )
+    end
+  end
+
+  fragment do
+    aspect = u_res.x / max(u_res.y, 1.0)
+    uv = (v_uv - vec2(0.5)) * vec2(aspect, 1.0)
+    t = u_time * 0.22
+
+    # Safe angular phase and two-stage 3D domain warp
+    angle = safe_atan(uv.y, uv.x)
+    base_p = vec3(uv * 2.4, t)
+    q = fbm(base_p + vec3(0.0, 0.0, t * 0.4))
+    r = fbm(base_p + vec3(q * 1.8, -q * 1.4, t * 0.7))
+    field = fbm(base_p + vec3(q, r, (q - r) * 0.5) * u_warp)
+
+    # Interference stripes
+    stripe = 0.5 + 0.5 * sin(field * u_freq * 3.14159 + angle * 2.0 - u_time * 0.7)
+    ridge = smoothstep(0.15, 0.88, stripe)
+
+    # Screen-space derivatives computed strictly in uniform control flow
+    gx = dFdx(field)
+    gy = dFdy(field)
+    normal = normalize(vec3(-gx * 18.0, -gy * 18.0, 1.0))
+    light_dir = normalize(vec3(0.45, 0.65, 0.60))
+    spec = safe_pow(clamp(dot(normal, light_dir), 0.0, 1.0), 10.0)
+
+    col = sample_palette(ridge, u_palette)
+    col = col + vec3(0.95, 0.90, 1.0) * spec * 0.35
+
+    # Subtle animated film grain and vignette
+    grain = (hash21(frag_coord.xy + vec2(u_time * 17.3, u_time * 29.1)) - 0.5) * u_grain
+    vig = 1.0 - smoothstep(0.35, 1.15, length(uv))
+    col = clamp(col * (0.45 + 0.55 * vig) + vec3(grain), 0.0, 1.0)
+    col = safe_pow(col, vec3(0.92))
+
+    vec4(col, 1.0)
+  end
+end

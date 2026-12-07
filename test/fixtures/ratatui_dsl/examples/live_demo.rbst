@@ -1,0 +1,64 @@
+# frozen_string_literal: true
+
+# Interactive Crossterm TUI example (`backend: :crossterm`).
+# Runs in alternate screen + raw mode with RAII Drop restore; `--shot WxH` stays purely headless.
+tui "live_demo", backend: :crossterm do
+  theme do
+    color :accent, 0x89b4fa
+    color :muted, 0x6c7086
+    color :ok, 0xa6e3a1
+  end
+
+  state do
+    field :paused, :bool, default: false
+    field :ticks, :i64, default: 0
+    field :focus, :string, default: "main"
+  end
+
+  on_tick every: 200 do
+    unless @paused
+      @ticks = @ticks + 1
+    end
+  end
+
+  action :toggle_pause do
+    @paused = !@paused
+  end
+
+  action :reset_ticks do
+    @ticks = 0
+  end
+
+  action :quit do
+    quit!
+  end
+
+  key "ctrl-c", :quit, always: true
+  key "q", :quit
+  key "space", :toggle_pause
+  key "r", :reset_ticks
+
+  view :Main do
+    vstack do
+      pane title: "Live Crossterm Demo", borders: :all, border_color: :accent, fill: 1 do
+        text (@paused ? "Status: PAUSED" : "Status: RUNNING"), bold: true, fg: :ok, len: 1
+        text "Ticks: #{@ticks}", fg: :accent, len: 1
+        spacer fill: 1
+        text "[space] pause/resume   [r] reset   [q] quit", fg: :muted, len: 1
+      end
+    end
+  end
+
+  law :space_pauses_ticks do
+    tick
+    press("space")
+    tick
+    render(50, 8)
+    @ticks == 1 && @paused && screen.contains?("Status: PAUSED")
+  end
+
+  law :literal_space_also_matches_space_binding do
+    press(" ")
+    @paused
+  end
+end

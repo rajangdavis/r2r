@@ -1,0 +1,10 @@
+# typed: true
+compose :duo do
+  part :daemon, "server_http.rbst", dsl: :mcp
+  part :cli,    dsl: :cli
+  output :binary do
+    serve :daemon
+    connect :cli, to: :daemon, over: :mcp
+    entry :cli
+  end
+end

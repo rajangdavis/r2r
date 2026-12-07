@@ -1,0 +1,375 @@
+use crate::runtime::{default_registry, default_suite, read_source_file};
+use r2r_core::{BuildManifest, CompilePolicy, EvolutionReport, ReflectionTable};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Serialize)]
+struct VerifyJson {
+    verified: bool,
+    schema_fp: String,
+    compiler: String,
+    domain: String,
+    unit_name: String,
+    artifacts_verified: usize,
+    mismatches: Vec<String>,
+    receipt_mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kani_harnesses: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kani_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kani_note: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SchemaDiffJson<'a> {
+    #[serde(flatten)]
+    report: &'a EvolutionReport,
+    breaking: bool,
+}
+
+fn is_excluded_verify_path(rel: &str) -> bool {
+    matches!(rel, "r2r-manifest.json" | "receipt.html" | "kani_proofs.rs")
+        || rel == "target"
+        || rel.starts_with("target/")
+        || rel == "sandbox"
+        || rel.starts_with("sandbox/")
+}
+
+fn collect_emitted_files(
+    base: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory `{}`: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("directory read error in `{}`: {e}", dir.display()))?;
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(base)
+            .map_err(|e| format!("failed to relativize `{}`: {e}", path.display()))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_excluded_verify_path(&rel) {
+            continue;
+        }
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("failed to stat `{}`: {e}", path.display()))?;
+        if ft.is_dir() {
+            collect_emitted_files(base, &path, out)?;
+        } else if ft.is_file() {
+            let content = fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read artifact `{}`: {e}", path.display()))?;
+            out.insert(rel, content);
+        }
+    }
+    Ok(())
+}
+
+fn load_verify_target(
+    target: &str,
+) -> Result<(BuildManifest, Option<ReflectionTable>, BTreeMap<String, String>, Option<PathBuf>), String> {
+    let path = Path::new(target);
+    if path.is_dir() {
+        let manifest_path = path.join("r2r-manifest.json");
+        let raw = fs::read_to_string(&manifest_path).map_err(|e| {
+            format!(
+                "cannot read manifest `{}`: {e}",
+                manifest_path.display()
+            )
+        })?;
+        let manifest: BuildManifest = serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "invalid manifest JSON in `{}`: {e}",
+                manifest_path.display()
+            )
+        })?;
+        let mut actual = BTreeMap::new();
+        collect_emitted_files(path, path, &mut actual)?;
+        return Ok((manifest, None, actual, Some(path.to_path_buf())));
+    }
+
+    if path.extension().and_then(|s| s.to_str()) == Some("rbst") {
+        let src = read_source_file(target)?;
+        let registry = default_registry();
+        let policy = CompilePolicy::default();
+        let suite = default_suite();
+        let unit = registry
+            .emit_unit(target, &src, &policy, &suite)
+            .map_err(|e| e.to_string())?;
+        let pass_names = suite.pass_names();
+        let manifest = BuildManifest::from_unit(&unit, &policy, &pass_names);
+        return Ok((manifest, Some(unit.reflection), unit.files, None));
+    }
+
+    let raw = read_source_file(target)?;
+    let manifest: BuildManifest = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid manifest JSON in `{target}`: {e}"))?;
+    let out_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let mut actual = BTreeMap::new();
+    collect_emitted_files(&out_dir, &out_dir, &mut actual)?;
+    Ok((manifest, None, actual, Some(out_dir)))
+}
+
+fn resolve_kani_source(
+    manifest: &BuildManifest,
+    reflection: Option<&ReflectionTable>,
+    out_dir: Option<&Path>,
+) -> Result<(String, usize, String), String> {
+    let kani_src = if let Some(refl) = reflection {
+        r2r_core::emit_kani_from_reflection(refl)
+    } else if let Some(existing) = out_dir.map(|d| d.join("kani_proofs.rs")).filter(|p| p.is_file()) {
+        fs::read_to_string(&existing)
+            .map_err(|e| format!("failed to read `{}`: {e}", existing.display()))?
+    } else {
+        let candidate = Path::new(&manifest.source);
+        let source_path = if candidate.is_file() {
+            Some(candidate.to_path_buf())
+        } else {
+            out_dir
+                .map(|d| d.join(&manifest.source))
+                .filter(|p| p.is_file())
+        };
+        let Some(src_path) = source_path else {
+            return Err(format!(
+                "--kani requires a .rbst source file or existing kani_proofs.rs (source `{}` not found)",
+                manifest.source
+            ));
+        };
+        let src_str = src_path.to_string_lossy().into_owned();
+        let src = read_source_file(&src_str)?;
+        let unit = default_registry()
+            .check_unit(&src_str, &src, &CompilePolicy::default(), &default_suite())
+            .map_err(|e| e.to_string())?;
+        r2r_core::emit_kani_from_reflection(&unit.reflection)
+    };
+
+    let harness_count = kani_src.matches("#[kani::proof]").count();
+    let kani_available = Command::new("cargo")
+        .args(["kani", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let note = if kani_available {
+        format!(
+            "[kani] cargo-kani available; emitted bounded #[cfg(kani)] harnesses ({harness_count} harness(es))"
+        )
+    } else {
+        format!(
+            "[kani] cargo-kani not installed; emitted bounded #[cfg(kani)] harnesses ({harness_count} harness(es))"
+        )
+    };
+    Ok((kani_src, harness_count, note))
+}
+
+pub fn run_verify(
+    target: &str,
+    receipt: bool,
+    html: bool,
+    kani: bool,
+    format: &str,
+) -> Result<String, String> {
+    let (manifest, reflection, actual_files, out_dir) = load_verify_target(target)?;
+    let mismatches = match manifest.verify_artifacts(&actual_files) {
+        Ok(()) => Vec::new(),
+        Err(m) => m,
+    };
+    let verified = mismatches.is_empty();
+    let receipt_mode = if html {
+        "html"
+    } else if receipt {
+        "text"
+    } else {
+        "none"
+    };
+
+    if !verified {
+        if format == "json" {
+            let payload = VerifyJson {
+                verified: false,
+                schema_fp: manifest.schema_fp.clone(),
+                compiler: manifest.compiler.clone(),
+                domain: manifest.domain.clone(),
+                unit_name: manifest.unit_name.clone(),
+                artifacts_verified: 0,
+                mismatches,
+                receipt_mode,
+                receipt: None,
+                kani_harnesses: None,
+                kani_source: None,
+                kani_note: None,
+            };
+            let json = serde_json::to_string_pretty(&payload)
+                .map_err(|e| format!("failed to serialize verify JSON: {e}"))?;
+            return Err(json);
+        }
+        return Err(format!(
+            "verification FAILED for `{target}` ({} mismatch(es)):\n  - {}",
+            mismatches.len(),
+            mismatches.join("\n  - ")
+        ));
+    }
+
+    let receipt_text = match receipt_mode {
+        "html" => Some(manifest.format_receipt_html()),
+        "text" => Some(manifest.format_receipt()),
+        _ => None,
+    };
+
+    let (kani_source, kani_harnesses, kani_note) = if kani {
+        let (src, count, note) =
+            resolve_kani_source(&manifest, reflection.as_ref(), out_dir.as_deref())?;
+        (Some(src), Some(count), Some(note))
+    } else {
+        (None, None, None)
+    };
+
+    if format == "json" {
+        let payload = VerifyJson {
+            verified: true,
+            schema_fp: manifest.schema_fp.clone(),
+            compiler: manifest.compiler.clone(),
+            domain: manifest.domain.clone(),
+            unit_name: manifest.unit_name.clone(),
+            artifacts_verified: manifest.artifacts.len(),
+            mismatches: Vec::new(),
+            receipt_mode,
+            receipt: receipt_text,
+            kani_harnesses,
+            kani_source,
+            kani_note,
+        };
+        return serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("failed to serialize verify JSON: {e}"));
+    }
+
+    if html && !kani {
+        return Ok(receipt_text.unwrap_or_default().trim_end().to_string());
+    }
+    if receipt && !html && !kani {
+        return Ok(receipt_text.unwrap_or_default().trim_end().to_string());
+    }
+
+    let mut out = String::new();
+    if let Some(r) = receipt_text {
+        out.push_str(r.trim_end());
+    }
+    if let (Some(note), Some(src)) = (kani_note, kani_source) {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let _ = writeln!(out, "{note}");
+        out.push_str(src.trim_end());
+    }
+    if out.is_empty() {
+        let _ = writeln!(out, "verified: {} ({})", manifest.unit_name, manifest.compiler);
+        let _ = writeln!(out, "schema_fp: {}", manifest.schema_fp);
+        let digest_label = if manifest
+            .artifacts
+            .iter()
+            .any(|a| a.digests.contains_key("sha384"))
+        {
+            "sha256 + sha384"
+        } else {
+            "sha256"
+        };
+        let _ = write!(
+            out,
+            "artifacts: {} verified ({digest_label})",
+            manifest.artifacts.len()
+        );
+    }
+    Ok(out)
+}
+
+pub fn run_grammar(file: &str, _gbnf: bool, root: &str) -> Result<String, String> {
+    let grammar = if file.is_empty() {
+        let root_opt = if root.is_empty() { None } else { Some(root) };
+        r2r_core::emit_core_gbnf(root_opt)
+    } else {
+        let src = read_source_file(file)?;
+        let unit = default_registry()
+            .check_unit(file, &src, &CompilePolicy::default(), &default_suite())
+            .map_err(|e| e.to_string())?;
+        r2r_core::emit_reflection_gbnf(&unit.reflection)
+    };
+    r2r_core::validate_gbnf_syntax(&grammar)
+        .map_err(|e| format!("generated GBNF failed syntax validation: {e}"))?;
+    Ok(grammar.trim_end().to_string())
+}
+
+fn load_reflection_table(path: &str) -> Result<ReflectionTable, String> {
+    let raw = read_source_file(path)?;
+    let is_rbst = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        == Some("rbst");
+    if is_rbst || !raw.trim_start().starts_with('{') {
+        let unit = default_registry()
+            .check_unit(path, &raw, &CompilePolicy::default(), &default_suite())
+            .map_err(|e| e.to_string())?;
+        return Ok(unit.reflection);
+    }
+    serde_json::from_str::<ReflectionTable>(&raw)
+        .map_err(|e| format!("failed to parse ReflectionTable JSON from `{path}`: {e}"))
+}
+
+pub fn run_schema_diff(old_path: &str, new_path: &str, format: &str) -> Result<String, String> {
+    let old_table = load_reflection_table(old_path)?;
+    let new_table = load_reflection_table(new_path)?;
+    let report = r2r_core::check_evolution(&old_table, &new_table);
+
+    if format == "json" {
+        let payload = SchemaDiffJson {
+            report: &report,
+            breaking: !report.compatible,
+        };
+        serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("failed to serialize schema-diff JSON: {e}"))
+    } else {
+        Ok(report.format_text().trim_end().to_string())
+    }
+}
+
+pub fn write_sandbox_artifacts(
+    out_dir: &Path,
+    manifest: &BuildManifest,
+) -> Result<Vec<String>, String> {
+    let sandbox = r2r_core::generate_sandbox_for_manifest(manifest);
+    let sandbox_dir = out_dir.join("sandbox");
+    fs::create_dir_all(&sandbox_dir).map_err(|e| {
+        format!(
+            "failed to create sandbox directory `{}`: {e}",
+            sandbox_dir.display()
+        )
+    })?;
+
+    let unit = r2r_core::sandbox::sanitize_unit_name(&manifest.unit_name);
+    let service_rel = format!("sandbox/{unit}.service");
+    let seccomp_rel = "sandbox/seccomp.json".to_string();
+    let wasi_rel = "sandbox/wasi-capabilities.json".to_string();
+
+    let files = [
+        (&service_rel, &sandbox.systemd_unit),
+        (&seccomp_rel, &sandbox.seccomp_json),
+        (&wasi_rel, &sandbox.wasi_capabilities_json),
+    ];
+    for (rel, content) in files {
+        let target = out_dir.join(rel);
+        fs::write(&target, content)
+            .map_err(|e| format!("failed to write sandbox artifact `{}`: {e}", target.display()))?;
+    }
+
+    Ok(vec![service_rel, seccomp_rel, wasi_rel])
+}

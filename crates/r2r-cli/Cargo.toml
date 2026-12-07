@@ -1,0 +1,37 @@
+[package]
+name = "r2r-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "r2r"
+path = "src/main.rs"
+
+[dependencies]
+r2r-core = { path = "../r2r-core" }
+r2r-clap = { path = "../r2r-clap" }
+r2r-jiff = { path = "../r2r-jiff" }
+r2r-glsl = { path = "../r2r-glsl" }
+r2r-fframes = { path = "../r2r-fframes" }
+r2r-gpui = { path = "../r2r-gpui" }
+r2r-nsh = { path = "../r2r-nsh" }
+r2r-ratatui = { path = "../r2r-ratatui" }
+r2r-rmcp = { path = "../r2r-rmcp" }
+r2r-hyper = { path = "../r2r-hyper" }
+r2r-tower = { path = "../r2r-tower" }
+r2r-sql = { path = "../r2r-sql" }
+r2r-html = { path = "../r2r-html" }
+r2r-jobs = { path = "../r2r-jobs" }
+r2r-axum = { path = "../r2r-axum" }
+r2r-zero-dsl = { path = "../r2r-zero-dsl" }
+r2r-midir = { path = "../r2r-midir" }
+r2r-audio = { path = "../r2r-audio" }
+r2r-dsp = { path = "../r2r-dsp" }
+r2r-compose = { path = "../r2r-compose" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest = "1"

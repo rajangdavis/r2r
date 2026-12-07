@@ -1,0 +1,123 @@
+# The sidebar from "A critique of GPUI": 3,000 threads, an unread badge, and a button per row that marks one
+# thread read. In hand-written GPUI, keeping that update to one row and one badge needs a row entity, a keyed
+# map of them, a badge entity with a stored copy of the count, subscriptions and equality guards. Here the
+# compiler derives all of it from what each view reads.
+ui "inbox" do
+  record :Thread, key: :id do
+    field :id, :i64
+    field :title, :string
+    field :unread, :bool
+  end
+
+  state do
+    list :threads, of: :Thread
+    field :unread_only, :bool
+    derive :unread_count, :i64 do
+      @threads.count { |t| t.unread }
+    end
+  end
+
+  init do
+    (1..3000).each do |i|
+      @threads << Thread.new(id: i, title: "Thread #{i}", unread: i % 3 == 0)
+    end
+  end
+
+  action :mark_read, id: :i64 do
+    @threads[id].unread = false
+  end
+
+  action :mark_all_read do
+    @threads.each do |t|
+      @threads[t.id].unread = false
+    end
+  end
+
+  action :toggle_unread_only do
+    @unread_only = !@unread_only
+  end
+
+  action :add_thread, title: :string do
+    @threads << Thread.new(id: @threads.size + 1, title: title, unread: true)
+  end
+
+  view :Sidebar do
+    column :size_full, bg: 0x1e1e2e, color: 0xcdd6f4 do
+      row :items_center, :justify_between, p: 2 do
+        unread_badge count: @unread_count
+        button (@unread_only ? "Show all" : "Unread only"), on_click: :toggle_unread_only, px: 2, py: 1, rounded: :md,
+                                                             bg: 0x313244, hover: { bg: 0x45475a }
+        button "Mark all read", on_click: :mark_all_read, px: 2, py: 1, rounded: :md, bg: 0x313244, hover: { bg: 0x45475a }
+      end
+      # Type a title and press Enter: add_thread runs with the text, and the field clears.
+      text_input placeholder: "New thread, then Enter", on_submit: :add_thread, mx: 2, mb: 2, px: 2, py: 1, rounded: :md,
+                 bg: 0x313244
+      # virtual: only the rows in view are laid out and painted (gpui's uniform_list), and it scrolls itself.
+      # The filter reads @unread_only and each thread's `unread`, so the shown rows follow both; newest first.
+      column :flex_1 do
+        @threads.select { |t| !@unread_only || t.unread }.sort_by { |t| -t.id }.each virtual: true do |t|
+          thread_row t
+        end
+      end
+    end
+  end
+
+  view :UnreadBadge, props: { count: :i64 } do
+    text "#{count} unread", text_size: :xl
+  end
+
+  view :ThreadRow, row: :threads do |thread|
+    row :w_full, :items_center, :justify_between, h: 32, px: 2, bg: (thread.unread ? 0x313244 : 0x1e1e2e) do
+      text thread.title
+      if thread.unread
+        button "Mark read", on_click: [:mark_read, thread.id], px: 2, rounded: :sm, bg: 0x45475a, hover: { bg: 0x585b70 }
+      end
+    end
+  end
+
+  # Laws: properties of the state, checked by `gpui_dsl test` (and `cargo test -p inbox_state`). Each starts from
+  # State::new(), after `init`; `forall: :Thread` generates the block's parameters from Thread's fields.
+  law :mark_all_read_clears_the_count do
+    mark_all_read
+    @unread_count == 0
+  end
+
+  law :toggling_twice_changes_nothing do
+    before = @unread_only
+    toggle_unread_only
+    toggle_unread_only
+    @unread_only == before
+  end
+
+  law :a_new_thread_is_unread_and_counted, forall: :Thread, cases: 32 do |title|
+    before = @unread_count
+    add_thread title
+    @unread_count == before + 1 && @threads.any? { |t| t.title == title && t.unread }
+  end
+
+  # Benches: the article's cases, measured by `gpui_dsl bench` on the bare state and in a headless window. The list
+  # is newest first, so thread 3000 (unread) is the top row and 2999 (already read) the next.
+  bench :one_label do
+    mark_read 3000
+  end
+
+  bench :equal_write do
+    mark_read 2999
+  end
+
+  bench :every_row, times: 20 do
+    mark_all_read
+  end
+
+  # The mouse over the list's right edge, where an unread row's "Mark read" button sits.
+  bench :hover do
+    hover 380, 200
+  end
+
+  # secondary is cmd on macOS and ctrl elsewhere.
+
+  key "secondary-u", :toggle_unread_only
+  key "secondary-shift-r", :mark_all_read
+
+  window :Sidebar, title: "Inbox", width: 420, height: 800
+end

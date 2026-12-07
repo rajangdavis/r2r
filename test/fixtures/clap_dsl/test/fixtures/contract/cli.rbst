@@ -1,0 +1,12 @@
+# typed: true
+cli "calc", version: "0.1.0", about: "Calculator" do
+  args :Name do
+    arg :who, :string, help: "who to greet"
+  end
+
+  command :hello, args: :Name, about: "Greet someone" do
+    run do |who|
+      "hello #{who}"
+    end
+  end
+end

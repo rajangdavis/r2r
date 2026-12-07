@@ -1,0 +1,9 @@
+# expect: 5:7: `log` is an MCP built-in and has no meaning in a CLI; a `run` body ends in the string to print
+cli "t", version: "0.1.0" do
+  command :hi do
+    run do
+      log(:info, "x")
+      "hi"
+    end
+  end
+end

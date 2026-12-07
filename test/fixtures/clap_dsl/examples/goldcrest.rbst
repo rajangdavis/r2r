@@ -1,0 +1,167 @@
+# typed: true
+# Modelled on goldcrest, the author's Ruby jazz-theory library (lib/constants.rb, lib/modules/{notes,intervals,chords}.rb).
+# Same idea as goldcrest: a note is a position in the NOTES array (35 enharmonically spelled notes, F𝄫 .. B𝄪, laid
+# out along the circle of fifths) and an interval is an offset into that array, so spelling falls out of the offset.
+#
+# Left out, on purpose:
+# - goldcrest builds one method per interval/chord with define_method; here they are plain helpers, and NOTES and
+#   ALL_INTERVALS are space-separated strings read with split and index (the DSL has no top-level constants).
+# - Only the first block of ALL_INTERVALS (the 17 plain intervals), not the enharmonic ones (desc_*, double_*, ...).
+# - Six chord types of ALL_CHORDS (goldcrest's major_triad, minor_triad, dominant_seventh, major_seventh_chord,
+#   minor_seventh_chord, half_diminished_seventh), no inversions, drop voicings, aliases, scales or modes.
+# - Where goldcrest's NOTES[index + shift] wraps for a negative index and answers nil past the end, an interval that
+#   leaves the array is a run failure (exit 1) here.
+cli "goldcrest", version: "0.1.0", about: "Notes, intervals and chords, after the goldcrest jazz-theory library" do
+  args :Pitch do
+    arg :note, :string, help: "a note: letter A-G, then #, ##, b or bb (c# is C-sharp)", pattern: "[A-Ga-g](bb|b|##|#)?"
+  end
+
+  args :Step do
+    arg :note, :string, help: "the note to start from", pattern: "[A-Ga-g](bb|b|##|#)?"
+    arg :step, :string, help: "interval name, as in goldcrest's ALL_INTERVALS", enum: %w[
+      unison minor_second major_second sharp_second minor_third major_third flat_fourth perfect_fourth sharp_fourth
+      flat_fifth perfect_fifth sharp_fifth minor_sixth major_sixth flat_seventh minor_seventh major_seventh
+    ]
+  end
+
+  args :Chord do
+    arg :root, :string, help: "the root note", pattern: "[A-Ga-g](bb|b|##|#)?"
+    arg :quality, :string, help: "chord type", enum: %w[major minor dominant_seventh major_seventh minor_seventh half_diminished_seventh]
+  end
+
+  # goldcrest's parse_note: upcase the first letter, then ## -> 𝄪, bb -> 𝄫, # -> ♯, b -> ♭ (in that order), strip.
+  helper :parse_note, args: %i[string], returns: :string do |s|
+    fixed = (s[0] || "").upcase + (s[1, s.length] || "")
+    fixed.gsub("##", "𝄪").gsub("bb", "𝄫").gsub("#", "♯").gsub("b", "♭").strip
+  end
+
+  # goldcrest's NOTES array (DOUBLE_FLAT_KEYS + FLAT_KEYS + C_NATURAL + SHARP_KEYS + DOUBLE_SHARP_KEYS) as one string.
+  # The spaces at both ends make every note a natural key: " #{note} " matches whole notes only, so "F" never hits "F♯".
+  helper :notes, args: [], returns: :string do
+    " F𝄫 C𝄫 G𝄫 D𝄫 A𝄫 E𝄫 B𝄫 F♭ C♭ G♭ D♭ A♭ E♭ B♭ F C G D A E B F♯ C♯ G♯ D♯ A♯ E♯ B♯ F𝄪 C𝄪 G𝄪 D𝄪 A𝄪 E𝄪 B𝄪 "
+  end
+
+  # The offsets of goldcrest's ALL_INTERVALS (its first, plain block), as name=offset pairs.
+  helper :intervals, args: [], returns: :string do
+    " unison=0 minor_second=-5 major_second=2 sharp_second=9 minor_third=-3 major_third=4 flat_fourth=-8 perfect_fourth=-1 sharp_fourth=6 flat_fifth=-6 perfect_fifth=1 sharp_fifth=8 minor_sixth=-4 major_sixth=3 flat_seventh=-9 minor_seventh=-2 major_seventh=5 "
+  end
+
+  # Position of a note in NOTES, or -1: the number of notes before its match (index counts characters, as Ruby does).
+  helper :note_index, args: %i[string], returns: :i64 do |name|
+    t = notes
+    pos = t.index(" #{name} ") || -1
+    pos < 0 ? -1 : (t[0, pos] || "").split.length
+  end
+
+  # NOTES[i], or "" outside 0..34 (a negative index would wrap in Ruby, so it is refused here).
+  helper :note_at, args: %i[i64], returns: :string do |i|
+    t = notes # a local, not the call: a bare split borrows its receiver (see TODO)
+    i < 0 ? "" : (t.split[i] || "")
+  end
+
+  helper :interval_shift, args: %i[string], returns: :i64 do |step|
+    pair = intervals.split.find { |kv| kv.start_with?("#{step}=") } || ""
+    raise "unknown interval" if pair.empty?
+    (pair.split("=").last || "").to_i
+  end
+
+  # The note `step` above a normalised note; "" when the result falls outside NOTES (or the note is "").
+  helper :interval_up, args: %i[string string], returns: :string do |note, step|
+    i = note_index(note)
+    at = i + interval_shift(step)
+    i < 0 || at < 0 || at > 34 ? "" : note_at(at)
+  end
+
+  helper :triad, args: %i[string string string], returns: :string do |root, a, b|
+    x = interval_up(root, a)
+    y = interval_up(x, b)
+    y.empty? ? "" : "#{root}, #{x}, #{y}"
+  end
+
+  helper :seventh, args: %i[string string string string], returns: :string do |root, a, b, c|
+    x = interval_up(root, a)
+    y = interval_up(x, b)
+    z = interval_up(y, c)
+    z.empty? ? "" : "#{root}, #{x}, #{y}, #{z}"
+  end
+
+  # Each chord stacks intervals on the previous note, as goldcrest's accumulate does. "" when a note falls off NOTES.
+  helper :chord_notes, args: %i[string string], returns: :string do |root, quality|
+    r = parse_note(root)
+    case quality
+    when "major" then triad(r, "major_third", "minor_third")
+    when "minor" then triad(r, "minor_third", "major_third")
+    when "dominant_seventh" then seventh(r, "major_third", "minor_third", "minor_third")
+    when "major_seventh" then seventh(r, "major_third", "minor_third", "major_third")
+    when "minor_seventh" then seventh(r, "minor_third", "major_third", "minor_third")
+    when "half_diminished_seventh" then seventh(r, "minor_third", "minor_third", "major_third")
+    else raise "unknown chord"
+    end
+  end
+
+  command :note, args: :Pitch, about: "Normalise a note the way goldcrest's parse_note does" do
+    run do |note|
+      parse_note(note)
+    end
+  end
+
+  command :interval, args: :Step, about: "The note an interval above NOTE" do
+    run do |note, step|
+      n = parse_note(note)
+      r = interval_up(n, step)
+      raise "#{step} above #{n} is outside goldcrest's NOTES (F𝄫 to B𝄪)" if r.empty?
+      r
+    end
+  end
+
+  command :chord, args: :Chord, about: "The notes of a chord, comma-separated" do
+    run do |root, quality|
+      r = parse_note(root)
+      c = chord_notes(root, quality)
+      raise "#{quality} on #{r} leaves goldcrest's NOTES (F𝄫 to B𝄪)" if c.empty?
+      c
+    end
+  end
+
+  # Normalising twice is normalising once: parse_note's output contains no ASCII accidentals left to rewrite.
+  law :parse_note_is_idempotent, forall: :Pitch do |note|
+    once = parse_note(note)
+    parse_note(once) == once
+  end
+
+  # An interval and its inversion make an octave: in the NOTES array their offsets cancel (+1/-1, +4/-4, +2/-2,
+  # +5/-5), so going up one and then the other returns the note. Notes where the first step leaves NOTES are skipped.
+  law :inversion_completes_the_octave, forall: :Pitch do |note|
+    n = parse_note(note)
+    up5 = interval_up(n, "perfect_fifth")
+    up3 = interval_up(n, "major_third")
+    up2 = interval_up(n, "major_second")
+    up7 = interval_up(n, "major_seventh")
+    (up5.empty? || interval_up(up5, "perfect_fourth") == n) &&
+      (up3.empty? || interval_up(up3, "minor_sixth") == n) &&
+      (up2.empty? || interval_up(up2, "minor_seventh") == n) &&
+      (up7.empty? || interval_up(up7, "minor_second") == n)
+  end
+
+  # A chord begins with its (normalised) root.
+  law :chord_starts_with_its_root, forall: :Chord do |root, quality|
+    c = chord_notes(root, quality)
+    head = "#{parse_note(root)}, "
+    c.empty? || c.start_with?(head)
+  end
+
+  # A seventh chord is its triad plus one more note.
+  law :seventh_extends_its_triad, forall: :Chord do |root|
+    maj7 = chord_notes(root, "major_seventh")
+    min7 = chord_notes(root, "minor_seventh")
+    (maj7.empty? || maj7.start_with?(chord_notes(root, "major"))) &&
+      (min7.empty? || min7.start_with?(chord_notes(root, "minor")))
+  end
+
+  # Examples checked once, with the spellings goldcrest itself gives.
+  law :goldcrest_spellings do
+    parse_note("c#") == "C♯" && parse_note("Bb") == "B♭" && parse_note("F##") == "F𝄪" &&
+      interval_up("C", "major_third") == "E" && interval_up("D", "minor_third") == "F" &&
+      interval_up("B♭", "minor_second") == "C♭" && chord_notes("c", "major_seventh") == "C, E, G, B"
+  end
+end

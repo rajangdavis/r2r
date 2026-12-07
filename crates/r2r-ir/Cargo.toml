@@ -1,0 +1,10 @@
+[package]
+name = "r2r-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Typed, effect-annotated, deterministic narrow-waist core IR and shared Rust emitter for r2r"
+
+[dependencies]
+r2r-zero = { path = "../r2r-zero" }
+serde = { workspace = true }

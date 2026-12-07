@@ -1,0 +1,428 @@
+use crate::ir::{
+    JobArgSpec, JobSpec, JobsBackend, JobsIr, MailSpec, MailerSpec, DEFAULT_QUEUE,
+    DEFAULT_RETRIES, MAX_RETRIES,
+};
+use r2r_core::diagnostic::{CompileError, Diagnostic, LineIndex, Span};
+use r2r_core::effects::normalize_effects;
+use r2r_core::prism_util::{self, DslCall, ParsedFile};
+use r2r_core::reflect::Effect;
+use r2r_core::type_def_reader::{
+    parse_effects_value, parse_newtype_call, parse_resource_budget_call, parse_tagged_enum_call,
+};
+use r2r_core::types::{ScalarType, RUST_KW};
+use std::collections::BTreeSet;
+
+const KNOWN_JOBS_DECLS: &[&str] = &[
+    "set", "job", "mailer", "enum", "newtype", "budget", "resource_budget",
+];
+
+fn diag_loc(path: &str, src: &str, idx: &LineIndex, loc: &ruby_prism::Location<'_>, code: &str, msg: impl Into<String>) -> CompileError {
+    CompileError::from_diagnostic(Diagnostic::at(path, prism_util::node_token_span(idx, src, loc), code, msg))
+}
+
+fn diag_line(path: &str, line: usize, code: &str, msg: impl Into<String>) -> Diagnostic {
+    let l = line.max(1);
+    Diagnostic::at(path, Span { line: l, col: 1, end_line: l, end_col: 1 }, code, msg)
+}
+
+fn is_camel_ident(s: &str) -> bool {
+    let mut cs = s.chars();
+    cs.next().is_some_and(|c| c.is_ascii_uppercase()) && cs.all(|c| c.is_ascii_alphanumeric())
+}
+
+fn is_snake_ident(s: &str) -> bool {
+    let mut cs = s.chars();
+    cs.next().is_some_and(|c| c.is_ascii_lowercase())
+        && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn is_queue_ident(s: &str) -> bool {
+    if s.is_empty() || s.len() > 128 {
+        return false;
+    }
+    let mut cs = s.chars();
+    cs.next().is_some_and(|c| c.is_ascii_lowercase())
+        && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn has_control_char(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn parse_allowed_arg_type(ty_name: &str) -> Option<ScalarType> {
+    match ty_name {
+        "string" => Some(ScalarType::String),
+        "i64" => Some(ScalarType::I64),
+        "f64" => Some(ScalarType::F64),
+        "bool" => Some(ScalarType::Bool),
+        _ => None,
+    }
+}
+
+fn parse_arg_list(
+    path: &str,
+    source: &str,
+    owner_label: &str,
+    children: &[DslCall<'_>],
+    index: &LineIndex,
+) -> Result<Vec<JobArgSpec>, CompileError> {
+    let mut args = Vec::with_capacity(children.len());
+    let mut seen = BTreeSet::new();
+    for child in children {
+        if child.name != "arg" {
+            return Err(diag_loc(
+                path, source, index, &child.loc, "E-SYNTAX",
+                format!("unexpected `{}` inside {owner_label} (expected `arg`)", child.name),
+            ));
+        }
+        let name = child.pos.first().and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
+            diag_loc(path, source, index, &child.loc, "E-JOBS-ARG", "`arg` requires a snake_case name")
+        })?;
+        if !is_snake_ident(&name) || RUST_KW.contains(&name.as_str()) {
+            return Err(diag_loc(
+                path, source, index, &child.loc, "E-JOBS-ARG",
+                format!("invalid arg name `{name}` in {owner_label}: must be snake_case and not a Rust keyword"),
+            ));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(diag_loc(
+                path, source, index, &child.loc, "E-JOBS-DUP-ARG",
+                format!("duplicate arg `{name}` in {owner_label}"),
+            ));
+        }
+        let ty_name = child.pos.get(1).and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
+            diag_loc(path, source, index, &child.loc, "E-JOBS-ARG-TYPE", "`arg` requires a type symbol (:string, :i64, :f64, :bool)")
+        })?;
+        let ty = parse_allowed_arg_type(&ty_name).ok_or_else(|| {
+            diag_loc(
+                path, source, index, &child.loc, "E-JOBS-ARG-TYPE",
+                format!("unsupported arg type `{ty_name}` in {owner_label} (allowed: :string, :i64, :f64, :bool)"),
+            )
+        })?;
+        let line = prism_util::node_token_span(index, source, &child.loc).line;
+        args.push(JobArgSpec { name, ty, line });
+    }
+    Ok(args)
+}
+
+/// Parse a `job :SendWelcome, queue: :mailers, retries: 3, effects: %i[...] do arg ... end` call.
+pub fn parse_job_call(
+    path: &str,
+    source: &str,
+    call: &DslCall<'_>,
+    index: &LineIndex,
+) -> Result<JobSpec, CompileError> {
+    let name = call.pos.first().and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
+        diag_loc(path, source, index, &call.loc, "E-JOBS-NAME", "`job` requires a CamelCase job name")
+    })?;
+    if !is_camel_ident(&name) || RUST_KW.contains(&name.as_str()) {
+        return Err(diag_loc(
+            path, source, index, &call.loc, "E-JOBS-NAME",
+            format!("invalid job name `{name}`: expected CamelCase non-keyword identifier"),
+        ));
+    }
+    for (k, kloc, _) in &call.kw {
+        if !matches!(k.as_str(), "queue" | "retries" | "effects") {
+            return Err(diag_loc(
+                path, source, index, kloc, "E-SYNTAX",
+                format!("unknown keyword `{k}` on `job :{name}`"),
+            ));
+        }
+    }
+    let queue = match call.kw_get("queue") {
+        None => DEFAULT_QUEUE.to_string(),
+        Some(n) => prism_util::as_symbol_or_string(n).ok_or_else(|| {
+            diag_loc(path, source, index, &n.location(), "E-JOBS-QUEUE", "`queue:` must be a symbol or string")
+        })?,
+    };
+    if !is_queue_ident(&queue) {
+        return Err(diag_loc(
+            path, source, index, &call.loc, "E-JOBS-QUEUE",
+            format!("invalid job queue `{queue}`: expected lowercase identifier (max 128 chars)"),
+        ));
+    }
+    let retries = match call.kw_get("retries") {
+        None => DEFAULT_RETRIES,
+        Some(n) => {
+            let raw = prism_util::as_i64(n).ok_or_else(|| {
+                diag_loc(path, source, index, &n.location(), "E-JOBS-RETRIES", "`retries:` must be an integer in 0..=50")
+            })?;
+            if !(0..=(MAX_RETRIES as i64)).contains(&raw) {
+                return Err(diag_loc(
+                    path, source, index, &n.location(), "E-JOBS-RETRIES",
+                    format!("invalid `retries: {raw}` on job `{name}` (must be in 0..={MAX_RETRIES})"),
+                ));
+            }
+            raw as u32
+        }
+    };
+    let declared_effects = match call.kw_get("effects") {
+        None => None,
+        Some(n) => Some(parse_effects_value(path, source, n)?),
+    };
+    let args = match call.block {
+        None => Vec::new(),
+        Some(ref blk) => {
+            let children = prism_util::block_children(blk, index, path, source)?;
+            parse_arg_list(path, source, &format!("job `{name}`"), &children, index)?
+        }
+    };
+    let line = prism_util::node_token_span(index, source, &call.loc).line;
+    Ok(JobSpec {
+        name,
+        queue,
+        retries,
+        args,
+        effects: vec![Effect::Io],
+        declared_effects,
+        line,
+    })
+}
+
+/// Parse a `mailer :UserMailer, from: "..." do mail :welcome, subject: "..." do arg ... end end` call.
+pub fn parse_mailer_call(
+    path: &str,
+    source: &str,
+    call: &DslCall<'_>,
+    index: &LineIndex,
+) -> Result<MailerSpec, CompileError> {
+    let name = call.pos.first().and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
+        diag_loc(path, source, index, &call.loc, "E-MAILER-NAME", "`mailer` requires a CamelCase name")
+    })?;
+    if !is_camel_ident(&name) || RUST_KW.contains(&name.as_str()) {
+        return Err(diag_loc(
+            path, source, index, &call.loc, "E-MAILER-NAME",
+            format!("invalid mailer name `{name}`: expected CamelCase non-keyword identifier"),
+        ));
+    }
+    let from_node = call.kw_get("from").ok_or_else(|| {
+        diag_loc(path, source, index, &call.loc, "E-MAILER-HEADER", format!("mailer `{name}` requires `from:`"))
+    })?;
+    let from = prism_util::as_string(from_node).ok_or_else(|| {
+        diag_loc(path, source, index, &from_node.location(), "E-MAILER-HEADER", "`from:` must be a string")
+    })?;
+    if from.trim().is_empty() || has_control_char(&from) {
+        return Err(diag_loc(
+            path, source, index, &from_node.location(), "E-MAILER-HEADER",
+            format!("invalid `from:` header on mailer `{name}`"),
+        ));
+    }
+    let Some(ref blk) = call.block else {
+        return Err(diag_loc(
+            path, source, index, &call.loc, "E-SYNTAX",
+            format!("`mailer :{name}` requires a `do ... end` block with `mail` declarations"),
+        ));
+    };
+    let children = prism_util::block_children(blk, index, path, source)?;
+    let mut mails = Vec::with_capacity(children.len());
+    let mut seen_mails = BTreeSet::new();
+    for child in &children {
+        if child.name != "mail" {
+            return Err(diag_loc(
+                path, source, index, &child.loc, "E-SYNTAX",
+                format!("unexpected `{}` inside `mailer :{name}` (expected `mail`)", child.name),
+            ));
+        }
+        let mname = child.pos.first().and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
+            diag_loc(path, source, index, &child.loc, "E-MAILER-MAIL-NAME", "`mail` requires a snake_case name")
+        })?;
+        if !is_snake_ident(&mname) || RUST_KW.contains(&mname.as_str()) {
+            return Err(diag_loc(
+                path, source, index, &child.loc, "E-MAILER-MAIL-NAME",
+                format!("invalid mail name `{mname}` in mailer `{name}`"),
+            ));
+        }
+        if !seen_mails.insert(mname.clone()) {
+            return Err(diag_loc(
+                path, source, index, &child.loc, "E-MAILER-DUP-MAIL",
+                format!("duplicate mail `{mname}` in mailer `{name}`"),
+            ));
+        }
+        let subj_node = child.kw_get("subject").ok_or_else(|| {
+            diag_loc(path, source, index, &child.loc, "E-MAILER-HEADER", format!("mail `{mname}` requires `subject:`"))
+        })?;
+        let subject = prism_util::as_string(subj_node).ok_or_else(|| {
+            diag_loc(path, source, index, &subj_node.location(), "E-MAILER-HEADER", "`subject:` must be a string")
+        })?;
+        if subject.trim().is_empty() || has_control_char(&subject) {
+            return Err(diag_loc(
+                path, source, index, &subj_node.location(), "E-MAILER-HEADER",
+                format!("invalid `subject:` header on mail `{name}::{mname}`"),
+            ));
+        }
+        let declared_effects = match child.kw_get("effects") {
+            None => None,
+            Some(n) => Some(parse_effects_value(path, source, n)?),
+        };
+        let args = match child.block {
+            None => Vec::new(),
+            Some(ref mblk) => {
+                let mchildren = prism_util::block_children(mblk, index, path, source)?;
+                parse_arg_list(path, source, &format!("mail `{name}::{mname}`"), &mchildren, index)?
+            }
+        };
+        let mline = prism_util::node_token_span(index, source, &child.loc).line;
+        mails.push(MailSpec {
+            name: mname,
+            subject,
+            args,
+            effects: vec![Effect::Io],
+            declared_effects,
+            line: mline,
+        });
+    }
+    let line = prism_util::node_token_span(index, source, &call.loc).line;
+    Ok(MailerSpec { name, from, mails, line })
+}
+
+/// Validate jobs & mailers IR: uniqueness, retry ceiling, keyword safety, and allowed arg types.
+pub fn validate_jobs_ir(path: &str, _source: &str, ir: &JobsIr) -> Result<(), CompileError> {
+    let mut diags = Vec::new();
+    let mut job_names = BTreeSet::new();
+    for job in &ir.jobs {
+        if !is_camel_ident(&job.name) || RUST_KW.contains(&job.name.as_str()) {
+            diags.push(diag_line(path, job.line, "E-JOBS-NAME", format!("invalid job name `{}`", job.name)));
+        }
+        if !job_names.insert(job.name.as_str()) {
+            diags.push(diag_line(path, job.line, "E-JOBS-DUP", format!("duplicate job `{}`", job.name)));
+        }
+        if job.retries > MAX_RETRIES {
+            diags.push(diag_line(
+                path, job.line, "E-JOBS-RETRIES",
+                format!("job `{}` retries {} exceeds max {MAX_RETRIES}", job.name, job.retries),
+            ));
+        }
+        if !is_queue_ident(&job.queue) {
+            diags.push(diag_line(path, job.line, "E-JOBS-QUEUE", format!("invalid queue `{}` on job `{}`", job.queue, job.name)));
+        }
+        validate_args(path, &format!("job `{}`", job.name), &job.args, &mut diags);
+    }
+
+    let mut mailer_names = BTreeSet::new();
+    for mailer in &ir.mailers {
+        if !is_camel_ident(&mailer.name) || RUST_KW.contains(&mailer.name.as_str()) {
+            diags.push(diag_line(path, mailer.line, "E-MAILER-NAME", format!("invalid mailer name `{}`", mailer.name)));
+        }
+        if !mailer_names.insert(mailer.name.as_str()) {
+            diags.push(diag_line(path, mailer.line, "E-MAILER-DUP", format!("duplicate mailer `{}`", mailer.name)));
+        }
+        if mailer.from.trim().is_empty() || has_control_char(&mailer.from) {
+            diags.push(diag_line(path, mailer.line, "E-MAILER-HEADER", format!("invalid `from:` on mailer `{}`", mailer.name)));
+        }
+        let mut mail_names = BTreeSet::new();
+        for mail in &mailer.mails {
+            if !mail_names.insert(mail.name.as_str()) {
+                diags.push(diag_line(path, mail.line, "E-MAILER-DUP-MAIL", format!("duplicate mail `{}` in mailer `{}`", mail.name, mailer.name)));
+            }
+            validate_args(path, &format!("mail `{}::{}`", mailer.name, mail.name), &mail.args, &mut diags);
+        }
+    }
+
+    if diags.is_empty() { Ok(()) } else { Err(CompileError::from_diagnostics(diags)) }
+}
+
+fn validate_args(path: &str, owner: &str, args: &[JobArgSpec], diags: &mut Vec<Diagnostic>) {
+    let mut seen = BTreeSet::new();
+    for a in args {
+        if !is_snake_ident(&a.name) || RUST_KW.contains(&a.name.as_str()) {
+            diags.push(diag_line(path, a.line, "E-JOBS-ARG", format!("invalid arg `{}` in {owner}", a.name)));
+        }
+        if !seen.insert(a.name.as_str()) {
+            diags.push(diag_line(path, a.line, "E-JOBS-DUP-ARG", format!("duplicate arg `{}` in {owner}", a.name)));
+        }
+        if a.ty == ScalarType::I32 {
+            diags.push(diag_line(path, a.line, "E-JOBS-ARG-TYPE", format!("unsupported arg type `:i32` on `{}` in {owner}", a.name)));
+        }
+    }
+}
+
+fn collect_block_call_nodes<'a>(block: &ruby_prism::BlockNode<'a>, index: &LineIndex, path: &str, source: &str) -> Result<Vec<ruby_prism::CallNode<'a>>, CompileError> {
+    let Some(body) = block.body() else { return Ok(Vec::new()); };
+    let Some(stmts) = body.as_statements_node() else {
+        return Err(diag_loc(path, source, index, &body.location(), "E-SYNTAX", "expected DSL calls inside block"));
+    };
+    let mut out = Vec::new();
+    for node in stmts.body().iter() {
+        let Some(call) = node.as_call_node() else {
+            return Err(diag_loc(path, source, index, &node.location(), "E-SYNTAX", "expected a DSL call statement"));
+        };
+        out.push(call);
+    }
+    Ok(out)
+}
+
+/// Parse and validate a complete `jobs "name", version: "0.1.0" do ... end` file.
+pub fn read(path: &str, source: &str) -> Result<JobsIr, CompileError> {
+    let parsed = ParsedFile::parse(path, source)?;
+    let top = parsed.top_level_calls()?;
+    if top.is_empty() {
+        return Err(CompileError::new(format!("{path}: expected a top-level `jobs \"name\" do ... end` declaration")));
+    }
+    if top.len() > 1 {
+        return Err(diag_loc(path, source, &parsed.index, &top[1].loc, "E-SYNTAX", "expected a single top-level `jobs` declaration"));
+    }
+    let root = &top[0];
+    if root.name != "jobs" {
+        return Err(diag_loc(path, source, &parsed.index, &root.loc, "E-ROOT", format!("expected root keyword `jobs`, found `{}`", root.name)));
+    }
+    let name = root.pos.first().and_then(prism_util::as_symbol_or_string)
+        .ok_or_else(|| diag_loc(path, source, &parsed.index, &root.loc, "E-SYNTAX", "`jobs` requires a unit name string"))?;
+    let version = root.kw_get("version").and_then(prism_util::as_string).unwrap_or_else(|| "0.1.0".to_string());
+    let Some(ref root_block) = root.block else {
+        return Err(diag_loc(path, source, &parsed.index, &root.loc, "E-SYNTAX", format!("`jobs \"{name}\"` requires a `do ... end` block")));
+    };
+    let raw_calls = collect_block_call_nodes(root_block, &parsed.index, path, source)?;
+    let mut ir = JobsIr {
+        name, version, source: path.to_string(),
+        pure_dsl: false, fips_strict: false, pqc_strict: false,
+        backend: JobsBackend::Memory,
+        jobs: Vec::new(), mailers: Vec::new(),
+        tagged_enums: Vec::new(), newtypes: Vec::new(), resource_budget: None,
+    };
+
+    for raw in &raw_calls {
+        let dsl = DslCall::from_call(raw, &parsed.index, path, source)?;
+        if !KNOWN_JOBS_DECLS.contains(&dsl.name.as_str()) {
+            return Err(diag_loc(path, source, &parsed.index, &dsl.loc, "E-DECL", format!("unknown declaration `{}` inside `jobs`", dsl.name)));
+        }
+        match dsl.name.as_str() {
+            "set" => apply_set(path, source, &dsl, &parsed.index, &mut ir)?,
+            "job" => ir.jobs.push(parse_job_call(path, source, &dsl, &parsed.index)?),
+            "mailer" => ir.mailers.push(parse_mailer_call(path, source, &dsl, &parsed.index)?),
+            "enum" => ir.tagged_enums.push(parse_tagged_enum_call(path, source, raw)?),
+            "newtype" => ir.newtypes.push(parse_newtype_call(path, source, raw)?),
+            "budget" | "resource_budget" => ir.resource_budget = Some(parse_resource_budget_call(path, source, raw)?),
+            _ => unreachable!(),
+        }
+    }
+
+    if ir.backend != JobsBackend::Memory {
+        for job in &mut ir.jobs {
+            job.effects = normalize_effects([Effect::Io, Effect::DbWrite]);
+        }
+    }
+    validate_jobs_ir(path, source, &ir)?;
+    Ok(ir)
+}
+
+fn apply_set(path: &str, source: &str, dsl: &DslCall<'_>, index: &LineIndex, ir: &mut JobsIr) -> Result<(), CompileError> {
+    let key = dsl.pos.first().and_then(prism_util::as_symbol_or_string)
+        .ok_or_else(|| diag_loc(path, source, index, &dsl.loc, "E-SYNTAX", "`set` requires a setting name"))?;
+    let val = dsl.pos.get(1).and_then(prism_util::as_symbol_or_string)
+        .ok_or_else(|| diag_loc(path, source, index, &dsl.loc, "E-SYNTAX", "`set` requires a value symbol"))?;
+    match (key.as_str(), val.as_str()) {
+        ("rust", "none") => ir.pure_dsl = true,
+        ("rust", "allow") => ir.pure_dsl = false,
+        ("fips", "strict") => ir.fips_strict = true,
+        ("fips", "off") => ir.fips_strict = false,
+        ("pqc", "strict") => ir.pqc_strict = true,
+        ("pqc", "off") => ir.pqc_strict = false,
+        ("backend", other) => {
+            ir.backend = JobsBackend::from_dsl(other).ok_or_else(|| {
+                diag_loc(path, source, index, &dsl.loc, "E-JOBS-BACKEND", format!("unsupported jobs backend `{other}` (expected :memory, :sqlite, or :mysql)"))
+            })?;
+        }
+        _ => return Err(diag_loc(path, source, index, &dsl.loc, "E-SETTING", format!("unsupported setting `set :{key}, :{val}`"))),
+    }
+    Ok(())
+}

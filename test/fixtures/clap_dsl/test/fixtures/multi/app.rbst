@@ -1,0 +1,20 @@
+# typed: true
+compose :multi do
+  part :daemon,  dsl: :mcp
+  part :indexer, dsl: :mcp
+  part :cli,     dsl: :cli
+  part :tools,   dsl: :cli
+  shape :pair do
+    field :a, :i32
+    field :b, :i32
+  end
+  output :binary do
+    serve :daemon, :indexer
+    entry :cli
+    connect :cli, to: [:daemon, :indexer], over: :mcp do
+      resolve :add, from: :indexer, as: :index_add
+      operation :add,       takes: :pair
+      operation :index_add, takes: :pair
+    end
+  end
+end

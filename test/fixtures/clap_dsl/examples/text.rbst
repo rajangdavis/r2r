@@ -1,0 +1,74 @@
+# typed: true
+# String tools. Exercises every argument kind: positional, option, flag, enum, pattern,
+# lengths, lists with item counts, optional values, defaults and float ranges.
+cli "text", version: "0.1.0", about: "Small string tools" do
+  args :Words do
+    arg :words, :string_list, help: "words to join", min_items: 1, max_items: 6
+    option :label, :string, short: "l", help: "text shown before the words", default: "", max_length: 3
+    flag :comma, short: "c", help: "separate with \", \" instead of a space"
+    option :case_mode, :string, help: "letter case", default: "keep", enum: %w[keep upper lower]
+  end
+
+  args :Tag do
+    arg :name, :string, help: "tag name", pattern: "[a-z][a-z0-9-]{0,15}"
+    option :prefix, :string, help: "optional prefix", optional: true, pattern: "[a-z]{1,4}"
+    flag :hash, help: "prefix with #"
+  end
+
+  args :Ratio do
+    arg :value, :f64, help: "a fraction", min: 0, max: 1
+    option :digits, :i32, short: "d", help: "decimal places", default: 2, min: 0, max: 6
+  end
+
+  helper :apply_case, args: %i[string string], returns: :string do |s, mode|
+    case mode
+    when "upper" then s.upcase
+    when "lower" then s.downcase
+    else s
+    end
+  end
+
+  helper :join_words, args: %i[string_list bool string], returns: :string do |words, comma, mode|
+    apply_case(comma ? words.join(", ") : words.join(" "), mode)
+  end
+
+  helper :tag, args: %i[string string? bool], returns: :string do |name, prefix, hash|
+    base = prefix.nil? ? name : "#{prefix.to_s}-#{name}"
+    hash ? "##{base}" : base
+  end
+
+  command :join, args: :Words, about: "Join words with a separator" do
+    run do |words, label, comma, case_mode|
+      label + join_words(words, comma, case_mode)
+    end
+  end
+
+  command :tag, args: :Tag, about: "Build a tag" do
+    run do |name, prefix, hash|
+      tag(name, prefix, hash)
+    end
+  end
+
+  command :percent, args: :Ratio, about: "Show a fraction as a percentage" do
+    run do |value|
+      "#{(value * 100.0).to_s}%"
+    end
+  end
+
+  law :upper_is_idempotent, forall: :Words do |words, comma|
+    once = join_words(words, comma, "upper")
+    apply_case(once, "upper") == once
+  end
+
+  law :join_keeps_first_word, forall: :Words do |words, comma|
+    join_words(words, comma, "keep").start_with?(words.first || "")
+  end
+
+  law :tag_ends_with_name, forall: :Tag do |name, prefix, hash|
+    tag(name, prefix, hash).end_with?(name)
+  end
+
+  law :hash_adds_one_char, forall: :Tag do |name, prefix|
+    tag(name, prefix, true).length == tag(name, prefix, false).length + 1
+  end
+end

@@ -1,0 +1,11 @@
+# expect: 4:5: `min:` applies to numeric arguments, not :string
+cli "t", version: "0.1.0" do
+  args :P do
+    arg :a, :string, min: 1
+  end
+  command :hi do
+    run do
+      "hi"
+    end
+  end
+end

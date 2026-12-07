@@ -1,0 +1,11 @@
+[package]
+name = "r2r-zero"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency #![no_std], no-alloc, #![forbid(unsafe_code)] trusted computing base for r2r"
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -1,0 +1,16 @@
+[package]
+name = "r2r-axum"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+r2r-core = { path = "../r2r-core" }
+r2r-hyper = { path = "../r2r-hyper" }
+r2r-tower = { path = "../r2r-tower" }
+r2r-sql = { path = "../r2r-sql" }
+r2r-html = { path = "../r2r-html" }
+r2r-jobs = { path = "../r2r-jobs" }
+ruby-prism.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,11 @@
+# expect: 4:5: `pattern:` and `enum:` cannot be combined; `enum:` already fixes the values
+cli "t", version: "0.1.0" do
+  args :P do
+    arg :a, :string, pattern: "[a-z]+", enum: %w[a b]
+  end
+  command :hi do
+    run do
+      "hi"
+    end
+  end
+end

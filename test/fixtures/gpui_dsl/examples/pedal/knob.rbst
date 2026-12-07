@@ -1,0 +1,61 @@
+fragment dsl: :ui do
+  # Part of examples/pedal.rbst (required from its `ui` block): the knob, an app-defined component.
+  #
+  # After the macrocosm_js pedal knob: a disc turned through 298 degrees (-149 to +149, 0 straight up) for values
+  # min..max (a MIDI CC's 0..127 by default), a pointer, and a label. It turns like the original's range input: the
+  # value is where the mouse is along the slider under the disc (left end min, right end max); a press anywhere on the
+  # knob jumps there and dragging follows. It emits the new value only when it changes. `inverted: true` is a white
+  # disc with a black pointer.
+  component :Knob do
+    prop :value, :i64
+    prop :min, :i64, default: 0
+    prop :max, :i64, default: 127
+    prop :label, :string, default: ""
+    prop :size, :i64, default: 72
+    prop :inverted, :bool, default: false
+    # Its colors: the disc, the pointer (swapped when inverted), and the value under the label.
+    prop :disc, :i64, default: 0x000000
+    prop :pointer, :i64, default: 0xffffff
+    prop :muted, :i64, default: 0xa1a1aa
+    # The range input the knob turns like, drawn under the disc: its full width is the area that sets the value.
+    prop :show_slider, :bool, default: true
+    emits :i64
+
+    on_mouse_down do |x|
+      pick x
+    end
+
+    # Once pressed, the knob has the drag: past either end of its slider it holds at min or max, and no other knob
+    # turns until the button is released.
+    on_drag do |x|
+      pick x
+    end
+
+    # The value at x along the slider (`ref: :track`), as a range input maps it.
+    on :pick do |x|
+      if width(:track) > 0.0
+        v = min + (((x - left(:track)) / width(:track)).clamp(0.0, 1.0) * (max - min).to_f).round
+        emit v if v != value
+      end
+    end
+
+    column :items_center, :cursor_pointer, gap: 1 do
+      div w: size, h: size do
+        paint :size_full do |w, h|
+          r = w.min(h) / 2.0 - 2.0
+          a = (298.0 * (value - min).to_f / (max - min).max(1).to_f - 149.0) * 3.141592653589793 / 180.0
+          circle w / 2.0, h / 2.0, r, (inverted ? pointer : disc), 100
+          line w / 2.0 + sin(a) * r * 0.35, h / 2.0 - cos(a) * r * 0.35, w / 2.0 + sin(a) * r * 0.9,
+               h / 2.0 - cos(a) * r * 0.9, 4.0, (inverted ? disc : pointer), 100
+        end
+      end
+      # The slider: always measured (it maps the mouse to a value), drawn only with `show_slider`.
+      div :relative, ref: :track, w: size, h: 6, rounded: :full, bg: 0x555555, bg_alpha: (show_slider ? 100 : 0) do
+        div :absolute, top: 0, left: 0, h: 6, rounded: :full, bg: 0xf2f2f2, bg_alpha: (show_slider ? 100 : 0),
+                       w: (value - min).to_f / (max - min).max(1).to_f
+      end
+      text label, text_size: :sm
+      text value.to_s, text_size: :xs, color: muted
+    end
+  end
+end

@@ -1,0 +1,11 @@
+# expect: 4:5: `json` is reserved for the global --json flag
+cli "t", version: "0.1.0" do
+  args :P do
+    flag :json
+  end
+  command :hi do
+    run do
+      "hi"
+    end
+  end
+end

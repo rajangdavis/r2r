@@ -1,0 +1,170 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "optparse"
+require "pathname"
+
+# Deterministic 600-700 LOC soft-split and frozen ratchet ceiling guardrail
+# for Rust compiler sources (`crates/*/src/**/*.rs`) and Ruby `r2r-core` body
+# modules (`body.rb` and `body/**/*.rb`).
+class R2rLocCheck
+  SOFT_LIMIT = 600
+  HARD_LIMIT = 700
+
+  # Frozen line-count ceilings for pre-existing >700 LOC Rust files outside
+  # `crates/r2r-core/src/body*`. New files and all body modules must stay <= 700 LOC.
+  GRANDFATHERED_CEILINGS = {
+    "crates/r2r-clap/src/emit.rs" => 730,
+    "crates/r2r-clap/src/reader.rs" => 2715,
+    "crates/r2r-cli/src/runtime.rs" => 1110,
+    "crates/r2r-core/src/invariants.rs" => 1035,
+    "crates/r2r-glsl/src/analyzer/builtins.rs" => 882,
+    "crates/r2r-glsl/src/analyzer/const_eval.rs" => 723,
+    "crates/r2r-glsl/src/analyzer/expr.rs" => 743,
+    "crates/r2r-glsl/src/analyzer/stmts.rs" => 964,
+    "crates/r2r-glsl/src/reader.rs" => 2355,
+    "crates/r2r-jiff/src/analyzer.rs" => 1120,
+    "crates/r2r-jiff/src/emit.rs" => 2171,
+    "crates/r2r-jiff/src/reader.rs" => 1739,
+    "crates/r2r-ratatui/src/analyzer.rs" => 746,
+    "crates/r2r-ratatui/src/emit.rs" => 1154,
+    "crates/r2r-ratatui/src/expr.rs" => 2540,
+    "crates/r2r-ratatui/src/reader.rs" => 1475,
+    "crates/r2r-ratatui/src/view_compiler.rs" => 1788
+  }.freeze
+
+  attr_reader :root, :ruby_dir, :strict_soft, :ceilings, :out, :err
+
+  def self.parse_and_run(argv, out: $stdout, err: $stderr)
+    root = File.expand_path("..", __dir__)
+    ruby_dir = nil
+    strict_soft = false
+
+    parser = OptionParser.new do |o|
+      o.banner = "Usage: check_loc [options]"
+      o.on("--root DIR", "Monorepo root containing crates/ (default: #{root})") { |v| root = File.expand_path(v) }
+      o.on("--ruby-dir DIR", "Directory containing r2r_core/body.rb and body/*.rb") { |v| ruby_dir = File.expand_path(v) }
+      o.on("--strict-soft", "Treat 601-700 LOC soft-split warnings as errors") { strict_soft = true }
+      o.on("-h", "--help", "Show this help") do
+        out.puts o
+        return 0
+      end
+    end
+
+    parser.parse!(argv)
+    result = new(root: root, ruby_dir: ruby_dir, strict_soft: strict_soft, out: out, err: err).run
+    result[:ok] ? 0 : 1
+  rescue OptionParser::InvalidOption, OptionParser::MissingArgument => e
+    err.puts "check_loc: #{e.message}"
+    1
+  end
+
+  def initialize(root: File.expand_path("..", __dir__), ruby_dir: nil, strict_soft: false,
+                 ceilings: GRANDFATHERED_CEILINGS, out: $stdout, err: $stderr)
+    @root = File.expand_path(root)
+    @ruby_dir = ruby_dir ? File.expand_path(ruby_dir) : nil
+    @strict_soft = strict_soft
+    @ceilings = ceilings
+    @out = out
+    @err = err
+  end
+
+  def run
+    targets = collect_targets
+    warnings = []
+    violations = []
+    notes = []
+    skipped_generated = 0
+
+    targets.each do |entry|
+      if generated_r2r_file?(entry[:path])
+        skipped_generated += 1
+        next
+      end
+      rel = entry[:rel]
+      loc = File.foreach(entry[:path]).count
+      ceiling = entry[:allow_ratchet] ? ceilings[rel] : nil
+
+      if ceiling
+        if loc > ceiling
+          msg = "FAIL [ratchet-exceeded]: #{rel} (#{loc} LOC > frozen ceiling #{ceiling})"
+          err.puts msg
+          violations << { rel: rel, loc: loc, limit: ceiling, reason: :ratchet_exceeded, message: msg }
+        elsif loc <= HARD_LIMIT
+          msg = "NOTE [ratchet-ready]: #{rel} (#{loc} LOC <= #{HARD_LIMIT}) — remove from GRANDFATHERED_CEILINGS"
+          out.puts msg
+          notes << { rel: rel, loc: loc, message: msg }
+        end
+      elsif loc > HARD_LIMIT
+        msg = "FAIL [hard-limit #{HARD_LIMIT}]: #{rel} (#{loc} LOC > #{HARD_LIMIT})"
+        err.puts msg
+        violations << { rel: rel, loc: loc, limit: HARD_LIMIT, reason: :hard_limit, message: msg }
+      elsif loc > SOFT_LIMIT
+        msg = "WARN [soft-split #{SOFT_LIMIT}-#{HARD_LIMIT}]: #{rel} (#{loc} LOC) — consider splitting before crossing #{HARD_LIMIT} LOC"
+        if strict_soft
+          err.puts msg
+          violations << { rel: rel, loc: loc, limit: SOFT_LIMIT, reason: :strict_soft, message: msg }
+        else
+          out.puts msg
+          warnings << { rel: rel, loc: loc, message: msg }
+        end
+      end
+    end
+
+    checked = targets.size - skipped_generated
+    ok = violations.empty?
+    if ok
+      out.puts "check_loc: OK (#{checked} files checked, #{skipped_generated} generated skipped, #{warnings.size} soft warning(s), #{notes.size} ratchet note(s))"
+    else
+      err.puts "check_loc: FAILED (#{violations.size} violation(s) across #{checked} files)"
+    end
+
+    { ok: ok, checked: checked, skipped_generated: skipped_generated, warnings: warnings, violations: violations, notes: notes }
+  end
+
+  private
+
+  def generated_r2r_file?(path)
+    first_line = File.open(path, "r:UTF-8", &:gets)
+    !first_line.nil? && first_line.start_with?("// Generated by r2r-")
+  end
+
+  def collect_targets
+    targets = []
+    root_pn = Pathname.new(root)
+
+    Dir.glob(File.join(root, "crates", "*", "src", "**", "*.rs")).sort.each do |abs|
+      rel = Pathname.new(abs).relative_path_from(root_pn).to_s
+      targets << { path: abs, rel: rel, allow_ratchet: true }
+    end
+
+    rb_dir = resolve_ruby_dir
+    if rb_dir
+      rb_paths = []
+      body_main = File.join(rb_dir, "body.rb")
+      rb_paths << body_main if File.file?(body_main)
+      rb_paths.concat(Dir.glob(File.join(rb_dir, "body", "**", "*.rb")).sort)
+      rb_pn = Pathname.new(rb_dir)
+      rb_paths.each do |abs|
+        rel = "r2r-core/lib/r2r_core/#{Pathname.new(abs).relative_path_from(rb_pn)}"
+        targets << { path: abs, rel: rel, allow_ratchet: false }
+      end
+    end
+
+    targets
+  end
+
+  def resolve_ruby_dir
+    return ruby_dir if ruby_dir && File.directory?(ruby_dir)
+
+    assembled = File.join(root, "kernel", "r2r-core", "lib", "r2r_core")
+    return assembled if File.directory?(assembled)
+
+    sibling = File.expand_path("../r2r-core/lib/r2r_core", root)
+    return sibling if File.directory?(sibling)
+
+    nil
+  end
+end
+
+exit R2rLocCheck.parse_and_run(ARGV) if $PROGRAM_NAME == __FILE__

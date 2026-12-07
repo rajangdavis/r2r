@@ -1,0 +1,130 @@
+# Part of examples/themes.rbst (required from its `ui` block): the Basics tab.
+
+fragment dsl: :ui do
+  # Typography, Button, Badge, Card, Input, Alert, Dropdown, Dialog, Toast, Tooltip, Spinner.
+  view :BasicsPage do
+    column gap: @space * 8, pb: @space * 8 do
+      column gap: @space * 3 do
+        text "Heading 1", text_size: @text_size * 9 / 4, weight: :semibold
+        text "Heading 2", text_size: @text_size * 15 / 8, weight: :semibold
+        text "Heading 3", text_size: @text_size * 3 / 2, weight: :semibold
+        text "Body text at the regular size. Oat styles plain HTML; these follow the same rules. This paragraph is " \
+             "selectable: drag across it, then copy with Cmd-C (Ctrl-C elsewhere).", selectable: true
+        row :items_center, gap: @space * 2 do
+          text "Small, muted text, and", text_size: @text_size * 7 / 8, color: :muted_foreground
+          text "inline code", font: :font_mono, text_size: @text_size * 7 / 8, px: :space, py: @space / 2,
+                              rounded: @radius / 2, bg: :muted
+        end
+      end
+
+      row :items_center, :flex_wrap, gap: @space * 2 do
+        button "Primary", :border_1, on_click: :noop, px: @space * 4, py: @space * 2, rounded: :radius,
+                          text_size: @text_size * 7 / 8, weight: :medium, bg: :primary, color: :primary_foreground,
+                          border_color: 0xffffff, border_alpha: 12, hover: { bg: :primary, bg_alpha: 80 },
+                          tooltip: { text: "Oat's tooltip: inverted colors", bg: :foreground, color: :background }
+        button "Secondary", :border_1, on_click: :noop, px: @space * 4, py: @space * 2, rounded: :radius,
+                            text_size: @text_size * 7 / 8, weight: :medium, bg: :secondary, color: :secondary_foreground,
+                            border_color: :secondary, hover: { bg: :secondary, bg_alpha: 80 }
+        button "Danger", :border_1, on_click: :noop, px: @space * 4, py: @space * 2, rounded: :radius,
+                         text_size: @text_size * 7 / 8, weight: :medium, bg: :danger, color: :danger_foreground,
+                         border_color: :danger, hover: { bg: :danger, bg_alpha: 85 }
+        button "Outline", :border_1, on_click: :noop, px: @space * 4, py: @space * 2, rounded: :radius,
+                          text_size: @text_size * 7 / 8, weight: :medium, color: :foreground, border_color: :border,
+                          hover: { bg: :accent }
+        button "Ghost", on_click: :noop, px: @space * 4, py: @space * 2, rounded: :radius, text_size: @text_size * 7 / 8,
+                        weight: :medium, color: :foreground, hover: { bg: :accent }
+        button "Small", :border_1, on_click: :noop, px: @space * 3, py: :space, rounded: :radius,
+                        text_size: @text_size * 3 / 4, weight: :medium, bg: :primary, color: :primary_foreground,
+                        border_color: 0xffffff, border_alpha: 12
+      end
+
+      row :items_center, :flex_wrap, gap: @space * 2 do
+        text "Badge", px: @space * 3, py: @space / 2, rounded: :full, text_size: @text_size * 3 / 4, weight: :medium,
+                      bg: :primary, color: :primary_foreground
+        text "Outline", :border_1, px: @space * 3, py: @space / 2, rounded: :full, text_size: @text_size * 3 / 4,
+                        weight: :medium, color: :foreground, border_color: :border
+        text "Success", px: @space * 3, py: @space / 2, rounded: :full, text_size: @text_size * 3 / 4, weight: :medium,
+                        bg: :success, color: :primary_foreground
+        text "Warning", px: @space * 3, py: @space / 2, rounded: :full, text_size: @text_size * 3 / 4, weight: :medium,
+                        bg: :warning, color: :primary_foreground
+        text "Danger", px: @space * 3, py: @space / 2, rounded: :full, text_size: @text_size * 3 / 4, weight: :medium,
+                       bg: :danger, color: :danger_foreground
+      end
+
+      column :border_1, w: :full, max_w: 440, p: @space * 6, gap: @space * 4, rounded: :radius, bg: :card, color: :foreground,
+                        border_color: :border, shadow: :sm do
+        column gap: :space do
+          text "Card", text_size: @text_size * 9 / 8, weight: :semibold
+          text "A card is a bordered surface in the card color.", text_size: @text_size * 7 / 8, color: :muted_foreground
+        end
+        column gap: :space do
+          text "Email", text_size: @text_size * 7 / 8, weight: :medium
+          text_input :border_1, placeholder: "you@example.com", on_submit: :noop_text, px: @space * 3, py: @space * 2,
+                     text_size: @text_size * 7 / 8, rounded: :radius, bg: :background, border_color: :input
+        end
+        row :justify_end, gap: @space * 2 do
+          button "Cancel", :border_1, on_click: :noop, px: @space * 4, py: @space * 2, rounded: :radius,
+                           text_size: @text_size * 7 / 8, weight: :medium, color: :foreground, border_color: :border,
+                           hover: { bg: :accent }
+          button "Save", :border_1, on_click: :noop, px: @space * 4, py: @space * 2, rounded: :radius,
+                         text_size: @text_size * 7 / 8, weight: :medium, bg: :primary, color: :primary_foreground,
+                         border_color: 0xffffff, border_alpha: 12, hover: { bg: :primary, bg_alpha: 80 }
+        end
+      end
+
+      column gap: @space * 3, w: :full, max_w: 560 do
+        row :border_1, gap: @space * 3, px: @space * 6, py: @space * 4, rounded: :radius, bg: :background,
+                       border_color: :border, border_l: 8, text_size: @text_size * 7 / 8 do
+          text "An alert, in the border color."
+        end
+        row gap: @space * 3, px: @space * 6, py: @space * 4, rounded: :radius, bg: :success, bg_alpha: 20,
+            border_color: :success, border_l: 8, color: :success, text_size: @text_size * 7 / 8 do
+          text "Success: the theme was applied."
+        end
+        row gap: @space * 3, px: @space * 6, py: @space * 4, rounded: :radius, bg: :warning, bg_alpha: 20,
+            border_color: :warning, border_l: 8, color: :warning, text_size: @text_size * 7 / 8 do
+          text "Warning: these colors have low contrast."
+        end
+        row gap: @space * 3, px: @space * 6, py: @space * 4, rounded: :radius, bg: :danger, bg_alpha: 20,
+            border_color: :danger, border_l: 8, color: :danger, text_size: @text_size * 7 / 8 do
+          text "Danger: this theme could not be saved."
+        end
+      end
+
+      row :items_center, gap: @space * 3 do
+        select :border_1, bind: :size_choice, options: ["Small", "Medium", "Large"], w: 192, px: @space * 3,
+                          py: @space * 2, text_size: @text_size * 7 / 8, rounded: :radius, bg: :background,
+                          color: :foreground, border_color: :input,
+                          menu: { bg: :card, color: :foreground, border_color: :border, rounded: :radius, item_hover: :accent }
+        button "Open dialog", :border_1, on_click: :open_dialog, px: @space * 4, py: @space * 2, rounded: :radius,
+                              text_size: @text_size * 7 / 8, weight: :medium, color: :foreground, border_color: :border,
+                              hover: { bg: :accent }
+        button "Show toast", :border_1, on_click: :show_toast, px: @space * 4, py: @space * 2, rounded: :radius,
+                             text_size: @text_size * 7 / 8, weight: :medium, color: :foreground, border_color: :border,
+                             hover: { bg: :accent }
+        spinner size: @space * 6, color: :primary, track: :muted
+      end
+      text "Dropdown: #{@size_choice}", text_size: @text_size * 7 / 8, color: :muted_foreground
+
+      if @dialog_open
+        dialog :border_1, on_close: :close_dialog, w: 512, p: @space * 6, gap: @space * 4, rounded: @radius * 2,
+                          bg: :card, color: :foreground, border_color: :border, shadow: :lg, font: :font_sans,
+                          appear: true do
+          column gap: @space * 2 do
+            text "Delete this theme?", text_size: @text_size * 9 / 8, weight: :semibold
+            text "A dialog sits over a dimmed window. Click outside it, or Cancel, to close.",
+                 text_size: @text_size * 7 / 8, color: :muted_foreground
+          end
+          row :justify_end, gap: @space * 2 do
+            button "Cancel", :border_1, on_click: :close_dialog, px: @space * 4, py: @space * 2, rounded: :radius,
+                             text_size: @text_size * 7 / 8, weight: :medium, color: :foreground, border_color: :border,
+                             hover: { bg: :accent }
+            button "Delete", :border_1, on_click: :confirm_dialog, px: @space * 4, py: @space * 2, rounded: :radius,
+                             text_size: @text_size * 7 / 8, weight: :medium, bg: :danger, color: :danger_foreground,
+                             border_color: :danger, hover: { bg: :danger, bg_alpha: 85 }
+          end
+        end
+      end
+    end
+  end
+end

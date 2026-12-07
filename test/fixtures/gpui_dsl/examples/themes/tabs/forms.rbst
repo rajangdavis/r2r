@@ -1,0 +1,178 @@
+# Part of examples/themes.rbst (required from its `ui` block): the Forms tab and its tag rows.
+
+fragment dsl: :ui do
+  # Switch, Accordion, Tag input, Upload.
+  view :FormsPage do
+
+
+    column gap: @space * 8, pb: @space * 8 do
+      column gap: @space * 3, text_size: @text_size * 7 / 8 do
+        row :items_center, gap: @space * 2, on_click: :toggle_wifi do
+          row :items_center, w: 48, h: 24, p: 0.5, rounded: :full, bg: (@wifi ? @primary : @input) do
+            if @wifi
+              div :flex_1
+              div w: 18, h: 18, rounded: :full, bg: :background
+            else
+              div w: 18, h: 18, rounded: :full, bg: :background
+              div :flex_1
+            end
+          end
+          text "Wi-Fi"
+        end
+        row :items_center, gap: @space * 2, on_click: :toggle_notifications do
+          row :items_center, w: 48, h: 24, p: 0.5, rounded: :full, bg: (@notifications ? @primary : @input) do
+            if @notifications
+              div :flex_1
+              div w: 18, h: 18, rounded: :full, bg: :background
+            else
+              div w: 18, h: 18, rounded: :full, bg: :background
+              div :flex_1
+            end
+          end
+          text "Notifications"
+        end
+      end
+
+      # Oat's checkboxes and radios: 16px boxes in the input color, filled with primary and marked when chosen.
+      column gap: @space * 3, text_size: @text_size * 7 / 8 do
+        row :items_center, gap: @space * 2, toggle: :agree do
+          if @agree
+            row :border_1, :items_center, :justify_center, w: 16, h: 16, rounded: @radius / 2, bg: :primary,
+                                                           border_color: :primary do
+              icon :check, size: 14, color: :primary_foreground
+            end
+          else
+            div :border_1, w: 16, h: 16, rounded: @radius / 2, bg: :background, border_color: :input
+          end
+          text "I agree to the terms"
+        end
+        row :items_center, gap: @space * 2, toggle: :newsletter do
+          if @newsletter
+            row :border_1, :items_center, :justify_center, w: 16, h: 16, rounded: @radius / 2, bg: :primary,
+                                                           border_color: :primary do
+              icon :check, size: 14, color: :primary_foreground
+            end
+          else
+            div :border_1, w: 16, h: 16, rounded: @radius / 2, bg: :background, border_color: :input
+          end
+          text "Send me the newsletter"
+        end
+        row :items_center, gap: @space * 6, pt: :space do
+          row :items_center, gap: @space * 2, set: [:plan, "Free"] do
+            if @plan == "Free"
+              row :border_1, :items_center, :justify_center, w: 16, h: 16, rounded: :full, bg: :primary,
+                                                             border_color: :primary do
+                icon :dot, size: 14, color: :primary_foreground
+              end
+            else
+              div :border_1, w: 16, h: 16, rounded: :full, bg: :background, border_color: :input
+            end
+            text "Free"
+          end
+          row :items_center, gap: @space * 2, set: [:plan, "Pro"] do
+            if @plan == "Pro"
+              row :border_1, :items_center, :justify_center, w: 16, h: 16, rounded: :full, bg: :primary,
+                                                             border_color: :primary do
+                icon :dot, size: 14, color: :primary_foreground
+              end
+            else
+              div :border_1, w: 16, h: 16, rounded: :full, bg: :background, border_color: :input
+            end
+            text "Pro"
+          end
+          row :items_center, gap: @space * 2, set: [:plan, "Team"] do
+            if @plan == "Team"
+              row :border_1, :items_center, :justify_center, w: 16, h: 16, rounded: :full, bg: :primary,
+                                                             border_color: :primary do
+                icon :dot, size: 14, color: :primary_foreground
+              end
+            else
+              div :border_1, w: 16, h: 16, rounded: :full, bg: :background, border_color: :input
+            end
+            text "Team"
+          end
+        end
+        text "Plan: #{@plan}", text_size: @text_size * 3 / 4, color: :muted_foreground
+      end
+
+      # Oat's textarea and range input.
+      column gap: @space * 2, w: :full, max_w: 560 do
+        text "Notes", text_size: @text_size * 7 / 8, weight: :medium
+        text_area :border_1, bind: :notes, placeholder: "Write a few lines…", rows: 3, p: @space * 3, rounded: :radius,
+                             bg: :background, border_color: :input, text_size: @text_size * 7 / 8
+        text "#{@notes.size} characters", text_size: @text_size * 3 / 4, color: :muted_foreground
+      end
+      column gap: @space * 2, w: :full, max_w: 320 do
+        row :justify_between, text_size: @text_size * 7 / 8 do
+          text "Volume", weight: :medium
+          text "#{@volume}", color: :muted_foreground
+        end
+        slider bind: :volume, min: 0, max: 100, track: :muted, thumb: :primary
+      end
+
+      # Oat's accordion: bordered sections that share their edges, each header lit on hover.
+      column :border_1, :overflow_hidden, w: :full, max_w: 560, rounded: :radius, border_color: :border do
+        column border_b: 1, border_color: :border do
+          row :items_center, :justify_between, p: @space * 4, on_click: [:toggle_section, 1], hover: { bg: :muted } do
+            text "What is a design token?", weight: :medium
+            text (@open_section == 1 ? "▴" : "▾"), color: :muted_foreground
+          end
+          if @open_section == 1
+            text "A named value (a color, a size, a font) that every component reads, so one change restyles them all.",
+                 px: @space * 4, pb: @space * 4, color: :muted_foreground, appear: true
+          end
+        end
+        column border_b: 1, border_color: :border do
+          row :items_center, :justify_between, p: @space * 4, on_click: [:toggle_section, 2], hover: { bg: :muted } do
+            text "Where is this theme kept?", weight: :medium
+            text (@open_section == 2 ? "▴" : "▾"), color: :muted_foreground
+          end
+          if @open_section == 2
+            text "Its tokens are stored fields: the app writes them to its data folder and restores them at start.",
+                 px: @space * 4, pb: @space * 4, color: :muted_foreground, appear: true
+          end
+        end
+        column do
+          row :items_center, :justify_between, p: @space * 4, on_click: [:toggle_section, 3], hover: { bg: :muted } do
+            text "Where do the tokens come from?", weight: :medium
+            text (@open_section == 3 ? "▴" : "▾"), color: :muted_foreground
+          end
+          if @open_section == 3
+            text "Their names and default values are Oat's (oat.ink).", px: @space * 4, pb: @space * 4,
+                 color: :muted_foreground, appear: true
+          end
+        end
+      end
+
+      # Oat's tag input: one bordered field holding the tags and the box that adds one.
+      row :border_1, :flex_wrap, :items_center, w: :full, max_w: 560, gap: @space * 2, px: @space * 3, py: @space * 2, rounded: :radius,
+                                                bg: :background, border_color: :input do
+        @tags.each do |t|
+          tag_chip t
+        end
+        text_input placeholder: "Add a tag, then Enter", on_submit: :add_tag, w: 180, text_size: @text_size * 7 / 8
+      end
+
+      row :items_center, gap: @space * 3 do
+        upload "Choose a file…", :border_1, on_pick: :pick_file, px: @space * 4, py: @space * 2, rounded: :radius,
+                                 text_size: @text_size * 7 / 8, weight: :medium, color: :foreground,
+                                 border_color: :border, hover: { bg: :accent }
+        text @picked_file, text_size: @text_size * 7 / 8, color: :muted_foreground
+      end
+    end
+  end
+
+  # One tag, as a secondary badge with a remove button. Rows are cached views and need a size.
+  view :TagChip, row: :tags do |tag|
+    row :items_center, :justify_between, w: 104, h: 24, px: @space * 3, rounded: :full, bg: :secondary,
+                                         color: :secondary_foreground do
+      tag_label name: tag.name
+      button "×", on_click: [:remove_tag, tag.id], px: 1, rounded: :full, hover: { color: :danger }
+    end
+  end
+
+  # A view inside a row: its props read the row's item (looked up by the row's key).
+  view :TagLabel, props: { name: :string } do
+    text name, text_size: @text_size * 3 / 4, weight: :medium
+  end
+end

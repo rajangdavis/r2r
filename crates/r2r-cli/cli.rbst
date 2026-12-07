@@ -1,0 +1,243 @@
+# typed: true
+# Self-hosted r2r CLI specification compiled by r2r-clap.
+
+cli "r2r", version: "0.1.0", about: "Ruby* (.rbst) to Rust compiler toolchain" do
+  rust_item "mod runner;\nmod runtime;\nmod superpowers;\nmod templates;\nuse runner::*;\nuse runtime::*;\nuse superpowers::*;"
+
+  rust_fn :run_check, args: %i[string string bool bool bool bool], returns: :string, fallible: true
+  rust_fn :run_inspect, args: %i[string string bool bool], returns: :string, fallible: true
+  rust_fn :run_build, args: %i[string string bool bool bool bool bool bool bool], returns: :string, fallible: true
+  rust_fn :run_run, args: %i[string string bool bool bool bool string_list], returns: :string, fallible: true
+  rust_fn :run_verify, args: %i[string bool bool bool string], returns: :string, fallible: true
+  rust_fn :run_grammar, args: %i[string bool string], returns: :string, fallible: true
+  rust_fn :run_schema_diff, args: %i[string string string], returns: :string, fallible: true
+  rust_fn :run_doctor, args: %i[string bool bool], returns: :string, fallible: true
+  rust_fn :run_packs, args: %i[string], returns: :string, fallible: true
+  rust_fn :run_domains, args: %i[string], returns: :string, fallible: true
+  rust_fn :run_new, args: %i[string string string bool], returns: :string, fallible: true
+  rust_fn :run_dev, args: %i[string string bool], returns: :string, fallible: true
+  rust_fn :run_lsp, args: %i[], returns: :string, fallible: true
+  rust_fn :run_install, args: %i[string string], returns: :string, fallible: true
+  rust_fn :run_version, args: %i[], returns: :string, fallible: true
+
+  helper :default_dir, args: %i[string], returns: :string do |dir|
+    dir.empty? ? "." : dir
+  end
+
+  helper :valid_identifier, args: %i[string], returns: :bool do |s|
+    if s.empty?
+      false
+    elsif s.start_with?("_") || s.start_with?("-")
+      false
+    elsif s.include?(" ") || s.include?("/") || s.include?(".") || s.include?("-")
+      false
+    else
+      s == s.downcase
+    end
+  end
+
+  helper :format_version_line, args: %i[string string], returns: :string do |ver, mode|
+    "r2r #{ver} (#{mode})"
+  end
+
+  args :CheckArgs do
+    arg :file, :string, help: "Path to .rbst source file"
+    option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+    flag :profile, help: "Include compiler phase timings"
+    flag :pure, help: "Forbid rust_item, rust_fn, and rust_crate escape hatches"
+    flag :fips, help: "Enforce FIPS 140-3 strict compiler policy (E-FIPS-*)"
+    flag :pqc, help: "Enforce CNSA 2.0 Post-Quantum Cryptography strict policy (E-PQC-*)"
+  end
+
+  args :InspectArgs do
+    arg :file, :string, help: "Path to .rbst source file"
+    option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+    flag :profile, help: "Include compiler phase timings"
+    flag :manifest, help: "Emit proof-carrying build manifest instead of reflection table"
+  end
+
+  args :BuildArgs do
+    arg :file, :string, help: "Path to .rbst source file"
+    option :out, :string, short: "o", optional: true, help: "Output directory for emitted Rust crate"
+    flag :release, help: "Build with cargo --release"
+    flag :emit_only, help: "Emit Rust crate without running cargo build"
+    flag :profile, help: "Include compiler phase timings"
+    flag :pure, help: "Forbid rust_item, rust_fn, and rust_crate escape hatches"
+    flag :fips, help: "Enforce FIPS 140-3 strict compiler policy (E-FIPS-*)"
+    flag :pqc, help: "Enforce CNSA 2.0 Post-Quantum Cryptography strict policy (E-PQC-*)"
+    flag :sandbox, help: "Emit effect-derived systemd, OCI seccomp, and WASI capability sandbox profiles"
+  end
+
+  args :RunArgs do
+    arg :file, :string, help: "Path to .rbst source file"
+    option :out, :string, short: "o", optional: true, help: "Cached build directory (defaults to <dir>/.r2r-build/<stem>)"
+    flag :debug, help: "Run cargo in debug mode instead of --release"
+    flag :pure, help: "Forbid rust_item, rust_fn, and rust_crate escape hatches"
+    flag :fips, help: "Enforce FIPS 140-3 strict compiler policy (E-FIPS-*)"
+    flag :pqc, help: "Enforce CNSA 2.0 Post-Quantum Cryptography strict policy (E-PQC-*)"
+    arg :pass, :string_list, help: "Arguments forwarded to the compiled binary (use -- before flags)"
+  end
+
+  args :VerifyArgs do
+    arg :target, :string, help: "Path to r2r-manifest.json, build output directory, or .rbst source file"
+    flag :receipt, help: "Render deterministic proof-carrying audit receipt"
+    flag :html, help: "Render zero-JS print-ready HTML5 audit receipt"
+    flag :kani, help: "Emit bounded #[cfg(kani)] formal verification harnesses"
+    option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+  end
+
+  args :GrammarArgs do
+    arg :file, :string, optional: true, help: "Optional .rbst file for reflection-specialized GBNF"
+    flag :gbnf, help: "Emit GBNF constrained-decoding grammar (default)"
+    option :root, :string, optional: true, help: "Optional root keyword to constrain core GBNF"
+  end
+
+  args :SchemaDiffArgs do
+    arg :old_path, :string, help: "Path to older ReflectionTable JSON or .rbst file"
+    arg :new_path, :string, help: "Path to newer ReflectionTable JSON or .rbst file"
+    option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+  end
+
+  args :DoctorArgs do
+    option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+    flag :fips, help: "Run FIPS 140-3 posture, Cargo.lock runtime crypto audit, and KAT self-tests"
+    flag :pqc, help: "Run CNSA 2.0 PQC posture, Cargo.lock runtime PQC audit, and SHA-384 KAT self-tests"
+  end
+
+  args :FormatArgs do
+    option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+  end
+
+  args :DomainsArgs do
+    arg :dir, :string, optional: true, help: "Directory to scan for .rbst files"
+  end
+
+  args :NewArgs do
+    arg :domain, :string, help: "Domain, compiler crate, or root keyword"
+    arg :name, :string, help: "Snake-case unit name"
+    option :out, :string, short: "o", default: ".", help: "Output directory"
+    flag :force, help: "Overwrite existing file if present"
+  end
+
+  args :DevArgs do
+    arg :file, :string, help: "Path to .rbst source file"
+    option :out, :string, short: "o", optional: true, help: "Output directory"
+    flag :release, help: "Run cargo in release mode"
+  end
+
+  args :InstallArgs do
+    arg :dsl, :string, help: "Domain or compiler crate to install"
+    option :path, :string, optional: true, help: "Local checkout path to wire"
+  end
+
+  command :check, args: :CheckArgs, about: "Type-check and validate a .rbst source file" do
+    run do |file, format, profile, pure, fips, pqc|
+      run_check(file, format, profile, pure, fips, pqc)
+    end
+  end
+
+  command :inspect, args: :InspectArgs, about: "Emit domain reflection table and schema fingerprint" do
+    run do |file, format, profile, manifest|
+      run_inspect(file, format, profile, manifest)
+    end
+  end
+
+  command :build, args: :BuildArgs, about: "Compile a .rbst source file into a Rust crate" do
+    run do |file, out, release, emit_only, profile, pure, fips, pqc, sandbox|
+      run_build(file, out || "", release, emit_only, profile, pure, fips, pqc, sandbox)
+    end
+  end
+
+  command :run, args: :RunArgs, about: "Compile a .rbst file to a cached build directory and run it" do
+    run do |file, out, debug, pure, fips, pqc, pass|
+      run_run(file, out || "", debug, pure, fips, pqc, pass)
+    end
+  end
+
+  command :verify, args: :VerifyArgs, about: "Verify emitted artifacts against r2r-manifest.json, render receipts, or emit Kani proofs" do
+    run do |target, receipt, html, kani, format|
+      run_verify(target, receipt, html, kani, format)
+    end
+  end
+
+  command :grammar, args: :GrammarArgs, about: "Emit GBNF constrained-decoding grammar for core Ruby* or a .rbst schema" do
+    run do |file, gbnf, root|
+      run_grammar(file || "", gbnf, root || "")
+    end
+  end
+
+  command :schema_diff, args: :SchemaDiffArgs, about: "Compare two ReflectionTable JSON or .rbst files for schema evolution compatibility" do
+    run do |old_path, new_path, format|
+      run_schema_diff(old_path, new_path, format)
+    end
+  end
+
+  command :doctor, args: :DoctorArgs, about: "Inspect Rust toolchain, workspace layout, and domains" do
+    run do |format, fips, pqc|
+      run_doctor(format, fips, pqc)
+    end
+  end
+
+  command :packs, args: :FormatArgs, about: "List domains, compiler crates, and root keywords" do
+    run do |format|
+      run_packs(format)
+    end
+  end
+
+  command :domains, args: :DomainsArgs, about: "Scan a directory and report domains used by .rbst files" do
+    run do |dir|
+      run_domains(default_dir(dir || ""))
+    end
+  end
+
+  command :new, args: :NewArgs, about: "Scaffold a starter .rbst file for a domain" do
+    run do |domain, name, out, force|
+      if valid_identifier(name)
+        run_new(domain, name, out, force)
+      else
+        raise "invalid name `#{name}`: must match ^[a-z][a-z0-9_]*$"
+      end
+    end
+  end
+
+  command :dev, args: :DevArgs, about: "Run a live dev loop for a .rbst file" do
+    run do |file, out, release|
+      run_dev(file, out || "", release)
+    end
+  end
+
+  command :lsp, about: "Start the stdio language server" do
+    run do
+      run_lsp()
+    end
+  end
+
+  command :install, args: :InstallArgs, about: "Install a domain into R2R_DOMAIN_HOME" do
+    run do |dsl, path|
+      run_install(dsl, path || "")
+    end
+  end
+
+  command :version, about: "Print the r2r version" do
+    run do
+      run_version()
+    end
+  end
+
+  law :default_dir_uses_dot_when_empty do
+    default_dir("") == "." && default_dir("examples") == "examples"
+  end
+
+  law :valid_identifier_checks_basic_snake_case do
+    valid_identifier("demo_tool") &&
+      !valid_identifier("") &&
+      !valid_identifier("_leading") &&
+      !valid_identifier("BadCase") &&
+      !valid_identifier("bad-name") &&
+      !valid_identifier("bad/path")
+  end
+
+  law :format_version_line_renders_engine_tag do
+    format_version_line("0.1.0", "native") == "r2r 0.1.0 (native)"
+  end
+end

@@ -1,0 +1,11 @@
+# expect: 8:3: `cases:` needs `forall:`; an example law runs once
+cli "t", version: "0.1.0" do
+  command :hi do
+    run do
+      "hi"
+    end
+  end
+  law :x, cases: 10 do
+    1 == 1
+  end
+end

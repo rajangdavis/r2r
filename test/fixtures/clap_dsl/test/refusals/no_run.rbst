@@ -1,0 +1,5 @@
+# expect: 3:3: command `hi` needs exactly one `run do ... end` block, got 0
+cli "t", version: "0.1.0" do
+  command :hi do
+  end
+end

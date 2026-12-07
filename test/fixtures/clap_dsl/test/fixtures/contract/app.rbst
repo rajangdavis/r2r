@@ -1,0 +1,14 @@
+# typed: true
+compose :remote do
+  part :calculator, external: true do
+    operation :add do
+      field :a, :i32
+      field :b, :i32
+    end
+  end
+  part :cli, dsl: :cli
+  output :binary do
+    entry :cli
+    connect :cli, to: :calculator, over: :mcp
+  end
+end

@@ -1,0 +1,116 @@
+# frozen_string_literal: true
+
+shader "gem_sdf" do
+  precision :highp
+  target :glsl_es300, :wgsl
+
+  uniform :u_res,  :vec2,  default: [1280.0, 720.0], label: "Viewport Resolution"
+  uniform :u_time, :float, default: 0.0, range: 0.0..3600.0, label: "Elapsed Time"
+  uniform :u_spin, :float, default: 0.65, range: 0.0..4.0,   label: "Spin Speed"
+  uniform :u_glow, :float, default: 1.25, range: 0.0..3.0,   label: "Ruby Glow"
+
+  struct :Hit do
+    field :d,      :float
+    field :mat_id, :int
+  end
+
+  fn :rot2, a: :float, returns: :mat2 do
+    c = cos(a)
+    s = sin(a)
+    mat2(c, -s, s, c)
+  end
+
+  fn :sd_octahedron, p: :vec3, s: :float, returns: :float do
+    ap = abs(p)
+    (ap.x + ap.y + ap.z - s) * 0.57735027
+  end
+
+  fn :sd_gem, p: :vec3, returns: :float do
+    oct_a = sd_octahedron(p, 0.85)
+    xz = rot2(0.785398) * p.xz
+    p_rot = vec3(xz.x, p.y * 0.82, xz.y)
+    oct_b = sd_octahedron(p_rot, 0.78)
+    crown = abs(p.y) - 0.62
+    max(max(oct_a, oct_b), crown)
+  end
+
+  fn :op_union, best_d: inout(:float), best_m: inout(:int), d: :float, mat_id: :int, returns: :void do
+    if d < best_d
+      best_d = d
+      best_m = mat_id
+    end
+  end
+
+  fn :map_scene, p: :vec3, t: :float, returns: :Hit do
+    xz = rot2(t * u_spin) * p.xz
+    yz = rot2(0.35 + sin(t * 0.5) * 0.15) * vec2(p.y, xz.y)
+    gem_p = vec3(xz.x, yz.x, yz.y)
+
+    best_d = 100.0
+    best_m = 0
+    op_union(best_d, best_m, sd_gem(gem_p), 1)
+    op_union(best_d, best_m, p.y + 1.05, 2)
+    Hit.new(d: best_d, mat_id: best_m)
+  end
+
+  fn :calc_normal, p: :vec3, t: :float, returns: :vec3 do
+    e = 0.0025
+    h1 = map_scene(p + vec3( e, -e, -e), t).d
+    h2 = map_scene(p + vec3(-e, -e,  e), t).d
+    h3 = map_scene(p + vec3(-e,  e, -e), t).d
+    h4 = map_scene(p + vec3( e,  e,  e), t).d
+    normalize(vec3(e, -e, -e) * h1 + vec3(-e, -e, e) * h2 + vec3(-e, e, -e) * h3 + vec3(e, e, e) * h4)
+  end
+
+  fragment do
+    aspect = u_res.x / max(u_res.y, 1.0)
+    uv = (v_uv - vec2(0.5)) * vec2(aspect, 1.0)
+
+    ro = vec3(0.0, 0.15, -2.65)
+    rd = normalize(vec3(uv, 1.65))
+
+    dist = 0.0
+    hit_mat = 0
+    32.times do |_step|
+      pos = ro + rd * dist
+      h = map_scene(pos, u_time)
+      if h.d < 0.002
+        hit_mat = h.mat_id
+        break
+      end
+      dist += h.d
+      if dist > 12.0
+        break
+      end
+    end
+
+    bg = mix(vec3(0.03, 0.01, 0.04), vec3(0.12, 0.02, 0.06), smoothstep(0.0, 1.0, 1.0 - length(uv)))
+    col = bg
+
+    if hit_mat > 0
+      p = ro + rd * dist
+      n = calc_normal(p, u_time)
+      light_dir = normalize(vec3(0.55, 0.80, -0.45))
+      half_v = normalize(light_dir - rd)
+
+      diff = max(dot(n, light_dir), 0.0)
+      fresnel = safe_pow(clamp(1.0 - max(dot(n, -rd), 0.0), 0.0, 1.0), 3.0)
+      spec = safe_pow(clamp(dot(n, half_v), 0.0, 1.0), 32.0)
+
+      if hit_mat == 1
+        ruby_core = vec3(0.72, 0.04, 0.14)
+        ruby_rim = vec3(1.00, 0.24, 0.42) * u_glow
+        col = ruby_core * (0.28 + 0.72 * diff) + ruby_rim * fresnel + vec3(1.0, 0.85, 0.90) * spec * 1.1
+      else
+        checker = floor(p.x * 2.0) + floor(p.z * 2.0)
+        tile = mod(checker, 2.0)
+        floor_base = mix(vec3(0.06, 0.04, 0.07), vec3(0.11, 0.06, 0.10), clamp(tile, 0.0, 1.0))
+        fade = 1.0 - smoothstep(1.5, 9.5, dist)
+        col = mix(bg, floor_base * (0.35 + 0.65 * diff) + vec3(0.55, 0.08, 0.18) * spec * 0.25, fade)
+      end
+    end
+
+    col = clamp(col, 0.0, 1.0)
+    vec4(col, 1.0)
+  end
+end

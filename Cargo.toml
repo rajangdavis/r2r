@@ -1,0 +1,38 @@
+[workspace]
+members = [
+  "crates/r2r-zero",
+  "crates/r2r-ir",
+  "crates/r2r-core",
+  "crates/r2r-clap",
+  "crates/r2r-jiff",
+  "crates/r2r-glsl",
+  "crates/r2r-fframes",
+  "crates/r2r-gpui",
+  "crates/r2r-ratatui",
+  "crates/r2r-rmcp",
+  "crates/r2r-hyper",
+  "crates/r2r-tower",
+  "crates/r2r-sql",
+  "crates/r2r-html",
+  "crates/r2r-jobs",
+  "crates/r2r-axum",
+  "crates/r2r-zero-dsl",
+  "crates/r2r-midir",
+  "crates/r2r-audio",
+  "crates/r2r-dsp",
+  "crates/r2r-nsh",
+  "crates/r2r-compose",
+  "crates/r2r-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+ruby-prism = "2.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

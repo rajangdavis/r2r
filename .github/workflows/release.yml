@@ -1,0 +1,320 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer version for dry-run packaging validation (without leading v, e.g. 0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-14
+          - target: x86_64-apple-darwin
+            os: macos-14
+    env:
+      RUSTFLAGS: "-Dwarnings"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF#refs/tags/v}"
+          else
+            version="${INPUT_VERSION:-}"
+            version="${version#v}"
+          fi
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid SemVer version: ${version}" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build r2r release binary
+        run: cargo build --release --locked -p r2r-cli --target ${{ matrix.target }}
+
+      - name: Stage and package single-binary tarball
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          stage="r2r-v${VERSION}-${TARGET}"
+          archive="${stage}.tar.gz"
+          rm -rf "${stage}" "${archive}"
+          mkdir -p "${stage}"
+
+          install -m 0755 "target/${TARGET}/release/r2r" "${stage}/r2r"
+          install -m 0644 LICENSE "${stage}/LICENSE"
+          install -m 0644 README.md "${stage}/README.md"
+
+          # Verify single-executable archive layout so mise exposes only r2r on PATH.
+          exec_count=0
+          exec_names=""
+          for f in "${stage}"/*; do
+            if [ -f "$f" ] && [ -x "$f" ]; then
+              exec_count=$((exec_count + 1))
+              exec_names="${exec_names} $(basename "$f")"
+            fi
+          done
+          if [ "${exec_count}" -ne 1 ] || [ "${exec_names}" != " r2r" ]; then
+            echo "ERROR: expected exactly 1 executable (r2r) in ${stage}, found ${exec_count}:${exec_names}" >&2
+            exit 1
+          fi
+
+          tar -czf "${archive}" "${stage}"
+
+          # Guard against accidentally packaging helper scripts in release tarballs.
+          listing="$(tar -tzf "${archive}")"
+          if printf '%s\n' "${listing}" | grep -q "assemble_monorepo"; then
+            echo "ERROR: assemble_monorepo must never be included in release tarballs" >&2
+            exit 1
+          fi
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${archive}" > "${archive}.sha256"
+          else
+            shasum -a 256 "${archive}" > "${archive}.sha256"
+          fi
+          cat "${archive}.sha256"
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2r-${{ matrix.target }}
+          path: |
+            r2r-v${{ steps.meta.outputs.version }}-${{ matrix.target }}.tar.gz
+            r2r-v${{ steps.meta.outputs.version }}-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: Assemble SHA256SUMS, Render Packages & Release
+    needs: [build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0.7"
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF#refs/tags/v}"
+          else
+            version="${INPUT_VERSION:-}"
+            version="${version#v}"
+          fi
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid SemVer version: ${version}" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Download built target tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: r2r-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate sorted SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            LC_ALL=C sha256sum r2r-v*.tar.gz | sort -k2,2 > SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+
+      - name: Compute source tarball SHA-256 and render packages
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          src_tar="/tmp/r2r-${VERSION}.tar.gz"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/v${VERSION}.tar.gz" -o "${src_tar}"
+          else
+            git archive --format=tar.gz --prefix="r2r-${VERSION}/" HEAD -o "${src_tar}"
+          fi
+          source_sha="$(sha256sum "${src_tar}" | awk '{print $1}')"
+          echo "source_sha=${source_sha}"
+
+          ruby packaging/render_packages.rb \
+            --version "${VERSION}" \
+            --checksums dist/SHA256SUMS \
+            --source-sha256 "${source_sha}" \
+            --out dist/packages
+
+          ruby -c dist/packages/homebrew/Formula/r2r.rb
+
+      - name: Upload rendered package manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/packages
+          if-no-files-found: error
+
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/r2r-v*.tar.gz
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/r2r-v*.tar.gz
+            dist/SHA256SUMS
+          body: |
+            ## Install r2r v${{ steps.meta.outputs.version }}
+
+            ### Homebrew (macOS / Linux)
+            ```sh
+            brew install rajangdavis/tap/r2r
+            ```
+
+            ### Arch Linux / Omarchy (AUR)
+            ```sh
+            # Prebuilt binary
+            omarchy pkg aur add r2r-bin
+            # or: yay -S r2r-bin
+
+            # Build from source
+            yay -S r2r
+            ```
+
+            ### mise
+            ```sh
+            mise use -g github:rajangdavis/r2r
+            ```
+
+            Verify release artifacts with `SHA256SUMS` or GitHub Artifact Attestations (`gh attestation verify`).
+
+  publish-packages:
+    name: Publish Homebrew Tap & AUR Packages
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download rendered package manifests
+        uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist/packages
+
+      - name: Publish Homebrew Formula to rajangdavis/homebrew-tap
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping Homebrew tap push."
+            exit 0
+          fi
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/rajangdavis/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp dist/packages/homebrew/Formula/r2r.rb tap/Formula/r2r.rb
+          cd tap
+          git config user.name "r2r-release-bot"
+          git config user.email "release@r2rkernel.org"
+          git add Formula/r2r.rb
+          if git diff --cached --quiet; then
+            echo "Formula/r2r.rb already up to date."
+          else
+            git commit -m "r2r ${VERSION}"
+            git push origin HEAD
+          fi
+
+      - name: Publish AUR packages (r2r-bin and r2r)
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "AUR_SSH_PRIVATE_KEY not configured; skipping AUR push."
+            exit 0
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+
+          for pkg in r2r-bin r2r; do
+            rm -rf "aur-${pkg}"
+            git clone "ssh://aur@aur.archlinux.org/${pkg}.git" "aur-${pkg}"
+            cp "dist/packages/aur/${pkg}/PKGBUILD" "aur-${pkg}/PKGBUILD"
+            cp "dist/packages/aur/${pkg}/.SRCINFO" "aur-${pkg}/.SRCINFO"
+            (
+              cd "aur-${pkg}"
+              git config user.name "r2r-release-bot"
+              git config user.email "release@r2rkernel.org"
+              git add PKGBUILD .SRCINFO
+              if git diff --cached --quiet; then
+                echo "AUR ${pkg} already up to date."
+              else
+                git commit -m "${pkg} ${VERSION}"
+                git push origin master
+              fi
+            )
+          done

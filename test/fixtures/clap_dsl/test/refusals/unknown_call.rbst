@@ -1,0 +1,4 @@
+# expect: 3:3: unknown DSL call `tool` (valid in `cli`: args, command, helper, law, rust_crate, rust_item, rust_fn, use_bindings)
+cli "t", version: "0.1.0" do
+  tool :x
+end

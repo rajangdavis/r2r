@@ -1,0 +1,54 @@
+# Part of examples/themes.rbst (required from its `ui` block): the preview and its tab bar.
+
+fragment dsl: :ui do
+  # The preview, to Oat's rules (oat.ink, v1.1.0 CSS): at Oat's 16px base, @space is --space-1 (0.25rem), @radius is
+  # --radius-medium (half of it small, double large), and @text_size is --text-regular, so 7/8 of it is --text-7
+  # (14px) and 3/4 is --text-8 (12px). The tab bar is Oat's Tabs; each tab is its own view.
+  view :Preview do
+    # min_w: 0 lets the preview narrow below its longest line, so its text wraps instead of running off.
+    column :flex_1, :h_full, min_w: 0, bg: :background, color: :foreground, font: :font_sans, text_size: :text_size do
+      row px: @space * 8, pt: @space * 6, pb: @space * 2 do
+        row :items_center, gap: :space, p: :space, rounded: :radius, bg: :muted do
+          button "Basics", on_click: [:show_tab, 0], px: @space * 3, py: @space * 2, rounded: :radius,
+                           text_size: @text_size * 7 / 8, weight: :medium, bg: (@tab == 0 ? @background : @muted),
+                           color: (@tab == 0 ? @foreground : @muted_foreground), hover: { color: :foreground }
+          button "Navigation", on_click: [:show_tab, 1], px: @space * 3, py: @space * 2, rounded: :radius,
+                               text_size: @text_size * 7 / 8, weight: :medium, bg: (@tab == 1 ? @background : @muted),
+                               color: (@tab == 1 ? @foreground : @muted_foreground), hover: { color: :foreground }
+          button "Data", on_click: [:show_tab, 2], px: @space * 3, py: @space * 2, rounded: :radius,
+                         text_size: @text_size * 7 / 8, weight: :medium, bg: (@tab == 2 ? @background : @muted),
+                         color: (@tab == 2 ? @foreground : @muted_foreground), hover: { color: :foreground }
+          button "Forms", on_click: [:show_tab, 3], px: @space * 3, py: @space * 2, rounded: :radius,
+                          text_size: @text_size * 7 / 8, weight: :medium, bg: (@tab == 3 ? @background : @muted),
+                          color: (@tab == 3 ? @foreground : @muted_foreground), hover: { color: :foreground }
+          button "Layout", on_click: [:show_tab, 4], px: @space * 3, py: @space * 2, rounded: :radius,
+                           text_size: @text_size * 7 / 8, weight: :medium, bg: (@tab == 4 ? @background : @muted),
+                           color: (@tab == 4 ? @foreground : @muted_foreground), hover: { color: :foreground }
+          button "Motion", on_click: [:show_tab, 5], px: @space * 3, py: @space * 2, rounded: :radius,
+                           text_size: @text_size * 7 / 8, weight: :medium, bg: (@tab == 5 ? @background : @muted),
+                           color: (@tab == 5 ? @foreground : @muted_foreground), hover: { color: :foreground }
+        end
+      end
+      column :flex_1, px: @space * 8, py: @space * 4, scroll: :y do
+        if @tab == 0
+          basics_page
+        end
+        if @tab == 1
+          nav_page
+        end
+        if @tab == 2
+          data_page
+        end
+        if @tab == 3
+          forms_page
+        end
+        if @tab == 4
+          layout_page
+        end
+        if @tab == 5
+          motion_page
+        end
+      end
+    end
+  end
+end

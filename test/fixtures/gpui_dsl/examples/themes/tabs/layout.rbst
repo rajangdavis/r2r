@@ -1,0 +1,42 @@
+# Part of examples/themes.rbst (required from its `ui` block): the Layout tab.
+
+fragment dsl: :ui do
+  # Responsive layout: views read the window's size (`window_width`, `window_height`, in pixels) and lay out from
+  # it. Resize the window: the cards go from one column to two to three, and the note shows only when it is wide.
+  # The preview is the window less the 400px editor and its own padding (@space * 8 a side); the gaps are
+  # @space * 4.
+  view :LayoutPage do
+    column gap: @space * 6, pb: @space * 8 do
+      column gap: @space * 2 do
+        text "Responsive layout", text_size: @text_size * 3 / 2, weight: :semibold
+        text "Window #{window_width} × #{window_height}px: " +
+             (window_width >= 1300 ? "three columns" : (window_width >= 1000 ? "two columns" : "one column")),
+             text_size: @text_size * 7 / 8, color: :muted_foreground
+      end
+      if window_width >= 1300
+        text "Wide window: this note shows only at 1300px and more.", p: :space, rounded: :radius, bg: :accent,
+                                                                       text_size: @text_size * 7 / 8
+      end
+      row :flex_wrap, gap: @space * 4 do
+        column gap: @space * 2, p: @space * 6, rounded: :radius, border: 1, border_color: :border, bg: :card,
+               w: (window_width >= 1300 ? (window_width - 400 - @space * 24) / 3 : (window_width >= 1000 ? (window_width - 400 - @space * 20) / 2 : window_width - 400 - @space * 16)) do
+          text "Breakpoints", weight: :semibold
+          text "Below 1000px one column, below 1300px two, then three.", color: :muted_foreground,
+                                                                          text_size: @text_size * 7 / 8
+        end
+        column gap: @space * 2, p: @space * 6, rounded: :radius, border: 1, border_color: :border, bg: :card,
+               w: (window_width >= 1300 ? (window_width - 400 - @space * 24) / 3 : (window_width >= 1000 ? (window_width - 400 - @space * 20) / 2 : window_width - 400 - @space * 16)) do
+          text "Widths from the window", weight: :semibold
+          text "Each card's width is an expression over window_width, so the row wraps where it should.",
+               color: :muted_foreground, text_size: @text_size * 7 / 8
+        end
+        column gap: @space * 2, p: @space * 6, rounded: :radius, border: 1, border_color: :border, bg: :card,
+               w: (window_width >= 1300 ? (window_width - 400 - @space * 24) / 3 : (window_width >= 1000 ? (window_width - 400 - @space * 20) / 2 : window_width - 400 - @space * 16)) do
+          text "Re-rendered on resize", weight: :semibold
+          text "gpui redraws every view when the window is resized, so nothing subscribes to the size.",
+               color: :muted_foreground, text_size: @text_size * 7 / 8
+        end
+      end
+    end
+  end
+end

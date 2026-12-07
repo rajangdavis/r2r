@@ -1,0 +1,11 @@
+# expect: 8:13: an example law takes no parameters; add `forall: :Args` to quantify over inputs
+cli "t", version: "0.1.0" do
+  command :hi do
+    run do
+      "hi"
+    end
+  end
+  law :x do |a|
+    a == a
+  end
+end

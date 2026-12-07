@@ -1,0 +1,11 @@
+# expect: 4:5: `-h` and `-V` are clap's help and version flags
+cli "t", version: "0.1.0" do
+  args :P do
+    flag :hard, short: "h"
+  end
+  command :hi do
+    run do
+      "hi"
+    end
+  end
+end

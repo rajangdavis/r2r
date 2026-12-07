@@ -1,0 +1,11 @@
+# expect: 8:3: args `Q` is not declared above (none is declared above)
+cli "t", version: "0.1.0" do
+  command :hi do
+    run do
+      "hi"
+    end
+  end
+  law :x, forall: :Q do |a|
+    a == a
+  end
+end

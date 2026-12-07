@@ -1,0 +1,11 @@
+[package]
+name = "r2r-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+r2r-zero = { path = "../r2r-zero" }
+ruby-prism.workspace = true
+serde.workspace = true
+serde_json.workspace = true

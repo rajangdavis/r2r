@@ -1,0 +1,14 @@
+# expect: 11:25: `b` is not a field of P (fields: a); did you mean `a`?
+cli "t", version: "0.1.0" do
+  args :P do
+    arg :a, :i64
+  end
+  command :hi do
+    run do
+      "hi"
+    end
+  end
+  law :x, forall: :P do |b|
+    b == b
+  end
+end

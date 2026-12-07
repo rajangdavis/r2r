@@ -1,0 +1,70 @@
+# typed: true
+# A small integer calculator. Laws quantify over exactly the values the CLI accepts:
+# the same `min:`/`max:` that clap enforces at parse time bound the generated inputs.
+cli "calc", version: "0.1.0", about: "Integer calculator with laws" do
+  args :Pair do
+    arg :a, :i64, help: "left operand", min: -1_000_000_000, max: 1_000_000_000
+    arg :b, :i64, help: "right operand", min: -1_000_000_000, max: 1_000_000_000
+  end
+
+  args :Scale do
+    arg :n, :i64, help: "value to scale", min: -1_000, max: 1_000
+    option :times, :i64, short: "t", help: "multiplier", default: 2, min: 0, max: 1_000
+    flag :negate, short: "n", help: "flip the sign of the result"
+  end
+
+  helper :add, args: %i[i64 i64], returns: :i64 do |a, b|
+    a + b
+  end
+
+  helper :sub, args: %i[i64 i64], returns: :i64 do |a, b|
+    a - b
+  end
+
+  helper :scale, args: %i[i64 i64 bool], returns: :i64 do |n, times, negate|
+    v = n * times
+    negate ? -v : v
+  end
+
+  command :add, args: :Pair, about: "Add two integers" do
+    run do |a, b|
+      add(a, b).to_s
+    end
+  end
+
+  command :sub, args: :Pair, about: "Subtract b from a" do
+    run do |a, b|
+      sub(a, b).to_s
+    end
+  end
+
+  command :scale, args: :Scale, about: "Multiply n by --times" do
+    run do |n, times, negate|
+      scale(n, times, negate).to_s
+    end
+  end
+
+  command :about do
+    run do
+      "calc: integer arithmetic, overflow-checked"
+    end
+  end
+
+  # Property laws: compiled to proptest over the args' declared domain.
+  law :add_commutes, forall: :Pair do |a, b|
+    add(a, b) == add(b, a)
+  end
+
+  law :sub_inverts_add, forall: :Pair do |a, b|
+    sub(add(a, b), b) == a
+  end
+
+  law :negate_flips_sign, forall: :Scale do |n, times|
+    scale(n, times, true) == -scale(n, times, false)
+  end
+
+  # An example law: no forall, checked once.
+  law :zero_identity do
+    add(0, 0) == 0 && sub(5, 5) == 0
+  end
+end

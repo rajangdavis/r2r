@@ -1,0 +1,273 @@
+# Part of examples/themes.rbst (required from its `ui` block): the editor panel (fixed colors, so it stays readable whatever the theme does).
+
+fragment dsl: :ui do
+  view :Editor do
+    row :size_full, bg: 0x111113, color: 0xe5e5e5 do
+      column :h_full, w: 400, p: 4, gap: 2, bg: 0x18181b, scroll: :y do
+        text "Theme: #{@name}", text_size: :lg
+        text @status, text_size: :sm, color: 0xa1a1aa
+        text_input bind: :name, placeholder: "Save as (name, Enter)", on_submit: :save_as, px: 2, py: 1, rounded: :sm, bg: 0x27272a
+        select bind: :name, options: data_files("themes", ".json"), on_change: :load_theme, px: 2, py: 1, rounded: :sm, bg: 0x27272a
+        upload "Import theme file…", on_pick: :import_theme, px: 2, py: 1, rounded: :sm, bg: 0x27272a,
+                                     hover: { bg: 0x3f3f46 }, tooltip: "Open a theme .json saved anywhere"
+
+        # Invert: every color's lightness flipped, hue and saturation kept (dark theme <-> light theme). Exact, so
+        # unticking restores the colors.
+        row :items_center, gap: 2, pt: 2, on_click: :toggle_invert do
+          if @inverted
+            row :items_center, :justify_center, w: 16, h: 16, rounded: :sm, bg: 0xe5e5e5 do
+              icon :check, size: 14, color: 0x18181b
+            end
+          else
+            div :border_1, w: 16, h: 16, rounded: :sm, border_color: 0x52525b
+          end
+          text "Invert (light <-> dark)", text_size: :sm
+        end
+        text "Colors: pick, or type hex and press Enter. The picker dims colors that miss a pair's contrast", text_size: :sm,
+                                                                                                            color: 0xa1a1aa, pt: 2
+        row :items_center, gap: 2 do
+          color_picker bind: :background, against: [[:foreground, 4.5, "foreground"], [:muted_foreground, 4.5, "muted-foreground"]], invert_too: true
+          text "background", :flex_1, text_size: :sm
+          text "#{contrast(@background, @foreground).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@background, @foreground) >= 4.5 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with foreground (needs 4.5:1)"
+          text "inv #{contrast(invert(@background), invert(@foreground)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@background), invert(@foreground)) >= 4.5 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with foreground with the theme inverted (needs 4.5:1)"
+          text_input value: "#" + @background.to_s(16).rjust(6, "0"), on_submit: :set_background, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :foreground, against: [[:background, 4.5, "background"], [:card, 4.5, "card"]], invert_too: true
+          text "foreground", :flex_1, text_size: :sm
+          text "#{contrast(@foreground, @background).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@foreground, @background) >= 4.5 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with background (needs 4.5:1)"
+          text "inv #{contrast(invert(@foreground), invert(@background)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@foreground), invert(@background)) >= 4.5 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with background with the theme inverted (needs 4.5:1)"
+          text_input value: "#" + @foreground.to_s(16).rjust(6, "0"), on_submit: :set_foreground, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :card, against: [[:foreground, 4.5, "foreground"]], invert_too: true
+          text "card", :flex_1, text_size: :sm
+          text "#{contrast(@card, @foreground).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@card, @foreground) >= 4.5 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with foreground (needs 4.5:1)"
+          text "inv #{contrast(invert(@card), invert(@foreground)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@card), invert(@foreground)) >= 4.5 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with foreground with the theme inverted (needs 4.5:1)"
+          text_input value: "#" + @card.to_s(16).rjust(6, "0"), on_submit: :set_card, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :primary, against: [[:primary_foreground, 4.5, "primary-foreground"]], invert_too: true
+          text "primary", :flex_1, text_size: :sm
+          text "#{contrast(@primary, @primary_foreground).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@primary, @primary_foreground) >= 4.5 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with primary_foreground (needs 4.5:1)"
+          text "inv #{contrast(invert(@primary), invert(@primary_foreground)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@primary), invert(@primary_foreground)) >= 4.5 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with primary_foreground with the theme inverted (needs 4.5:1)"
+          text_input value: "#" + @primary.to_s(16).rjust(6, "0"), on_submit: :set_primary, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :primary_foreground, against: [[:primary, 4.5, "primary"]], invert_too: true
+          text "primary-foreground", :flex_1, text_size: :sm
+          text "#{contrast(@primary_foreground, @primary).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@primary_foreground, @primary) >= 4.5 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with primary (needs 4.5:1)"
+          text "inv #{contrast(invert(@primary_foreground), invert(@primary)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@primary_foreground), invert(@primary)) >= 4.5 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with primary with the theme inverted (needs 4.5:1)"
+          text_input value: "#" + @primary_foreground.to_s(16).rjust(6, "0"), on_submit: :set_primary_foreground, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :secondary, against: [[:secondary_foreground, 4.5, "secondary-foreground"]], invert_too: true
+          text "secondary", :flex_1, text_size: :sm
+          text "#{contrast(@secondary, @secondary_foreground).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@secondary, @secondary_foreground) >= 4.5 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with secondary_foreground (needs 4.5:1)"
+          text "inv #{contrast(invert(@secondary), invert(@secondary_foreground)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@secondary), invert(@secondary_foreground)) >= 4.5 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with secondary_foreground with the theme inverted (needs 4.5:1)"
+          text_input value: "#" + @secondary.to_s(16).rjust(6, "0"), on_submit: :set_secondary, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :secondary_foreground, against: [[:secondary, 4.5, "secondary"]], invert_too: true
+          text "secondary-foreground", :flex_1, text_size: :sm
+          text "#{contrast(@secondary_foreground, @secondary).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@secondary_foreground, @secondary) >= 4.5 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with secondary (needs 4.5:1)"
+          text "inv #{contrast(invert(@secondary_foreground), invert(@secondary)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@secondary_foreground), invert(@secondary)) >= 4.5 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with secondary with the theme inverted (needs 4.5:1)"
+          text_input value: "#" + @secondary_foreground.to_s(16).rjust(6, "0"), on_submit: :set_secondary_foreground, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :muted_foreground, against: [[:background, 4.5, "background"], [:muted, 4.5, "muted"], [:card, 4.5, "card"]], invert_too: true
+          text "muted-foreground", :flex_1, text_size: :sm
+          text "#{contrast(@muted_foreground, @background).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@muted_foreground, @background) >= 4.5 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with background (needs 4.5:1)"
+          text "inv #{contrast(invert(@muted_foreground), invert(@background)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@muted_foreground), invert(@background)) >= 4.5 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with background with the theme inverted (needs 4.5:1)"
+          text_input value: "#" + @muted_foreground.to_s(16).rjust(6, "0"), on_submit: :set_muted_foreground, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :danger, against: [[:danger_foreground, 4.5, "danger-foreground"]], invert_too: true
+          text "danger", :flex_1, text_size: :sm
+          text "#{contrast(@danger, @danger_foreground).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@danger, @danger_foreground) >= 4.5 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with danger_foreground (needs 4.5:1)"
+          text "inv #{contrast(invert(@danger), invert(@danger_foreground)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@danger), invert(@danger_foreground)) >= 4.5 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with danger_foreground with the theme inverted (needs 4.5:1)"
+          text_input value: "#" + @danger.to_s(16).rjust(6, "0"), on_submit: :set_danger, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :success, against: [[:background, 4.5, "background"]], invert_too: true
+          text "success", :flex_1, text_size: :sm
+          text "#{contrast(@success, @background).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@success, @background) >= 4.5 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with background (needs 4.5:1)"
+          text "inv #{contrast(invert(@success), invert(@background)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@success), invert(@background)) >= 4.5 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with background with the theme inverted (needs 4.5:1)"
+          text_input value: "#" + @success.to_s(16).rjust(6, "0"), on_submit: :set_success, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :warning, against: [[:background, 4.5, "background"]], invert_too: true
+          text "warning", :flex_1, text_size: :sm
+          text "#{contrast(@warning, @background).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@warning, @background) >= 4.5 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with background (needs 4.5:1)"
+          text "inv #{contrast(invert(@warning), invert(@background)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@warning), invert(@background)) >= 4.5 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with background with the theme inverted (needs 4.5:1)"
+          text_input value: "#" + @warning.to_s(16).rjust(6, "0"), on_submit: :set_warning, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :border
+          text "border", :flex_1, text_size: :sm
+          text_input value: "#" + @border.to_s(16).rjust(6, "0"), on_submit: :set_border, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :muted, against: [[:muted_foreground, 4.5, "muted-foreground"]], invert_too: true
+          text "muted", :flex_1, text_size: :sm
+          text "#{contrast(@muted, @muted_foreground).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@muted, @muted_foreground) >= 4.5 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with muted_foreground (needs 4.5:1)"
+          text "inv #{contrast(invert(@muted), invert(@muted_foreground)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@muted), invert(@muted_foreground)) >= 4.5 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with muted_foreground with the theme inverted (needs 4.5:1)"
+          text_input value: "#" + @muted.to_s(16).rjust(6, "0"), on_submit: :set_muted, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :accent, against: [[:foreground, 4.5, "foreground"]], invert_too: true
+          text "accent", :flex_1, text_size: :sm
+          text "#{contrast(@accent, @foreground).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@accent, @foreground) >= 4.5 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with foreground (needs 4.5:1)"
+          text "inv #{contrast(invert(@accent), invert(@foreground)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@accent), invert(@foreground)) >= 4.5 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with foreground with the theme inverted (needs 4.5:1)"
+          text_input value: "#" + @accent.to_s(16).rjust(6, "0"), on_submit: :set_accent, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :input, against: [[:background, 3.0, "background"]], invert_too: true
+          text "input", :flex_1, text_size: :sm
+          text "#{contrast(@input, @background).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@input, @background) >= 3.0 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with background (needs 3:1)"
+          text "inv #{contrast(invert(@input), invert(@background)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@input), invert(@background)) >= 3.0 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with background with the theme inverted (needs 3.0:1)"
+          text_input value: "#" + @input.to_s(16).rjust(6, "0"), on_submit: :set_input, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :ring, against: [[:background, 3.0, "background"]], invert_too: true
+          text "ring", :flex_1, text_size: :sm
+          text "#{contrast(@ring, @background).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@ring, @background) >= 3.0 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with background (needs 3:1)"
+          text "inv #{contrast(invert(@ring), invert(@background)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@ring), invert(@background)) >= 3.0 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with background with the theme inverted (needs 3.0:1)"
+          text_input value: "#" + @ring.to_s(16).rjust(6, "0"), on_submit: :set_ring, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          color_picker bind: :danger_foreground, against: [[:danger, 4.5, "danger"]], invert_too: true
+          text "danger-foreground", :flex_1, text_size: :sm
+          text "#{contrast(@danger_foreground, @danger).round(1)}:1", text_size: :xs,
+                                                    color: (contrast(@danger_foreground, @danger) >= 4.5 ? 0x6cc070 : 0xf4807b),
+                                                    tooltip: "Contrast with danger (needs 4.5:1)"
+          text "inv #{contrast(invert(@danger_foreground), invert(@danger)).round(1)}:1", text_size: :xs,
+               color: (contrast(invert(@danger_foreground), invert(@danger)) >= 4.5 ? 0x6cc070 : 0xf4807b),
+               tooltip: "Contrast with danger with the theme inverted (needs 4.5:1)"
+          text_input value: "#" + @danger_foreground.to_s(16).rjust(6, "0"), on_submit: :set_danger_foreground, w: 88, px: 2, rounded: :sm,
+                     bg: 0x27272a
+        end
+
+        text "Fonts (installed families)", text_size: :sm, color: 0xa1a1aa, pt: 2
+        row :items_center, gap: 2 do
+          text "sans", :flex_1
+          select bind: :font_sans, options: :system_fonts, w: 240, px: 2, py: 1, rounded: :sm, bg: 0x27272a
+        end
+        row :items_center, gap: 2 do
+          text "mono", :flex_1
+          select bind: :font_mono, options: :system_fonts, w: 240, px: 2, py: 1, rounded: :sm, bg: 0x27272a
+        end
+
+        text "Sizes (pixels): use - and +, or type a number and press Enter", text_size: :sm, color: 0xa1a1aa, pt: 2
+        row :items_center, gap: 1 do
+          text "text size", :flex_1, text_size: :sm
+          button "-", on_click: :text_smaller, px: 2, rounded: :sm, bg: 0x27272a, hover: { bg: 0x3f3f46 }
+          text_input value: @text_size.to_s, on_submit: :set_text_size, w: 48, px: 2, rounded: :sm, bg: 0x27272a
+          button "+", on_click: :text_bigger, px: 2, rounded: :sm, bg: 0x27272a, hover: { bg: 0x3f3f46 }
+        end
+        row :items_center, gap: 1 do
+          text "space unit", :flex_1, text_size: :sm
+          button "-", on_click: :space_smaller, px: 2, rounded: :sm, bg: 0x27272a, hover: { bg: 0x3f3f46 }
+          text_input value: @space.to_s, on_submit: :set_space, w: 48, px: 2, rounded: :sm, bg: 0x27272a
+          button "+", on_click: :space_bigger, px: 2, rounded: :sm, bg: 0x27272a, hover: { bg: 0x3f3f46 }
+        end
+        row :items_center, gap: 1 do
+          text "radius", :flex_1, text_size: :sm
+          button "-", on_click: :radius_smaller, px: 2, rounded: :sm, bg: 0x27272a, hover: { bg: 0x3f3f46 }
+          text_input value: @radius.to_s, on_submit: :set_radius, w: 48, px: 2, rounded: :sm, bg: 0x27272a
+          button "+", on_click: :radius_bigger, px: 2, rounded: :sm, bg: 0x27272a, hover: { bg: 0x3f3f46 }
+        end
+      end
+      preview
+      if @toast != ""
+        # Oat's toast: a card with a 4px accent edge in the variant color, a title and a muted message.
+        overlay at: :bottom_right do
+          row :border_1, :overflow_hidden, w: 320, rounded: :radius, bg: :card, color: :foreground, border_color: :border,
+                                           shadow: :md, font: :font_sans, appear: true do
+            div w: 4, bg: :success
+            column :flex_1, gap: :space, px: @space * 4, py: @space * 5, text_size: @text_size * 7 / 8 do
+              text "Done", weight: :medium
+              text @toast, color: :muted_foreground
+            end
+          end
+        end
+      end
+    end
+  end
+end

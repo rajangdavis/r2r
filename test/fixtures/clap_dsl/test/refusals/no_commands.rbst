@@ -1,0 +1,6 @@
+# expect: 2:1: a cli needs at least one `command`
+cli "t", version: "0.1.0" do
+  args :P do
+    arg :a, :i64
+  end
+end

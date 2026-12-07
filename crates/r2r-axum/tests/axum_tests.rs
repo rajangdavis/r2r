@@ -1,0 +1,969 @@
+use r2r_axum::{build_reflection, compile, emit_files, AxumDomain, AxumServerDomain};
+use r2r_core::domain::{Domain, DomainRegistry};
+use r2r_core::effects::EffectPolicyPass;
+use r2r_core::invariants::{CompilePolicy, InvariantPass, InvariantSuite};
+use r2r_core::profile::Profiler;
+use r2r_core::reflect::Effect;
+use r2r_hyper::TlsProfile;
+use r2r_sql::SqlAdapter;
+
+#[test]
+fn starter_application_hello_web() {
+    let src = r##"
+application "hello_web", version: "0.1.0" do
+  set :rust, :none
+  set :port, 8080
+  get "/", description: "Root greeting" do
+    text("hello")
+  end
+end
+"##;
+    let mut profiler = Profiler::new("hello_web.rbst", src.len());
+    let (table, files) = AxumDomain.compile_emit("hello_web.rbst", src, &mut profiler).unwrap();
+    assert_eq!(table.compiler, "r2r-axum");
+    assert_eq!(table.domain, "web");
+    assert_eq!(table.root_keyword, "application");
+    assert!(table.pure_dsl);
+    assert_eq!(table.rust_items_count, 0);
+    assert_eq!(table.entrypoints.len(), 1);
+    assert_eq!(table.entrypoints[0].name, "GET /");
+    assert!(files.contains_key("Cargo.toml"));
+    assert!(files.contains_key("src/main.rs"));
+    assert!(files.contains_key("src/routes.rs"));
+    assert!(files.contains_key("src/listener.rs"));
+    assert!(!files.contains_key("src/tls.rs"));
+    assert!(!files.contains_key("src/db.rs"));
+    let suite = InvariantSuite::default_universal();
+    suite.run(&table, &files, &CompilePolicy::default()).unwrap();
+}
+
+#[test]
+fn real_example_add_flat_server_form() {
+    let src = r##"
+# typed: true
+server "calculator", version: "0.1.0"
+set :port, 8080
+
+params :CalcParams do
+  field :a, :i32, in: :query
+  field :b, :i32, in: :query
+end
+
+get "/add", params: :CalcParams, description: "Add two integers" do
+  text((params[:a] + params[:b]).to_s)
+end
+
+params :UserId do
+  field :id, :i64, in: :path
+end
+
+get "/users/:id", params: :UserId, description: "One user's id, as JSON" do
+  json(params[:id])
+end
+
+cmd_fn :nap, program: "sleep", argv: ["2"], args: [], returns: :string
+
+get "/slow", description: "Answers after about 2 seconds" do
+  text("slept#{rust(:nap)}")
+end
+"##;
+    let mut reg = DomainRegistry::new();
+    reg.register(Box::new(AxumDomain)).unwrap();
+    reg.register(Box::new(AxumServerDomain)).unwrap();
+    let domain = reg.get_by_root("server").expect("server domain registered");
+    let mut profiler = Profiler::new("add/config/application.rbst", src.len());
+    let (table, files) = domain.compile_emit("add/config/application.rbst", src, &mut profiler).unwrap();
+    assert_eq!(table.root_keyword, "server");
+    assert_eq!(table.unit_name, "calculator");
+    assert_eq!(table.types.len(), 2);
+    assert_eq!(table.entrypoints.len(), 3);
+    assert_eq!(table.externs.len(), 1);
+    assert_eq!(table.externs[0].name, "nap");
+    let slow = table.entrypoints.iter().find(|e| e.name == "GET /slow").unwrap();
+    assert!(slow.effects.contains(&Effect::Io));
+    assert!(slow.effects.contains(&Effect::Net));
+    assert!(files["src/routes.rs"].contains("pub struct CalcParams"));
+    assert!(files["src/routes.rs"].contains("pub struct UserId"));
+}
+
+#[test]
+fn real_example_notes_sqlite_composed() {
+    let src = r##"
+server "notes", version: "0.1.0"
+set :port, 8084
+database :sqlite, path: "notes.sqlite3", env: "DATABASE_PATH"
+migrations "db/migrate"
+
+record :Note do
+  field :id, :i64
+  field :body, :string
+  field :created_at, :string
+  field :tag, :string, optional: true
+end
+
+query :recent_notes, args: { limit: :i64 }, returns: list(:Note), sql: <<~SQL
+  SELECT id, body, created_at, tag FROM notes ORDER BY id DESC LIMIT :limit
+SQL
+
+query :find_note, args: { id: :i64 }, returns: :Note?, sql: "SELECT id, body, created_at, tag FROM notes WHERE id = :id"
+
+query :add_note, args: { body: :string }, returns: :i64, sql: <<~SQL
+  INSERT INTO notes (body, created_at) VALUES (:body, datetime('now')) RETURNING id
+SQL
+
+execute :delete_note, args: { id: :i64 }, sql: "DELETE FROM notes WHERE id = :id"
+
+params :NewNote do
+  field :body, :string, in: :form
+end
+
+params :NoteId do
+  field :id, :i64, in: :path
+end
+
+post "/notes", params: :NewNote do
+  add_note(body: params[:body]).to_s
+end
+
+get "/notes" do
+  json(recent_notes(limit: 20))
+end
+
+get "/notes/:id", params: :NoteId do
+  json(find_note(id: params[:id]))
+end
+
+delete "/notes/:id", params: :NoteId do
+  delete_note(id: params[:id]).to_s
+end
+"##;
+    let ir = compile("notes/config/application.rbst", src).unwrap();
+    assert_eq!(ir.hyper.port, 8084);
+    assert_eq!(ir.sql.database.as_ref().unwrap().adapter, SqlAdapter::Sqlite);
+    assert_eq!(ir.sql.migrations.as_deref(), Some("db/migrate"));
+    assert_eq!(ir.sql.records.len(), 1);
+    assert_eq!(ir.sql.queries.len(), 3);
+    assert_eq!(ir.sql.executes.len(), 1);
+    let table = build_reflection(&ir);
+    let post_notes = table.entrypoints.iter().find(|e| e.name == "POST /notes").unwrap();
+    assert!(post_notes.effects.contains(&Effect::DbWrite));
+    let get_notes = table.entrypoints.iter().find(|e| e.name == "GET /notes").unwrap();
+    assert!(get_notes.effects.contains(&Effect::DbRead));
+    let files = emit_files(&ir);
+    assert!(files.contains_key("src/db.rs"));
+    assert!(files["src/db.rs"].contains("pub struct Note"));
+    assert!(files["src/main.rs"].contains("mod db;"));
+}
+
+#[test]
+fn real_example_views_forms_and_settings() {
+    let src = r##"
+server "views", version: "0.1.0"
+set :port, 8091
+set :views, "app/views"
+set :layout, :layout
+
+params :SignupForm do
+  field :name, :string, in: :form, min_length: 3, max_length: 8
+  field :email, :string, in: :form, min_length: 3, max_length: 40
+end
+
+params :Greeting do
+  field :show, :string, in: :query, optional: true
+end
+
+get "/signup", description: "The signup form" do
+  render :signup, locals: { title: "Sign up", name: "", email: "", error: "" }
+end
+
+post "/signup", params: :SignupForm do
+  render :thanks, locals: { title: "Thanks", name: params[:name] }
+end
+
+get "/greeting", params: :Greeting do
+  render :greeting, layout: false, locals: { show: true }
+end
+"##;
+    let ir = compile("views/config/application.rbst", src).unwrap();
+    assert_eq!(ir.html.options.views_dir.as_deref(), Some("app/views"));
+    assert_eq!(ir.html.options.default_layout.as_deref(), Some("layout"));
+    let files = emit_files(&ir);
+    assert!(files.contains_key("src/views.rs"));
+    assert!(files["src/routes.rs"].contains("pub fn check(&self)"));
+    assert!(files["src/routes.rs"].contains("at least 3 characters"));
+}
+
+#[test]
+fn real_r2rkernel_org_application_block_pure() {
+    let src = r##"
+application "r2rkernel_org", version: "0.1.0" do
+  set :rust, :none
+  set :port, 8099
+  set :layout, "layouts/application"
+
+  use_layer :rack_defaults, security_headers: true
+  use_layer :front, cache_mb: 0
+
+  static "/assets", dir: "public", digest: true, max_age: 31536000
+  serve_file "/source/application.rbst", from: "config/application.rbst"
+  file "config/application.rbst", as: :app_source
+
+  use_dsl "config/fragments/pages.rbst"
+  use_dsl "config/fragments/domains.rbst"
+  use_dsl "config/fragments/meta.rbst"
+end
+"##;
+    let ir = compile("r2rkernel_org/config/application.rbst", src).unwrap();
+    assert!(ir.pure_dsl);
+    assert_eq!(ir.layers.len(), 2);
+    assert_eq!(ir.statics.len(), 1);
+    assert_eq!(ir.serve_files.len(), 1);
+    assert_eq!(ir.embedded_files.len(), 1);
+    assert_eq!(ir.use_dsls.len(), 3);
+    let table = build_reflection(&ir);
+    let files = emit_files(&ir);
+    assert!(files.contains_key("src/layers.rs"));
+    assert!(files["src/routes.rs"].contains("STATIC_MOUNTS"));
+    assert!(files["src/routes.rs"].contains("SERVE_FILES"));
+    let policy = CompilePolicy { forbid_rust_escape: true, ..CompilePolicy::default() };
+    InvariantSuite::default_universal().run(&table, &files, &policy).unwrap();
+}
+
+#[test]
+fn composed_full_stack_all_five_siblings_fips_pqc_pure() {
+    let src = r##"
+application "fortress_web", version: "1.0.0" do
+  set :rust, :none
+  set :fips, :strict
+  set :pqc, :strict
+  set :force_ssl, true
+  set :port, 8443
+  set :layout, :main
+  set :jobs_backend, :sqlite
+
+  tls :rustls_fips_pqc_hybrid, cert_env: "APP_CERT", key_env: "APP_KEY"
+  use_layer :rack_defaults, security_headers: true
+  use_layer :timeout, secs: 15
+
+  database :sqlite, path: "fortress.db", env: "DATABASE_PATH"
+  migrations "db/migrate"
+  record :Item do
+    field :id, :i64
+    field :title, :string
+  end
+  query :list_items, args: { limit: :i64 }, returns: list(:Item), sql: "SELECT id, title FROM items LIMIT :limit"
+
+  layout :main, template: "<html><title>{{ title }}</title><body>{{ yield }}</body></html>"
+  view :index, locals: [:title, :heading], template: "<h1>{{ heading }}</h1>"
+
+  job :NotifyWorker, queue: :critical, retries: 5 do
+    arg :item_id, :i64
+  end
+  mailer :AlertMailer, from: "alerts@fortress.example" do
+    mail :created, subject: "Item Created" do
+      arg :email, :string
+    end
+  end
+
+  get "/", effects: [:async, :net, :crypto, :db_read] do
+    list_items(limit: 10)
+  end
+end
+"##;
+    let ir = compile("fortress.rbst", src).unwrap();
+    assert_eq!(ir.hyper.tls_profile(), TlsProfile::RustlsFipsPqcHybrid);
+    let table = build_reflection(&ir);
+    let files = emit_files(&ir);
+    for expected in [
+        "Cargo.toml", "src/main.rs", "src/routes.rs", "src/listener.rs",
+        "src/tls.rs", "src/layers.rs", "src/db.rs", "src/views.rs", "src/jobs.rs",
+    ] {
+        assert!(files.contains_key(expected), "missing emitted file {expected}");
+    }
+    assert!(files["Cargo.toml"].contains("aws-lc-rs"));
+    assert!(files["Cargo.toml"].contains("fips"));
+    assert!(files["src/tls.rs"].contains("MLKEM1024"));
+    assert!(files["src/views.rs"].contains("escape_html"));
+    assert!(files["src/jobs.rs"].contains("JobArgsNotifyWorker"));
+    let policy = CompilePolicy {
+        forbid_rust_escape: true,
+        forbid_vacuous_laws: true,
+        forbid_impure_laws: true,
+        fips_strict: true,
+        pqc_strict: true,
+    };
+    InvariantSuite::default_universal().run(&table, &files, &policy).unwrap();
+}
+
+#[test]
+fn lang2_types_budget_and_effect_policy_enforcement() {
+    let src = r##"
+application "typed_api", version: "0.2.0" do
+  set :rust, :none
+  budget max_binary_kb: 4096, max_rss_mb: 32, max_p99_ms: 15
+
+  enum :ApiStatus do
+    variant :Ok
+    variant :Failed, code: :i32, reason: :string
+  end
+
+  newtype :AccountId, :i64, min: 1
+
+  database :sqlite, path: "api.db"
+  execute :wipe_cache, args: { key: :string }, sql: "DELETE FROM cache WHERE k = :key"
+
+  post "/cache/wipe", effects: [:async, :net] do
+    wipe_cache(key: "all")
+  end
+end
+"##;
+    let ir = compile("typed_api.rbst", src).unwrap();
+    assert_eq!(ir.tagged_enums.len(), 1);
+    assert_eq!(ir.newtypes.len(), 1);
+    assert_eq!(ir.resource_budget.as_ref().unwrap().max_p99_ms, Some(15));
+    let table = build_reflection(&ir);
+    let files = emit_files(&ir);
+    assert!(files["src/routes.rs"].contains("pub enum ApiStatus"));
+    assert!(files["src/routes.rs"].contains("pub struct AccountId"));
+    // EffectPolicyPass must reject undeclared DbWrite on POST /cache/wipe!
+    let err = EffectPolicyPass.check(&table, &files, &CompilePolicy::default()).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("db_write") || msg.contains("E-EFFECT"), "unexpected error: {msg}");
+}
+
+#[test]
+fn refusal_duplicate_route_and_unknown_params() {
+    let dup_src = r##"
+application "dup" do
+  get "/ping" do text("a") end
+  get "/ping" do text("b") end
+end
+"##;
+    let err = compile("dup.rbst", dup_src).unwrap_err().to_string();
+    assert!(err.contains("E-AXUM-DUP-ROUTE"), "got: {err}");
+
+    let bad_params_src = r##"
+application "bad_p" do
+  get "/x", params: :MissingParams do text("x") end
+end
+"##;
+    let err2 = compile("bad_p.rbst", bad_params_src).unwrap_err().to_string();
+    assert!(err2.contains("E-AXUM-PARAMS"), "got: {err2}");
+
+    let bad_path_src = r##"
+application "bad_path" do
+  params :WrongPath do
+    field :other, :i64, in: :query
+  end
+  get "/users/:id", params: :WrongPath do text("x") end
+end
+"##;
+    let err3 = compile("bad_path.rbst", bad_path_src).unwrap_err().to_string();
+    assert!(err3.contains("E-AXUM-PATH-PARAM"), "got: {err3}");
+}
+
+#[test]
+fn refusal_pure_mode_escape_sql_mismatch_and_bad_port() {
+    let pure_escape = r##"
+application "pure_fail" do
+  set :rust, :none
+  rust_crate "tokio-rustls", "0.26"
+  get "/" do text("ok") end
+end
+"##;
+    let err = compile("pure_fail.rbst", pure_escape).unwrap_err().to_string();
+    assert!(err.contains("E-PURE"), "got: {err}");
+
+    let sql_mismatch = r##"
+application "sql_fail" do
+  database :sqlite, path: "a.db"
+  query :find_x, args: { id: :i64 }, returns: :i64, sql: "SELECT id FROM t WHERE id = :wrong"
+end
+"##;
+    let err2 = compile("sql_fail.rbst", sql_mismatch).unwrap_err().to_string();
+    assert!(err2.contains("E-SQL"), "got: {err2}");
+
+    let bad_port = r##"
+application "port_fail" do
+  set :port, 70000
+end
+"##;
+    let err3 = compile("port_fail.rbst", bad_port).unwrap_err().to_string();
+    assert!(err3.contains("E-PORT"), "got: {err3}");
+}
+
+#[test]
+fn refusal_inline_route_rust_escape_in_pure_mode_and_policy() {
+    let in_file_pure = r##"
+application "inline_pure_fail" do
+  set :rust, :none
+  get "/" do rust("1") end
+end
+"##;
+    let err = compile("inline_pure_fail.rbst", in_file_pure).unwrap_err().to_string();
+    assert!(err.contains("E-PURE"), "expected E-PURE, got: {err}");
+
+    let policy_pure = r##"
+application "inline_policy_fail" do
+  get "/" do rust("1") end
+end
+"##;
+    let ir = compile("inline_policy_fail.rbst", policy_pure).unwrap();
+    let table = build_reflection(&ir);
+    assert!(table.rust_items_count >= 1, "expected inline rust escape to increment rust_items_count");
+    let files = emit_files(&ir);
+    let policy = CompilePolicy { forbid_rust_escape: true, ..CompilePolicy::default() };
+    let err2 = InvariantSuite::default_universal().run(&table, &files, &policy).unwrap_err().to_string();
+    assert!(err2.contains("E-PURE") || err2.contains("rust"), "expected pure policy refusal, got: {err2}");
+}
+
+fn make_temp_app_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("r2r_axum_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("config/fragments")).unwrap();
+    dir
+}
+
+#[test]
+fn use_dsl_fragments_merge_cycle_and_traversal_refusal() {
+    let dir = make_temp_app_dir("frags");
+    let app_path = dir.join("config/application.rbst");
+    let app_src = r##"
+application "frag_app", version: "0.1.0" do
+  set :rust, :none
+  file "config/application.rbst", as: :app_source
+  use_dsl "config/fragments/a.rbst"
+  use_dsl "config/fragments/b.rbst"
+end
+"##;
+    std::fs::write(&app_path, app_src).unwrap();
+    std::fs::write(
+        dir.join("config/fragments/a.rbst"),
+        r##"
+fragment dsl: :web do
+  params :ItemParams do
+    field :id, :string, in: :path
+  end
+  get "/items/:id", params: :ItemParams do
+    text(params[:id])
+  end
+end
+"##,
+    ).unwrap();
+    std::fs::write(
+        dir.join("config/fragments/b.rbst"),
+        r##"
+fragment do
+  get "/up" do
+    render plain: "ok", status: :ok
+  end
+  not_found do
+    render plain: "missing", status: 404
+  end
+end
+"##,
+    ).unwrap();
+
+    let ir = compile(app_path.to_str().unwrap(), app_src).unwrap();
+    assert_eq!(ir.routes.len(), 2);
+    assert!(ir.find_params("ItemParams").is_some());
+    assert!(ir.not_found.is_some());
+    assert!(ir.embedded_files[0].content.as_deref().unwrap_or("").contains("frag_app"));
+
+    let cyc_app = dir.join("config/cyc.rbst");
+    let cyc_src = "application \"cyc\" do\n  use_dsl \"config/fragments/c1.rbst\"\nend\n";
+    std::fs::write(&cyc_app, cyc_src).unwrap();
+    std::fs::write(dir.join("config/fragments/c1.rbst"), "fragment dsl: :web do\n  use_dsl \"config/fragments/c2.rbst\"\nend\n").unwrap();
+    std::fs::write(dir.join("config/fragments/c2.rbst"), "fragment dsl: :web do\n  use_dsl \"config/fragments/c1.rbst\"\nend\n").unwrap();
+    let cyc_err = compile(cyc_app.to_str().unwrap(), cyc_src).unwrap_err().to_string();
+    assert!(cyc_err.contains("E-AXUM-DSL"), "expected E-AXUM-DSL cycle error, got: {cyc_err}");
+
+    let trav_app = dir.join("config/trav.rbst");
+    let trav_src = "application \"trav\" do\n  use_dsl \"../escape.rbst\"\nend\n";
+    std::fs::write(&trav_app, trav_src).unwrap();
+    let trav_err = compile(trav_app.to_str().unwrap(), trav_src).unwrap_err().to_string();
+    assert!(trav_err.contains("E-AXUM-DSL"), "expected E-AXUM-DSL traversal error, got: {trav_err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn not_found_refusals_and_fallback_emission() {
+    let dup = r##"
+application "dup_nf" do
+  not_found do render plain: "a", status: 404 end
+  not_found do render plain: "b", status: 404 end
+end
+"##;
+    let err = compile("dup_nf.rbst", dup).unwrap_err().to_string();
+    assert!(err.contains("E-AXUM-DUP-ROUTE"), "got: {err}");
+
+    let pure_nf = r##"
+application "pure_nf" do
+  set :rust, :none
+  not_found do rust("404") end
+end
+"##;
+    let err2 = compile("pure_nf.rbst", pure_nf).unwrap_err().to_string();
+    assert!(err2.contains("E-PURE"), "got: {err2}");
+
+    let ok_nf = r##"
+application "ok_nf" do
+  set :rust, :none
+  not_found do
+    render plain: "not found", status: 404
+  end
+end
+"##;
+    let ir = compile("ok_nf.rbst", ok_nf).unwrap();
+    let files = emit_files(&ir);
+    let routes = &files["src/routes.rs"];
+    assert!(routes.contains("pub async fn handle_not_found() -> axum::response::Response"));
+    assert!(routes.contains(".fallback(handle_not_found)"));
+}
+
+#[test]
+fn route_body_lowering_render_redirect_text_heredoc_and_case() {
+    let src = r##"
+application "lower_demo", version: "0.1.0" do
+  set :rust, :none
+  set :layout, "layouts/app"
+  file "config/application.rbst", as: :app_source
+
+  layout "layouts/app", template: "<html>{{ yield }}</html>"
+  view "pages/home", locals: [:source_code], template: "<pre>{{ source_code }}</pre>"
+
+  params :NameParams do
+    field :name, :string, in: :path
+  end
+
+  get "/" do
+    render "pages/home", locals: { source_code: file_text(:app_source) }
+  end
+
+  get "/up" do
+    render plain: "ok", status: :ok
+  end
+
+  get "/old" do
+    redirect_to("/start/", status: 301)
+  end
+
+  get "/sitemap.xml" do
+    xml = <<~XML
+      <?xml version="1.0"?>
+      <urlset/>
+    XML
+    text(xml, content_type: "application/xml; charset=utf-8")
+  end
+
+  get "/d/:name", params: :NameParams do
+    case params[:name]
+    when "a"
+      redirect_to("/d/a/", status: 301)
+    else
+      render plain: "nope", status: 404
+    end
+  end
+end
+"##;
+    let ir = compile("lower_demo.rbst", src).unwrap();
+    let files = emit_files(&ir);
+    let routes = &files["src/routes.rs"];
+    assert!(routes.contains("pub const EMBEDDED_FILE_APP_SOURCE: &str ="));
+    assert!(routes.contains("crate::views::render_view_pages_home(None, &locals)"));
+    assert!(routes.contains("EMBEDDED_FILE_APP_SOURCE.to_string()"));
+    assert!(routes.contains("StatusCode::from_u16(200)"));
+    assert!(routes.contains("StatusCode::from_u16(301)"));
+    assert!(routes.contains("axum::http::header::LOCATION"));
+    assert!(routes.contains("application/xml; charset=utf-8"));
+    assert!(routes.contains("<urlset/>"));
+    assert!(routes.contains("axum::extract::Path(path_name): axum::extract::Path<String>"));
+    assert!(routes.contains("match path_name.as_str()"));
+    assert!(!routes.contains("into_response(\"GET /"));
+}
+
+#[test]
+fn real_r2rkernel_org_full_compile_and_emit() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let candidate = [
+        manifest.join("../../r2rkernel_org/config/application.rbst"),
+        manifest.join("../../../r2rkernel_org/config/application.rbst"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+    let Some(app_path) = candidate else {
+        return;
+    };
+    let src = std::fs::read_to_string(&app_path).unwrap();
+    let ir = compile(app_path.to_str().unwrap(), &src).unwrap();
+    assert!(ir.routes.len() >= 15, "expected >=15 routes, got {}", ir.routes.len());
+    for route_path in ["/", "/start/", "/kernel/", "/source/", "/apps/"] {
+        assert!(
+            ir.routes.iter().any(|r| r.path == route_path),
+            "expected route `{route_path}` in r2rkernel_org"
+        );
+    }
+    assert!(
+        ir.routes.iter().any(|r| r.path == "/domains/" || r.path == "/dialects/"),
+        "expected /domains/ or /dialects/ index route"
+    );
+    assert!(ir.not_found.is_some(), "expected not_found fallback");
+    assert!(
+        ir.find_params("DomainParams").is_some() || ir.find_params("DialectParams").is_some(),
+        "expected DomainParams or DialectParams"
+    );
+    assert!(
+        ir.embedded_files
+            .iter()
+            .any(|ef| ef.as_name == "app_source" && ef.content.as_deref().is_some_and(|c| !c.is_empty())),
+        "expected hydrated app_source embedded file"
+    );
+    assert!(ir.html.layouts.len() >= 1, "expected >=1 layout, got {}", ir.html.layouts.len());
+    assert!(ir.html.find_layout("layouts/application").is_some());
+    assert!(ir.html.partials.len() >= 10, "expected >=10 partials, got {}", ir.html.partials.len());
+    assert!(ir.html.views.len() >= 8, "expected >=8 views, got {}", ir.html.views.len());
+
+    let files = emit_files(&ir);
+    assert!(files.contains_key("src/views.rs"));
+    assert!(files.contains_key("src/routes.rs"));
+    let routes_rs = &files["src/routes.rs"];
+    assert!(routes_rs.contains(".fallback(handle_not_found)"));
+    assert!(routes_rs.contains("EMBEDDED_FILE_APP_SOURCE"));
+    assert!(routes_rs.contains("render_view_pages_home"));
+    assert!(routes_rs.contains("render_view_pages_start"));
+    assert!(routes_rs.contains("render_view_pages_kernel"));
+    assert!(routes_rs.contains("render_view_pages_source"));
+    assert!(routes_rs.contains("render_view_pages_apps"));
+    assert!(
+        routes_rs.contains("render_view_pages_domain_show")
+            || routes_rs.contains("render_view_pages_dialect_show"),
+        "expected domain_show or dialect_show view call in routes.rs"
+    );
+    assert!(routes_rs.contains("application/xml; charset=utf-8"));
+    assert!(routes_rs.contains("axum::extract::Path(path_name)"));
+    assert!(!routes_rs.contains("into_response(\"GET /"), "unexpected GET stub fallback in routes.rs");
+}
+
+#[test]
+fn route_has_rust_escape_fails_closed_and_ignores_strings() {
+    assert!(!r2r_axum::reader::route_has_rust_escape(
+        r#"do text("rust(\"ok\")") end"#
+    ));
+    assert!(r2r_axum::reader::route_has_rust_escape(
+        r#"do rust("1 + 1") end"#
+    ));
+    assert!(r2r_axum::reader::route_has_rust_escape(
+        r#"do rust("unclosed" end"#
+    ));
+}
+
+#[test]
+fn path_param_response_body_emits_owned_clone() {
+    let src = r#"
+application "echo_api", version: "0.1.0" do
+  params :IdParams do
+    field :id, :string, in: :path
+  end
+
+  get "/echo/:id", params: :IdParams do
+    text(params[:id])
+  end
+
+  get "/plain/:id", params: :IdParams do
+    render plain: params[:id], status: :ok
+  end
+end
+"#;
+    let ir = compile("echo_api.rbst", src).unwrap();
+    let files = emit_files(&ir);
+    let routes_rs = &files["src/routes.rs"];
+    assert!(
+        routes_rs.contains("path_id.clone()"),
+        "expected owned String `path_id.clone()` for response body:\n{routes_rs}"
+    );
+    assert!(
+        !routes_rs.contains("path_id.as_str()"),
+        "non-'static `&str` must not be emitted as response body:\n{routes_rs}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_escaping_app_root_is_rejected() {
+    use std::os::unix::fs::symlink;
+    let base = std::env::temp_dir().join(format!("r2r_axum_symlink_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let outside = base.join("outside");
+    let app = base.join("app");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(app.join("config/fragments")).unwrap();
+    let secret = outside.join("secret.rbst");
+    std::fs::write(&secret, "fragment dsl: :web do\n  get \"/leak\" do\n    render plain: \"no\"\n  end\nend\n").unwrap();
+    symlink(&secret, app.join("config/fragments/link.rbst")).unwrap();
+    let app_file = app.join("config/application.rbst");
+    let app_src = "application \"sym_app\", version: \"0.1.0\" do\n  use_dsl \"config/fragments/link.rbst\"\nend\n";
+    std::fs::write(&app_file, app_src).unwrap();
+
+    let err = compile(app_file.to_str().unwrap(), app_src).unwrap_err();
+    let rendered = err.render(Some(app_src));
+    assert!(
+        rendered.contains("E-AXUM-DSL") && rendered.contains("symlink"),
+        "expected symlink escape error, got:\n{rendered}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+#[test]
+fn propshaft_sha1_vectors_and_css_url_rewriting() {
+    use r2r_axum::propshaft::{compile_asset, digest_asset, fingerprint_rel, sha1_hex};
+    use std::collections::BTreeMap;
+
+    assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert_eq!(sha1_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+
+    let mut texts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    texts.insert("fonts/mono.woff2".to_string(), b"WOFF2DATA".to_vec());
+    texts.insert(
+        "site.css".to_string(),
+        b"@font-face{src:url(\"fonts/mono.woff2?v=1\");} .a{background:url(\"data:image/svg+xml,foo\");filter:url(#melt);background-image:url(https://example.com/a.png);}".to_vec(),
+    );
+
+    let font_digest = digest_asset("fonts/mono.woff2", &texts);
+    assert_eq!(font_digest.len(), 8);
+    let font_finger = fingerprint_rel("fonts/mono.woff2", &font_digest);
+    assert_eq!(font_finger, format!("fonts/mono-{font_digest}.woff2"));
+
+    let css_digest = digest_asset("site.css", &texts);
+    let mut expected_payload = texts["site.css"].clone();
+    expected_payload.extend_from_slice(&texts["fonts/mono.woff2"]);
+    expected_payload.extend_from_slice(b"1.0");
+    assert_eq!(css_digest, &sha1_hex(&expected_payload)[..8]);
+
+    let mut fingers = BTreeMap::new();
+    fingers.insert("fonts/mono.woff2".to_string(), font_finger.clone());
+    fingers.insert("site.css".to_string(), fingerprint_rel("site.css", &css_digest));
+
+    let compiled = String::from_utf8(compile_asset("site.css", &texts["site.css"], &fingers, "/assets")).unwrap();
+    assert!(compiled.contains(&format!("url(\"/assets/{font_finger}?v=1\")")), "rewritten css:\n{compiled}");
+    assert!(compiled.contains("url(\"data:image/svg+xml,foo\")"));
+    assert!(compiled.contains("url(#melt)"));
+    assert!(compiled.contains("url(https://example.com/a.png)"));
+    let padded = String::from_utf8(compile_asset("site.css", b"body{src:url( \"fonts/mono.woff2\" );}", &fingers, "/assets")).unwrap();
+    assert!(padded.contains(&format!("url(\"/assets/{font_finger}\")")), "padded url css:\n{padded}");
+}
+
+#[test]
+fn custom_rust_crate_override_omits_default_cargo_lock() {
+    let src = r#"application "custom_dep", version: "0.1.0" do
+  rust_crate "tokio", "1", features: ["full"]
+  get "/up" do
+    render plain: "ok"
+  end
+end
+"#;
+    let ir = r2r_axum::compile("app.rbst", src).unwrap();
+    let files = r2r_axum::emit_files(&ir);
+    assert!(!files.contains_key("Cargo.lock"), "custom rust_crate override must not emit default Cargo.lock");
+}
+
+#[test]
+fn lockfile_pin_covers_default_and_gzip_and_rejects_unvetted() {
+    let pinned = r2r_axum::lockfile::pin("demo_site", "0.1.0", &["axum", "flate2", "serde", "serde_json", "tokio"]);
+    let lock = pinned.expect("default + gzip deps must be vetted");
+    assert!(lock.starts_with("# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n"));
+    assert!(lock.contains("name = \"demo_site\""));
+    assert!(lock.contains("name = \"axum\"\nversion = \"0.8.9\""));
+    assert!(lock.contains("name = \"flate2\"\nversion = \"1.1.11\""));
+    assert!(lock.contains("name = \"zlib-rs\""));
+
+    assert!(r2r_axum::lockfile::pin("demo_site", "0.1.0", &["axum", "nonexistent_unvetted_crate"]).is_none());
+}
+
+#[test]
+fn axum_08_routes_static_assets_and_binaries_emission() {
+    use r2r_core::{Domain, Profiler};
+
+    let base = std::env::temp_dir().join(format!("r2r_axum_propshaft_emit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("config")).unwrap();
+    std::fs::create_dir_all(base.join("public/fonts")).unwrap();
+    std::fs::create_dir_all(base.join("app/views/pages")).unwrap();
+    std::fs::write(base.join("public/fonts/osamu.woff2"), b"FONTBYTES").unwrap();
+    std::fs::write(base.join("public/site.css"), b"body{src:url(\"fonts/osamu.woff2\");}").unwrap();
+    std::fs::write(base.join("app/views/pages/home.html"), "<link href=\"{{ asset_path \"site.css\" }}\">").unwrap();
+    let app_src = [
+        "application \"site_smoke\", version: \"0.1.0\" do",
+        "  set :rust, :none",
+        "  use_layer :rack_defaults, security_headers: true",
+        "  use_layer :front, cache_mb: 0",
+        "  static \"/assets\", dir: \"public\", digest: true, max_age: 31536000",
+        "  serve_file \"/source/application.rbst\", from: \"config/application.rbst\"",
+        "  params :Slug do",
+        "    field :name, :string, in: :path",
+        "  end",
+        "  get \"/domains/:name/\", params: :Slug do",
+        "    render \"pages/home\"",
+        "  end",
+        "end",
+    ].join("\n") + "\n";
+    let app_file = base.join("config/application.rbst");
+    std::fs::write(&app_file, &app_src).unwrap();
+
+    let mut prof = Profiler::new(app_file.to_str().unwrap(), app_src.len());
+    let (_table, files, binaries) = AxumDomain
+        .compile_emit_with_binaries(app_file.to_str().unwrap(), &app_src, &mut prof)
+        .expect("compile_emit_with_binaries should succeed");
+
+    assert!(files["Cargo.toml"].contains("axum = { version = \"0.8\""));
+    assert!(files["Cargo.toml"].contains("flate2 ="));
+    assert!(files["Cargo.toml"].contains("[workspace]"));
+    assert!(files.contains_key("Cargo.lock"));
+    assert!(files["src/layers.rs"].contains("apply_security_headers"));
+    assert!(files["src/layers.rs"].contains("apply_gzip_front"));
+    let routes_rs = &files["src/routes.rs"];
+    assert!(routes_rs.contains(".route(\"/domains/{name}/\""), "axum 0.8 path syntax:\n{routes_rs}");
+    assert!(routes_rs.contains(".route(\"/assets/{*path}\", routing::get(serve_static_0))"));
+    assert!(routes_rs.contains("STATIC_ASSETS_0"));
+    assert!(routes_rs.contains("public, max-age=31536000, immutable"));
+    assert!(binaries.contains_key("config/application.rbst"));
+    assert_eq!(binaries["config/application.rbst"], app_src.as_bytes());
+    assert!(binaries.keys().any(|k| k.starts_with("public/site-") && k.ends_with(".css")));
+    assert!(binaries.keys().any(|k| k.starts_with("public/fonts/osamu-") && k.ends_with(".woff2")));
+    assert!(files["src/views.rs"].contains("\"site.css\", \"/assets/site-"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn propshaft_rejects_static_symlink_escape() {
+    use std::os::unix::fs::symlink;
+    let base = std::env::temp_dir().join(format!("r2r_axum_static_sym_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let outside = base.join("outside");
+    let app = base.join("app");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(app.join("config")).unwrap();
+    std::fs::create_dir_all(app.join("public")).unwrap();
+    let secret = outside.join("secret.css");
+    std::fs::write(&secret, "body{}").unwrap();
+    symlink(&secret, app.join("public/escape.css")).unwrap();
+    let app_src = "application \"sym_static\", version: \"0.1.0\" do\n  static \"/assets\", dir: \"public\", digest: true\nend\n";
+    let app_file = app.join("config/application.rbst");
+    std::fs::write(&app_file, app_src).unwrap();
+
+    let err = compile(app_file.to_str().unwrap(), app_src).unwrap_err();
+    let rendered = err.render(Some(app_src));
+    assert!(rendered.contains("E-AXUM-STATIC") && rendered.contains("symlink"), "got:\n{rendered}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+#[test]
+fn lockfile_pin_matches_cargo_locked_offline() {
+    use std::process::Command;
+    let base = std::env::temp_dir().join(format!("r2r_axum_lock_verify_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("src")).unwrap();
+    let src = [
+        "application \"lock_smoke\", version: \"0.1.0\" do",
+        "  use_layer :rack_defaults, security_headers: true",
+        "  use_layer :front, cache_mb: 0",
+        "  get \"/up\" do",
+        "    render plain: \"ok\", status: :ok",
+        "  end",
+        "end",
+    ].join("\n") + "\n";
+    let ir = compile("lock_smoke.rbst", &src).unwrap();
+    let files = emit_files(&ir);
+    let pinned_lock = files.get("Cargo.lock").expect("Cargo.lock must be emitted").clone();
+    for (rel, content) in &files {
+        let full = base.join(rel);
+        if let Some(p) = full.parent() { std::fs::create_dir_all(p).unwrap(); }
+        std::fs::write(full, content).unwrap();
+    }
+    let out = Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--locked", "--offline", "--manifest-path"])
+        .arg(base.join("Cargo.toml"))
+        .output()
+        .expect("cargo metadata should run");
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let _ = Command::new("cargo")
+            .args(["metadata", "--format-version", "1", "--offline", "--manifest-path"])
+            .arg(base.join("Cargo.toml"))
+            .output();
+        let actual = std::fs::read_to_string(base.join("Cargo.lock")).unwrap_or_default();
+        let mut diffs = Vec::new();
+        let a_lines: Vec<&str> = pinned_lock.lines().collect();
+        let b_lines: Vec<&str> = actual.lines().collect();
+        let a_pkgs: std::collections::BTreeMap<&str, &str> = pinned_lock.split("[[package]]\n").skip(1).filter_map(|b| Some((b.lines().next()?, b))).collect();
+        let b_pkgs: std::collections::BTreeMap<&str, &str> = actual.split("[[package]]\n").skip(1).filter_map(|b| Some((b.lines().next()?, b))).collect();
+        for (k, v) in &b_pkgs {
+            if a_pkgs.get(k) != Some(v) {
+                diffs.push(format!("=== DIFF {k} ===\n--- pinned ---\n{}\n+++ cargo +++\n{v}", a_pkgs.get(k).copied().unwrap_or("<missing>")));
+            }
+        }
+        for k in a_pkgs.keys() {
+            if !b_pkgs.contains_key(k) {
+                diffs.push(format!("=== EXTRA IN PINNED {k} ==="));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        panic!("cargo metadata --locked failed ({} vs {} lines):\n{err}\n{}", a_lines.len(), b_lines.len(), diffs.join("\n"));
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn axum_use_layer_canonical_host_emits_outermost_middleware_and_validates() {
+    let src_default = r##"
+application "canon_site", version: "0.1.0" do
+  use_layer :rack_defaults, security_headers: true
+  use_layer :front, cache_mb: 0
+  use_layer :canonical_host, host: "r2rkernel.org"
+  get "/up" do
+    render plain: "ok", status: :ok
+  end
+end
+"##;
+    let ir = compile("canon_site.rbst", src_default).unwrap();
+    let files = emit_files(&ir);
+    let layers = &files["src/layers.rs"];
+    assert!(layers.contains(r#"pub const CANONICAL_HOST: &str = "r2rkernel.org";"#));
+    assert!(layers.contains("pub const CANONICAL_HOST_STATUS: u16 = 301;"));
+    assert!(layers.contains(r#"pub const CANONICAL_HOST_SKIP_PATHS: &[&str] = &["/up"];"#));
+    assert!(layers.contains("async fn apply_canonical_host"));
+    assert!(layers.contains("CANONICAL_HOST_SKIP_PATHS.iter().any"));
+    assert!(layers.contains(r#"host.eq_ignore_ascii_case("localhost")"#));
+    let sec_pos = layers.find(".layer(axum::middleware::from_fn(apply_security_headers))").unwrap();
+    let gz_pos = layers.find(".layer(axum::middleware::from_fn(apply_gzip_front))").unwrap();
+    let ch_pos = layers.find(".layer(axum::middleware::from_fn(apply_canonical_host))").unwrap();
+    assert!(sec_pos < gz_pos && gz_pos < ch_pos, "canonical_host must be outermost layer");
+
+    let src_custom = r##"
+application "canon_www", version: "0.1.0" do
+  use_layer :canonical_host, host: "www.r2rkernel.org", status: 308, skip_paths: "/up,/healthz"
+  get "/up" do
+    render plain: "ok", status: :ok
+  end
+end
+"##;
+    let ir_www = compile("canon_www.rbst", src_custom).unwrap();
+    let files_www = emit_files(&ir_www);
+    let layers_www = &files_www["src/layers.rs"];
+    assert!(layers_www.contains(r#"pub const CANONICAL_HOST: &str = "www.r2rkernel.org";"#));
+    assert!(layers_www.contains("pub const CANONICAL_HOST_STATUS: u16 = 308;"));
+    assert!(layers_www.contains(r#"pub const CANONICAL_HOST_SKIP_PATHS: &[&str] = &["/up", "/healthz"];"#));
+    assert!(layers_www.contains(".layer(axum::middleware::from_fn(apply_canonical_host))"));
+
+    let bad_src = r##"
+application "canon_bad", version: "0.1.0" do
+  use_layer :canonical_host, host: "https://r2rkernel.org"
+  get "/up" do
+    render plain: "ok", status: :ok
+  end
+end
+"##;
+    let err = compile("canon_bad.rbst", bad_src).unwrap_err();
+    assert_eq!(err.diagnostics[0].code.as_deref(), Some("E-TOWER-CANONICAL-HOST"));
+}

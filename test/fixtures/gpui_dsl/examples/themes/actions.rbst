@@ -1,0 +1,234 @@
+# Part of examples/themes.rbst (required from its `ui` block): the actions and init.
+
+fragment dsl: :ui do
+  # Colors are typed as hex, with or without a leading #.
+  action :set_background, hex: :string do
+    @background = hex.delete_prefix("#").hex
+  end
+  action :set_foreground, hex: :string do
+    @foreground = hex.delete_prefix("#").hex
+  end
+  action :set_card, hex: :string do
+    @card = hex.delete_prefix("#").hex
+  end
+  action :set_primary, hex: :string do
+    @primary = hex.delete_prefix("#").hex
+  end
+  action :set_primary_foreground, hex: :string do
+    @primary_foreground = hex.delete_prefix("#").hex
+  end
+  action :set_secondary, hex: :string do
+    @secondary = hex.delete_prefix("#").hex
+  end
+  action :set_secondary_foreground, hex: :string do
+    @secondary_foreground = hex.delete_prefix("#").hex
+  end
+  action :set_muted_foreground, hex: :string do
+    @muted_foreground = hex.delete_prefix("#").hex
+  end
+  action :set_danger, hex: :string do
+    @danger = hex.delete_prefix("#").hex
+  end
+  action :set_success, hex: :string do
+    @success = hex.delete_prefix("#").hex
+  end
+  action :set_warning, hex: :string do
+    @warning = hex.delete_prefix("#").hex
+  end
+  action :set_border, hex: :string do
+    @border = hex.delete_prefix("#").hex
+  end
+  action :set_muted, hex: :string do
+    @muted = hex.delete_prefix("#").hex
+  end
+  action :set_accent, hex: :string do
+    @accent = hex.delete_prefix("#").hex
+  end
+  action :set_input, hex: :string do
+    @input = hex.delete_prefix("#").hex
+  end
+  action :set_ring, hex: :string do
+    @ring = hex.delete_prefix("#").hex
+  end
+  action :set_danger_foreground, hex: :string do
+    @danger_foreground = hex.delete_prefix("#").hex
+  end
+
+
+  action :text_smaller do
+    @text_size = @text_size - 1 if @text_size > 8
+  end
+  action :text_bigger do
+    @text_size = @text_size + 1 if @text_size < 32
+  end
+  action :space_smaller do
+    @space = @space - 1 if @space > 1
+  end
+  action :space_bigger do
+    @space = @space + 1 if @space < 12
+  end
+  action :radius_smaller do
+    @radius = @radius - 1 if @radius > 0
+  end
+  action :radius_bigger do
+    @radius = @radius + 1 if @radius < 24
+  end
+  # Typed sizes, kept to the same ranges as the - and + buttons.
+  action :set_text_size, v: :string do
+    n = v.to_i
+    @text_size = n if n >= 8 && n <= 32
+  end
+  action :set_space, v: :string do
+    n = v.to_i
+    @space = n if n >= 1 && n <= 12
+  end
+  action :set_radius, v: :string do
+    n = v.to_i
+    @radius = n if n >= 0 && n <= 24
+  end
+
+  action :save_as, name: :string do
+    @name = name
+    if save(data_path("themes/#{name}.json"))
+      @status = "Saved theme #{name}"
+      @toast = "Saved theme #{name}"
+      after(3000, :hide_toast)
+    else
+      @status = "Could not save theme #{name}"
+    end
+  end
+
+  action :load_theme, name: :string do
+    if load(data_path("themes/#{name}.json"))
+      @name = name
+      @status = "Loaded theme #{name}"
+      @toast = "Loaded theme #{name}"
+      after(3000, :hide_toast)
+    else
+      @status = "No saved theme named #{name}"
+    end
+  end
+
+  # Upload: the file dialog hands over a path; a theme file saved anywhere can be imported.
+  action :import_theme, path: :string do
+    if load(path)
+      @status = "Imported #{path}"
+      @toast = "Theme imported"
+      after(3000, :hide_toast)
+    else
+      @status = "Not a theme file: #{path}"
+    end
+  end
+  action :pick_file, path: :string do
+    @picked_file = path
+  end
+
+  # Dialog and Toast.
+  action :open_dialog do
+    @dialog_open = true
+  end
+  action :close_dialog do
+    @dialog_open = false
+  end
+  action :confirm_dialog do
+    @dialog_open = false
+    @toast = "Confirmed"
+    after(3000, :hide_toast)
+  end
+  action :show_toast do
+    @toast = "This toast hides itself in 3 seconds"
+    after(3000, :hide_toast)
+  end
+  action :hide_toast do
+    @toast = ""
+  end
+
+  # The preview's buttons and input do nothing; they are there to be looked at.
+  action :noop do
+  end
+  action :noop_text, text: :string do
+  end
+
+  init do
+    @tags << Tag.new(id: 1, name: "design")
+    @tags << Tag.new(id: 2, name: "tokens")
+    @tags << Tag.new(id: 3, name: "gpui")
+  end
+
+  # Dark <-> light: every color token's lightness inverted (`invert` keeps hue and saturation; twice is a no-op).
+  action :toggle_invert do
+    @inverted = !@inverted
+    @background = invert(@background)
+    @foreground = invert(@foreground)
+    @card = invert(@card)
+    @primary = invert(@primary)
+    @primary_foreground = invert(@primary_foreground)
+    @secondary = invert(@secondary)
+    @secondary_foreground = invert(@secondary_foreground)
+    @muted_foreground = invert(@muted_foreground)
+    @danger = invert(@danger)
+    @success = invert(@success)
+    @warning = invert(@warning)
+    @border = invert(@border)
+    @muted = invert(@muted)
+    @accent = invert(@accent)
+    @input = invert(@input)
+    @ring = invert(@ring)
+    @danger_foreground = invert(@danger_foreground)
+  end
+
+  action :show_tab, n: :i64 do
+
+    @tab = n
+  end
+  action :progress_less do
+    @progress = @progress - 10 if @progress > 0
+  end
+  action :progress_more do
+    @progress = @progress + 10 if @progress < 100
+  end
+  action :toggle_moved do
+    @moved = !@moved
+  end
+  action :next_color do
+    @color_step = (@color_step + 1) % 3
+  end
+  action :toggle_grown do
+    @grown = !@grown
+  end
+  action :toggle_card do
+    @show_card = !@show_card
+  end
+  action :toggle_wifi do
+    @wifi = !@wifi
+  end
+  action :toggle_notifications do
+    @notifications = !@notifications
+  end
+  action :toggle_section, n: :i64 do
+    if @open_section == n
+      @open_section = 0
+    else
+      @open_section = n
+    end
+  end
+  action :go_page, n: :i64 do
+    @page = n
+  end
+  action :prev_page do
+    @page = @page - 1 if @page > 1
+  end
+  action :next_page do
+    @page = @page + 1 if @page < 5
+  end
+  action :pick_nav, n: :i64 do
+    @nav_item = n
+  end
+  action :add_tag, name: :string do
+    @tags << Tag.new(id: @next_tag, name: name)
+    @next_tag = @next_tag + 1
+  end
+  action :remove_tag, id: :i64 do
+    @tags.delete(id)
+  end
+end

@@ -1,0 +1,85 @@
+# Part of examples/themes.rbst (required from its `ui` block): the Data tab.
+
+fragment dsl: :ui do
+  # Avatar, Meter, Progress, Skeleton, Table, Grid.
+  view :DataPage do
+    column gap: @space * 8, pb: @space * 8 do
+      row :items_center, gap: @space * 3 do
+        row :items_center, :justify_center, w: 40, h: 40, rounded: :full, bg: :muted, color: :primary do
+          text "RD", weight: :medium
+        end
+        row :items_center, :justify_center, w: 40, h: 40, rounded: :full, bg: :muted, color: :primary do
+          text "KN", weight: :medium
+        end
+        row :items_center, :justify_center, w: 40, h: 40, rounded: :full, bg: :muted, color: :primary do
+          text "+3", weight: :medium
+        end
+      end
+
+      column gap: @space * 3, w: :full, max_w: 400 do
+        row :w_full, h: 8, rounded: :full, bg: :muted do
+          div w: 0.7, h: 8, rounded: :full, bg: :success
+        end
+        text "Meter: storage 70%", text_size: @text_size * 7 / 8, color: :muted_foreground
+        row :w_full, h: 8, rounded: :full, bg: :muted do
+          div w: @page.to_f / 5.0, h: 8, rounded: :full, bg: :primary
+        end
+        text "Progress: follows the page picked in Navigation", text_size: @text_size * 7 / 8, color: :muted_foreground
+      end
+
+      row :items_center, gap: @space * 3 do
+        div w: 64, h: 64, rounded: :radius, bg: :muted, pulse: true
+        column gap: @space * 3 do
+          div w: 260, h: 16, rounded: :radius, bg: :muted, pulse: true
+          div w: 180, h: 16, rounded: :radius, bg: :muted, pulse: true
+        end
+      end
+
+      # Fluid: the table fills the preview up to 520px and its columns share the width.
+      column w: :full, max_w: 520, text_size: @text_size * 7 / 8 do
+        row border_b: 1, border_color: :border, color: :muted_foreground do
+          text "Name", :flex_1, min_w: 0, px: @space * 2, py: @space * 3, weight: :medium
+          text "Role", :flex_1, min_w: 0, px: @space * 2, py: @space * 3, weight: :medium
+          text "Status", :flex_1, min_w: 0, px: @space * 2, py: @space * 3, weight: :medium
+        end
+        row border_b: 1, border_color: :border do
+          text "Ada", :flex_1, min_w: 0, px: @space * 2, py: @space * 3
+          text "Design", :flex_1, min_w: 0, px: @space * 2, py: @space * 3
+          text "Active", :flex_1, min_w: 0, px: @space * 2, py: @space * 3, color: :success
+        end
+        row border_b: 1, border_color: :border do
+          text "Grace", :flex_1, min_w: 0, px: @space * 2, py: @space * 3
+          text "Engineering", :flex_1, min_w: 0, px: @space * 2, py: @space * 3
+          text "Away", :flex_1, min_w: 0, px: @space * 2, py: @space * 3, color: :warning
+        end
+        row do
+          text "Linus", :flex_1, min_w: 0, px: @space * 2, py: @space * 3
+          text "Review", :flex_1, min_w: 0, px: @space * 2, py: @space * 3
+          text "Offline", :flex_1, min_w: 0, px: @space * 2, py: @space * 3, color: :muted_foreground
+        end
+      end
+
+      column gap: @space * 4, w: :full, max_w: 560 do
+        row gap: @space * 4 do
+          column :flex_1, :border_1, p: @space * 6, rounded: :radius, bg: :card, border_color: :border, shadow: :sm do
+            text "One"
+          end
+          column :flex_1, :border_1, p: @space * 6, rounded: :radius, bg: :card, border_color: :border, shadow: :sm do
+            text "Two"
+          end
+          column :flex_1, :border_1, p: @space * 6, rounded: :radius, bg: :card, border_color: :border, shadow: :sm do
+            text "Three"
+          end
+        end
+        row gap: @space * 4 do
+          column :flex_1, :border_1, p: @space * 6, rounded: :radius, bg: :card, border_color: :border, shadow: :sm do
+            text "Four"
+          end
+          column :flex_1, :border_1, p: @space * 6, rounded: :radius, bg: :card, border_color: :border, shadow: :sm do
+            text "Five"
+          end
+        end
+      end
+    end
+  end
+end

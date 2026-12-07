@@ -1,0 +1,14 @@
+# expect: 12:5: a law must end in a true/false value, got i64
+cli "t", version: "0.1.0" do
+  args :P do
+    arg :a, :i64
+  end
+  command :hi do
+    run do
+      "hi"
+    end
+  end
+  law :sum, forall: :P do |a|
+    a + 1
+  end
+end

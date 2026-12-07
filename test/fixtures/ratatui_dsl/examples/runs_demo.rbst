@@ -1,0 +1,208 @@
+# frozen_string_literal: true
+
+tui "runs_demo", backend: :buffer do
+  model :Run, key: :id do
+    field :id, :i64
+    field :name, :string
+    field :status, :string
+    field :elapsed_s, :i64
+  end
+
+  theme do
+    color :accent, 0x89b4fa
+    color :warn, 0xf9e2af
+    color :muted, 0x6c7086
+  end
+
+  state do
+    list :runs, of: :Run
+    field :selected, :i64, default: 0
+    field :tab, :i64, default: 0
+    field :focus, :string, default: "runs"
+    field :filter, :string, default: ""
+    field :cancelled_id, :i64, default: 0
+    derive :run_count, :i64 do
+      @runs.size
+    end
+    derive :failed_count, :i64 do
+      @runs.count { |r| r.status == "fail" }
+    end
+  end
+
+  on_start do
+    @runs << Run.new(id: 101795, name: "campfire-bench", status: "ok", elapsed_s: 14)
+    @runs << Run.new(id: 101796, name: "axum-tests", status: "fail", elapsed_s: 9)
+    @runs << Run.new(id: 101798, name: "rmcp-golden", status: "running", elapsed_s: 3)
+  end
+
+  action :next_run do
+    if @runs.size > 0
+      @selected = (@selected + 1).min(@runs.size - 1)
+    end
+  end
+
+  action :prev_run do
+    @selected = (@selected - 1).max(0)
+  end
+
+  action :next_tab do
+    @tab = (@tab + 1) % 2
+  end
+
+  action :prev_tab do
+    @tab = (@tab + 1) % 2
+  end
+
+  action :open_cancel do
+    if @runs.size > 0
+      @focus = "confirm"
+    end
+  end
+
+  action :confirm_cancel do
+    rid = @runs.at(@selected).id
+    if rid > 0
+      @runs[rid].status = "cancelled"
+      @cancelled_id = rid
+    end
+    @focus = "runs"
+  end
+
+  action :close_modal do
+    @focus = "runs"
+  end
+
+  action :open_filter do
+    @focus = "filter"
+  end
+
+  action :append_filter, ch: :string do
+    @filter = "#{@filter}#{ch}"
+  end
+
+  action :pop_filter do
+    @filter = @filter.chop
+  end
+
+  action :add_run, name: :string do
+    next_id = 200000 + @runs.size
+    @runs << Run.new(id: next_id, name: name, status: "running", elapsed_s: 0)
+  end
+
+  action :quit do
+    quit!
+  end
+
+  key "ctrl-c", :quit, always: true
+  key "q", :quit
+  key "tab", :next_tab
+  key "backtab", :prev_tab
+  key "/", :open_filter
+
+  keys in: :runs do
+    key "j", :next_run
+    key "k", :prev_run
+    key "x", :open_cancel
+  end
+
+  keys in: :confirm, modal: true do
+    key "y", :confirm_cancel
+    key "esc", :close_modal
+  end
+
+  keys in: :filter, modal: true do
+    typed :append_filter
+    key "backspace", :pop_filter
+    key "enter", :close_modal
+    key "esc", :close_modal
+  end
+
+  view :Header, props: { title: :string, count: :i64 } do
+    hstack do
+      text title, bold: true, fg: :accent, fill: 1
+      text "Total: #{count}  Failed: #{@failed_count}", fg: :warn, len: 24, align: :right
+    end
+  end
+
+  view :Main do
+    vstack do
+      header title: "r2r-cockpit (runs demo)", count: @run_count, len: 1
+      tabs items: ["Runs Table", "Compact List"], selected: @tab, divider: " | ",
+           highlight_fg: :accent, highlight_bold: true, borders: :bottom, len: 2
+      if @tab == 0
+        hstack fill: 1 do
+          table items: @runs.select { |r| @filter.empty? || r.name.include?(@filter) },
+                headers: ["ID", "Name", "Status", "Sec"],
+                widths: [len(8), fill(1), len(10), len(5)],
+                selected: @selected,
+                highlight: "> ",
+                highlight_fg: :accent,
+                highlight_bold: true,
+                title: "Hook Runs",
+                borders: :all,
+                pct: 68 do |r|
+            [r.id.to_s, r.name, r.status, "#{r.elapsed_s}s"]
+          end
+          pane title: "Selected", borders: :all, border_type: :rounded, min: 18 do
+            text "ID: #{@runs.at(@selected).id}", bold: true, len: 1
+            text "Name: #{@runs.at(@selected).name}", len: 1
+            text "Status: #{@runs.at(@selected).status}", fg: :warn, len: 1
+            spacer fill: 1
+            text "Filter: #{@filter}", fg: :muted, len: 1
+          end
+        end
+      else
+        list items: @runs, selected: @selected, highlight: "* ", highlight_fg: :accent,
+             title: "Compact Runs", borders: :all, fill: 1 do |r|
+          "#{r.id} #{r.name} [#{r.status}]"
+        end
+      end
+      text "[j/k] move  [x] cancel  [/] filter (#{@focus})  [tab] view  [q] quit", fg: :muted, len: 1
+    end
+
+    if @focus == "confirm"
+      popup width_pct: 55, height_pct: 40, title: "Cancel Run", border_color: :warn do
+        text "Cancel run #{@runs.at(@selected).id}?", bold: true, len: 1
+        spacer fill: 1
+        text "[y] Confirm   [esc] Back", fg: :muted, len: 1
+      end
+    end
+  end
+
+  root :Main
+
+  law :renders_table_and_tabs do
+    render(80, 20)
+    screen.contains?("Runs Table") && screen.contains?("campfire-bench") && screen.contains?("axum-tests")
+  end
+
+  law :filter_modal_traps_quit_and_captures_typed do
+    press("/")
+    press("q")
+    trapped = @focus == "filter" && @filter == "q" && !quit?
+    press("backspace")
+    press("esc")
+    trapped && @focus == "runs" && @filter.empty?
+  end
+
+  law :cancel_modal_cancels_selected_run do
+    press("j")
+    press("x")
+    render(80, 20)
+    popup_ok = screen.contains?("Cancel run 101796?")
+    press("y")
+    popup_ok && @focus == "runs" && @cancelled_id == 101796 && @runs[101796].status == "cancelled"
+  end
+
+  law :tab_switches_to_compact_list do
+    press("tab")
+    render(80, 20)
+    @tab == 1 && screen.contains?("Compact Runs") && screen.contains?("101795 campfire-bench [ok]")
+  end
+
+  law :add_run_increases_count, forall: :Run, cases: 16 do |name|
+    before = @run_count
+    add_run name
+    @run_count == before + 1
+  end
+end
