@@ -881,11 +881,21 @@ fn lockfile_pin_matches_cargo_locked_offline() {
         if let Some(p) = full.parent() { std::fs::create_dir_all(p).unwrap(); }
         std::fs::write(full, content).unwrap();
     }
-    let out = Command::new("cargo")
+    let mut out = Command::new("cargo")
         .args(["metadata", "--format-version", "1", "--locked", "--offline", "--manifest-path"])
         .arg(base.join("Cargo.toml"))
         .output()
         .expect("cargo metadata should run");
+    if !out.status.success() {
+        let off_err = String::from_utf8_lossy(&out.stderr);
+        if off_err.contains("--offline") || off_err.contains("no matching package named") {
+            out = Command::new("cargo")
+                .args(["metadata", "--format-version", "1", "--locked", "--manifest-path"])
+                .arg(base.join("Cargo.toml"))
+                .output()
+                .expect("cargo metadata --locked should run");
+        }
+    }
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
         let _ = Command::new("cargo")

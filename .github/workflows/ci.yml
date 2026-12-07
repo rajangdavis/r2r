@@ -29,6 +29,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "ruby"
       - name: Fast hygiene and packaging tests
         run: make check-fast
       - name: Public-scrub and repo-hygiene gate

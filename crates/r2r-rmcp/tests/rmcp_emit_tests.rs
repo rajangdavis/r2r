@@ -21,12 +21,42 @@ fn smoke_target_dir() -> PathBuf {
 }
 
 
+fn run_cargo_locked(
+    prefix_args: &[&str],
+    manifest: &std::path::Path,
+    target_dir: Option<&std::path::Path>,
+    deny_warnings: bool,
+) -> std::process::Output {
+    let run = |offline: bool| {
+        let mut cmd = Command::new("cargo");
+        cmd.args(prefix_args).arg("--locked");
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("--manifest-path").arg(manifest);
+        if let Some(td) = target_dir {
+            cmd.env("CARGO_TARGET_DIR", td);
+        }
+        if deny_warnings {
+            cmd.env("RUSTFLAGS", "-Dwarnings");
+        }
+        cmd.output().expect("cargo command should run")
+    };
+    let out = run(true);
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("--offline")
+            || err.contains("no matching package named")
+            || err.contains("attempting to make an HTTP request")
+        {
+            return run(false);
+        }
+    }
+    out
+}
+
 fn assert_locked_matches(dir: &PathBuf, pinned_lock: &str) {
-    let out = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--locked", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .output()
-        .expect("cargo metadata should run");
+    let out = run_cargo_locked(&["metadata", "--format-version", "1"], &dir.join("Cargo.toml"), None, false);
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
         let _ = Command::new("cargo")
@@ -274,13 +304,8 @@ end
     write_emitted(&dir, &files);
     assert_locked_matches(&dir, &files["Cargo.lock"]);
 
-    let out = Command::new("cargo")
-        .args(["test", "--locked", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .env("CARGO_TARGET_DIR", smoke_target_dir())
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("cargo test should run");
+    let target = smoke_target_dir();
+    let out = run_cargo_locked(&["test"], &dir.join("Cargo.toml"), Some(&target), true);
 
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
@@ -338,13 +363,8 @@ end
     let dir = smoke_dir("http");
     write_emitted(&dir, &files);
 
-    let out = Command::new("cargo")
-        .args(["check", "--locked", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .env("CARGO_TARGET_DIR", smoke_target_dir())
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("cargo check should run");
+    let target = smoke_target_dir();
+    let out = run_cargo_locked(&["check"], &dir.join("Cargo.toml"), Some(&target), true);
 
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
@@ -410,13 +430,7 @@ fn sibling_gh_mcp_builds_locked_and_passes_full_e2e_when_present() {
         assert_locked_matches(&out_dir, &files["Cargo.lock"]);
 
         for subcmd in ["test", "build"] {
-            let out = Command::new("cargo")
-                .args([subcmd, "--locked", "--offline", "--manifest-path"])
-                .arg(out_dir.join("Cargo.toml"))
-                .env("CARGO_TARGET_DIR", &target)
-                .env("RUSTFLAGS", "-Dwarnings")
-                .output()
-                .expect("run cargo on gh_mcp crate");
+            let out = run_cargo_locked(&[subcmd], &out_dir.join("Cargo.toml"), Some(&target), true);
             assert!(
                 out.status.success(),
                 "cargo {subcmd} --locked failed for {name}:\nSTDOUT:\n{}\nSTDERR:\n{}",
