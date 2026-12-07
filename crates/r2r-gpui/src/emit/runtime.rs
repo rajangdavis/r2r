@@ -56,12 +56,18 @@ pub fn emit_runtime_rs(ir: &UiIr, composed: bool) -> String {
     };
     let bounds_variant = if maximized { "Maximized" } else { "Windowed" };
 
+    let _ = writeln!(
+        out,
+        "gpui::actions!(r2r_app, [Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen]);\n"
+    );
+
     let _ = writeln!(out, "/// Launch the GPUI 0.2.2 desktop application.");
     let _ = writeln!(out, "pub fn run_app() {{ run_app_with_endpoints(BTreeMap::new()); }}\n");
     let _ = writeln!(out, "/// Launch the GPUI 0.2.2 desktop application with connected MCP endpoints.");
     let _ = writeln!(out, "pub fn run_app_with_endpoints(endpoints: BTreeMap<String, String>) {{");
     let _ = writeln!(out, "    {app_init}.run(move |cx: &mut gpui::App| {{");
     let _ = writeln!(out, "        load_app_fonts(cx);");
+    emit_app_menus_and_shortcuts(&mut out);
     if uses_text_input(ir) { let _ = writeln!(out, "        super::text_input::bind_keys(cx);"); }
     if uses_text_area(ir) { let _ = writeln!(out, "        super::text_area::bind_keys(cx);"); }
     let _ = writeln!(out, "        let bounds = gpui::Bounds::centered(None, gpui::size(gpui::px(WINDOW_WIDTH as f32), gpui::px(WINDOW_HEIGHT as f32)), cx);");
@@ -76,6 +82,44 @@ pub fn emit_runtime_rs(ir: &UiIr, composed: bool) -> String {
     let _ = writeln!(out, "        cx.activate(true);");
     let _ = writeln!(out, "    }});\n}}");
     out
+}
+
+fn emit_app_menus_and_shortcuts(out: &mut String) {
+    let _ = writeln!(out, "        cx.on_action(|_: &Quit, cx| cx.quit());");
+    let _ = writeln!(out, "        cx.on_action(|_: &Hide, cx| cx.hide());");
+    let _ = writeln!(out, "        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());");
+    let _ = writeln!(out, "        cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());");
+    let _ = writeln!(out, "        cx.on_action(|_: &Minimize, cx| {{ if let Some(w) = cx.active_window() {{ let _ = w.update(cx, |_, window, _| window.minimize_window()); }} }});");
+    let _ = writeln!(out, "        cx.on_action(|_: &Zoom, cx| {{ if let Some(w) = cx.active_window() {{ let _ = w.update(cx, |_, window, _| window.zoom_window()); }} }});");
+    let _ = writeln!(out, "        cx.on_action(|_: &ToggleFullScreen, cx| {{ if let Some(w) = cx.active_window() {{ let _ = w.update(cx, |_, window, _| window.toggle_fullscreen()); }} }});");
+    let _ = writeln!(out, "        cx.bind_keys([");
+    let _ = writeln!(out, "            gpui::KeyBinding::new(\"cmd-q\", Quit, None),");
+    let _ = writeln!(out, "            gpui::KeyBinding::new(\"cmd-h\", Hide, None),");
+    let _ = writeln!(out, "            gpui::KeyBinding::new(\"cmd-alt-h\", HideOthers, None),");
+    let _ = writeln!(out, "            gpui::KeyBinding::new(\"cmd-m\", Minimize, None),");
+    let _ = writeln!(out, "            gpui::KeyBinding::new(\"cmd-ctrl-f\", ToggleFullScreen, None),");
+    let _ = writeln!(out, "        ]);");
+    let _ = writeln!(out, "        cx.set_menus(vec![");
+    let _ = writeln!(out, "            gpui::Menu {{");
+    let _ = writeln!(out, "                name: WINDOW_TITLE.into(),");
+    let _ = writeln!(out, "                items: vec![");
+    let _ = writeln!(out, "                    gpui::MenuItem::action(\"Hide\", Hide),");
+    let _ = writeln!(out, "                    gpui::MenuItem::action(\"Hide Others\", HideOthers),");
+    let _ = writeln!(out, "                    gpui::MenuItem::action(\"Show All\", ShowAll),");
+    let _ = writeln!(out, "                    gpui::MenuItem::separator(),");
+    let _ = writeln!(out, "                    gpui::MenuItem::action(\"Quit\", Quit),");
+    let _ = writeln!(out, "                ],");
+    let _ = writeln!(out, "            }},");
+    let _ = writeln!(out, "            gpui::Menu {{");
+    let _ = writeln!(out, "                name: \"Window\".into(),");
+    let _ = writeln!(out, "                items: vec![");
+    let _ = writeln!(out, "                    gpui::MenuItem::action(\"Minimize\", Minimize),");
+    let _ = writeln!(out, "                    gpui::MenuItem::action(\"Zoom\", Zoom),");
+    let _ = writeln!(out, "                    gpui::MenuItem::separator(),");
+    let _ = writeln!(out, "                    gpui::MenuItem::action(\"Toggle Full Screen\", ToggleFullScreen),");
+    let _ = writeln!(out, "                ],");
+    let _ = writeln!(out, "            }},");
+    let _ = writeln!(out, "        ]);");
 }
 
 fn compute_abs_source_dir(source: &str) -> String {

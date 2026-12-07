@@ -85,10 +85,45 @@ impl ClipboardItem {
 pub struct TextSystem;
 impl TextSystem { pub fn add_fonts(&self, _: Vec<std::borrow::Cow<'static, [u8]>>) -> Result<()> { Ok(()) } }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorStyle {
+    Arrow, IBeam, Crosshair, ClosedHand, OpenHand, PointingHand,
+    ResizeLeftRight, ResizeUpDown, OperationNotAllowed, None,
+}
+pub trait Action: 'static {}
+#[macro_export]
+macro_rules! actions {
+    ($ns:ident, [$($name:ident),* $(,)?]) => {
+        $(
+            #[derive(Clone, PartialEq, Eq)]
+            pub struct $name;
+            impl $crate::Action for $name {}
+        )*
+    };
+}
+pub struct KeyBinding;
+impl KeyBinding {
+    pub fn new<A: Action>(_keystrokes: &str, _action: A, _context: Option<&str>) -> Self { Self }
+}
+pub struct Menu { pub name: SharedString, pub items: Vec<MenuItem> }
+pub struct MenuItem;
+impl MenuItem {
+    pub fn action<A: Action>(_name: impl Into<SharedString>, _action: A) -> Self { Self }
+    pub fn separator() -> Self { Self }
+}
+pub struct AnyView;
+pub struct AnyWindowHandle;
+impl AnyWindowHandle {
+    pub fn update<R, F: FnOnce(AnyView, &mut Window, &mut App) -> R>(&self, _cx: &mut App, _f: F) -> Result<R> { Err(String::new()) }
+}
+
 pub struct Window;
 impl Window {
     pub fn viewport_size(&self) -> Size<Pixels> { size(px(1280.0), px(800.0)) }
     pub fn request_animation_frame(&mut self) {}
+    pub fn minimize_window(&self) {}
+    pub fn zoom_window(&self) {}
+    pub fn toggle_fullscreen(&self) {}
 }
 
 pub struct Task<T>(PhantomData<T>);
@@ -147,6 +182,14 @@ impl App {
     pub fn defer<F: FnOnce(&mut App) + 'static>(&mut self, _: F) {}
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> { None }
     pub fn text_system(&self) -> &TextSystem { &self.ts }
+    pub fn on_action<A: Action, F: Fn(&A, &mut App) + 'static>(&mut self, _: F) {}
+    pub fn bind_keys(&mut self, _: impl IntoIterator<Item = KeyBinding>) {}
+    pub fn set_menus(&mut self, _: Vec<Menu>) {}
+    pub fn active_window(&self) -> Option<AnyWindowHandle> { None }
+    pub fn quit(&self) {}
+    pub fn hide(&self) {}
+    pub fn hide_other_apps(&self) {}
+    pub fn unhide_other_apps(&self) {}
 }
 
 pub struct Application;
@@ -169,6 +212,7 @@ pub trait Styled: Sized {
     fn flex(self) -> Self { self }
     fn flex_col(self) -> Self { self }
     fn size_full(self) -> Self { self }
+    fn cursor(self, _: CursorStyle) -> Self { self }
 }
 pub trait ParentElement: Sized {
     fn child(self, _: impl IntoElement) -> Self { self }

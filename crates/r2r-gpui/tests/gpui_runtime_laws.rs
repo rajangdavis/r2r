@@ -274,6 +274,37 @@ impl Animation {
     pub fn repeat(mut self) -> Self { self.repeating = true; self }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorStyle {
+    Arrow, IBeam, Crosshair, ClosedHand, OpenHand, PointingHand,
+    ResizeLeftRight, ResizeUpDown, OperationNotAllowed, None,
+}
+pub trait Action: 'static {}
+#[macro_export]
+macro_rules! actions {
+    ($ns:ident, [$($name:ident),* $(,)?]) => {
+        $(
+            #[derive(Clone, PartialEq, Eq)]
+            pub struct $name;
+            impl $crate::Action for $name {}
+        )*
+    };
+}
+pub struct KeyBinding;
+impl KeyBinding {
+    pub fn new<A: Action>(_keystrokes: &str, _action: A, _context: Option<&str>) -> Self { Self }
+}
+pub struct Menu { pub name: SharedString, pub items: Vec<MenuItem> }
+pub struct MenuItem;
+impl MenuItem {
+    pub fn action<A: Action>(_name: impl Into<SharedString>, _action: A) -> Self { Self }
+    pub fn separator() -> Self { Self }
+}
+pub struct AnyWindowHandle;
+impl AnyWindowHandle {
+    pub fn update<R, F: FnOnce(AnyView, &mut Window, &mut App) -> R>(&self, _cx: &mut App, _f: F) -> Result<R> { Err(String::new()) }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StyleSnap {
     pub w: Option<f32>,
@@ -285,6 +316,7 @@ pub struct StyleSnap {
     pub bg: Option<Rgba>,
     pub text_color: Option<Rgba>,
     pub border_color: Option<Rgba>,
+    pub cursor: Option<CursorStyle>,
 }
 
 #[derive(Debug, Clone)]
@@ -333,6 +365,9 @@ impl Window {
         for l in &listeners { l(&ev, DispatchPhase::Bubble, self, app); }
         self.mouse_up_listeners = listeners;
     }
+    pub fn minimize_window(&self) {}
+    pub fn zoom_window(&self) {}
+    pub fn toggle_fullscreen(&self) {}
 }
 
 pub struct Task<T>(std::marker::PhantomData<T>);
@@ -443,6 +478,14 @@ impl App {
     pub fn defer<F: FnOnce(&mut App) + 'static>(&mut self, f: F) { self.deferred_fns.borrow_mut().push(Box::new(f)); }
     pub fn text_system(&self) -> &TextSystem { &self.ts }
     pub fn background_executor(&self) -> BackgroundExecutor { BackgroundExecutor }
+    pub fn on_action<A: Action, F: Fn(&A, &mut App) + 'static>(&mut self, _: F) {}
+    pub fn bind_keys(&mut self, _: impl IntoIterator<Item = KeyBinding>) {}
+    pub fn set_menus(&mut self, _: Vec<Menu>) {}
+    pub fn active_window(&self) -> Option<AnyWindowHandle> { None }
+    pub fn quit(&self) {}
+    pub fn hide(&self) {}
+    pub fn hide_other_apps(&self) {}
+    pub fn unhide_other_apps(&self) {}
 }
 impl AppContext for App {
     fn new<T: 'static, F: FnOnce(&mut Context<T>) -> T>(&mut self, f: F) -> Entity<T> {
@@ -568,7 +611,9 @@ pub trait Styled: Sized {
     fn items_center(self) -> Self { self } fn items_start(self) -> Self { self } fn items_end(self) -> Self { self }
     fn justify_start(self) -> Self { self } fn justify_center(self) -> Self { self } fn justify_between(self) -> Self { self } fn justify_end(self) -> Self { self }
     fn overflow_hidden(self) -> Self { self } fn overflow_y_scroll(self) -> Self { self } fn overflow_x_scroll(self) -> Self { self } fn overflow_scroll(self) -> Self { self }
-    fn cursor_pointer(self) -> Self { self } fn text_center(self) -> Self { self }
+    fn cursor_pointer(mut self) -> Self { if let Some(s) = self.style_mut_hook() { s.cursor = Some(CursorStyle::PointingHand); } self }
+    fn cursor(mut self, c: CursorStyle) -> Self { if let Some(s) = self.style_mut_hook() { s.cursor = Some(c); } self }
+    fn text_center(self) -> Self { self }
     fn font_bold(self) -> Self { self } fn font_weight(self, _: FontWeight) -> Self { self }
     fn font_family(self, f: impl Into<SharedString>) -> Self { self.set_font_family_hook(f.into().0) }
     fn line_height(self, _: Pixels) -> Self { self }
@@ -2053,5 +2098,88 @@ end
 "#;
     let files = compile_and_run_laws("editor_surface_law", src, law);
     assert!(files["src/views.rs"].contains("ScrollStrategy::Center"));
+}
+
+#[test]
+fn runtime_law_cursor_styles_static_and_dynamic_in_view_and_component() {
+    let src = r##"ui "cursor_law", version: "0.1.0", title: "Cursor Law" do
+  state do
+    field :dragging, :bool, default: false
+  end
+
+  action :toggle_drag do
+    @dragging = !@dragging
+  end
+
+  action :on_knob, v: :i64 do
+    @dragging = v > 0
+  end
+
+  component :KnobDrag do
+    state :dragging, :bool, default: false
+    emits :i64
+    on_mouse_down do |x, y|
+      @dragging = !@dragging
+      emit 1
+    end
+    div cursor: (@dragging ? "grabbing" : "ns_resize") do
+      text "knob"
+    end
+  end
+
+  view :Main do
+    column :size_full do
+      div :cursor_crosshair do text "x" end
+      div :cursor_ew_resize do text "ew" end
+      div :cursor_ns_resize do text "ns" end
+      div :cursor_grab do text "g" end
+      div :cursor_grabbing do text "gb" end
+      div cursor: :not_allowed do text "na" end
+      div cursor: (@dragging ? "grabbing" : "ew_resize") do text "d" end
+      knob_drag on_change: :on_knob
+    end
+  end
+end
+"##;
+    let law = r#"
+    #[test]
+    fn law_cursor_styles_static_and_dynamic() {
+        let mut win = gpui::Window::new();
+        let mut app = gpui::App::new();
+        let bounds = gpui::Bounds::new(gpui::point(gpui::px(0.0), gpui::px(0.0)), gpui::size(gpui::px(400.0), gpui::px(300.0)));
+
+        let ent = gpui::Entity::new(MainView::new());
+        let f1 = gpui::render_and_paint(&ent, &mut win, bounds);
+        assert_eq!(f1.root.children[0].style.cursor, Some(gpui::CursorStyle::Crosshair));
+        assert_eq!(f1.root.children[1].style.cursor, Some(gpui::CursorStyle::ResizeLeftRight));
+        assert_eq!(f1.root.children[2].style.cursor, Some(gpui::CursorStyle::ResizeUpDown));
+        assert_eq!(f1.root.children[3].style.cursor, Some(gpui::CursorStyle::OpenHand));
+        assert_eq!(f1.root.children[4].style.cursor, Some(gpui::CursorStyle::ClosedHand));
+        assert_eq!(f1.root.children[5].style.cursor, Some(gpui::CursorStyle::OperationNotAllowed));
+        assert_eq!(f1.root.children[6].style.cursor, Some(gpui::CursorStyle::ResizeLeftRight));
+
+        ent.inner.borrow_mut().state.dispatch(crate::state::Action::ToggleDrag);
+        let f2 = gpui::render_and_paint(&ent, &mut win, bounds);
+        assert_eq!(f2.root.children[6].style.cursor, Some(gpui::CursorStyle::ClosedHand));
+
+        let knob = gpui::Entity::new(crate::components::KnobDrag::new(
+            crate::components::KnobDragProps::default(),
+            Box::new(|_, _, _| {}),
+        ));
+        let k1 = gpui::render_and_paint(&knob, &mut win, bounds);
+        assert_eq!(k1.root.style.cursor, Some(gpui::CursorStyle::ResizeUpDown));
+        let down_ev = gpui::MouseDownEvent {
+            position: gpui::point(gpui::px(10.0), gpui::px(10.0)),
+            button: gpui::MouseButton::Left,
+            modifiers: gpui::Modifiers::default(),
+        };
+        k1.root.on_mouse_down.as_ref().expect("knob mouse_down")(&down_ev, &mut win, &mut app);
+        let k2 = gpui::render_and_paint(&knob, &mut win, bounds);
+        assert_eq!(k2.root.style.cursor, Some(gpui::CursorStyle::ClosedHand));
+    }
+"#;
+    let files = compile_and_run_laws("cursor_law", src, law);
+    assert!(files["src/runtime.rs"].contains("cx.set_menus(vec!["));
+    assert!(files["src/runtime.rs"].contains(r#"gpui::KeyBinding::new("cmd-m", Minimize, None)"#));
 }
 

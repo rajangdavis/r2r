@@ -211,6 +211,37 @@ pub trait FluentBuilder: Sized {
 }
 impl<T: Sized> FluentBuilder for T {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorStyle {
+    Arrow, IBeam, Crosshair, ClosedHand, OpenHand, PointingHand,
+    ResizeLeftRight, ResizeUpDown, OperationNotAllowed, None,
+}
+pub trait Action: 'static {}
+#[macro_export]
+macro_rules! actions {
+    ($ns:ident, [$($name:ident),* $(,)?]) => {
+        $(
+            #[derive(Clone, PartialEq, Eq)]
+            pub struct $name;
+            impl $crate::Action for $name {}
+        )*
+    };
+}
+pub struct KeyBinding;
+impl KeyBinding {
+    pub fn new<A: Action>(_keystrokes: &str, _action: A, _context: Option<&str>) -> Self { Self }
+}
+pub struct Menu { pub name: SharedString, pub items: Vec<MenuItem> }
+pub struct MenuItem;
+impl MenuItem {
+    pub fn action<A: Action>(_name: impl Into<SharedString>, _action: A) -> Self { Self }
+    pub fn separator() -> Self { Self }
+}
+pub struct AnyWindowHandle;
+impl AnyWindowHandle {
+    pub fn update<R, F: FnOnce(AnyView, &mut Window, &mut App) -> R>(&self, _cx: &mut App, _f: F) -> Result<R> { Err(String::new()) }
+}
+
 pub struct Window { ts: TextSystem }
 impl Window {
     pub fn viewport_size(&self) -> Size<Pixels> { size(px(1280.0), px(800.0)) }
@@ -223,6 +254,9 @@ impl Window {
     pub fn text_style(&self) -> TextStyle { TextStyle { font_size: AbsoluteLength(px(14.0)) } }
     pub fn rem_size(&self) -> Pixels { px(16.0) }
     pub fn text_system(&self) -> &TextSystem { &self.ts }
+    pub fn minimize_window(&self) {}
+    pub fn zoom_window(&self) {}
+    pub fn toggle_fullscreen(&self) {}
 }
 
 pub struct Task<T>(PhantomData<T>);
@@ -299,6 +333,14 @@ impl App {
     pub fn defer<F: FnOnce(&mut App) + 'static>(&mut self, _: F) {}
     pub fn text_system(&self) -> &TextSystem { &self.ts }
     pub fn background_executor(&self) -> BackgroundExecutor { BackgroundExecutor }
+    pub fn on_action<A: Action, F: Fn(&A, &mut App) + 'static>(&mut self, _: F) {}
+    pub fn bind_keys(&mut self, _: impl IntoIterator<Item = KeyBinding>) {}
+    pub fn set_menus(&mut self, _: Vec<Menu>) {}
+    pub fn active_window(&self) -> Option<AnyWindowHandle> { None }
+    pub fn quit(&self) {}
+    pub fn hide(&self) {}
+    pub fn hide_other_apps(&self) {}
+    pub fn unhide_other_apps(&self) {}
 }
 
 pub struct Application;
@@ -367,6 +409,7 @@ pub trait Styled: Sized {
     fn overflow_x_scroll(self) -> Self { self }
     fn overflow_scroll(self) -> Self { self }
     fn cursor_pointer(self) -> Self { self }
+    fn cursor(self, _: CursorStyle) -> Self { self }
     fn text_center(self) -> Self { self }
     fn font_bold(self) -> Self { self }
     fn font_weight(self, _: FontWeight) -> Self { self }
@@ -1421,4 +1464,101 @@ end
     assert!(ta_files["src/views.rs"].contains(r#"TextArea::new("Write notes...""#));
     assert!(ta_files["src/views.rs"].contains("a.sync(&__cur_val)"));
     assert!(ta_files["src/runtime.rs"].contains("super::text_area::bind_keys(cx)"));
+}
+
+#[test]
+fn native_app_menus_shortcuts_and_cursor_styles_compile_cleanly() {
+    let src = r##"ui "menu_cursor_smoke", version: "0.1.0", title: "Menu Cursor Smoke" do
+  state do
+    field :dragging, :bool, default: false
+    field :mode, :string, default: "ew_resize"
+  end
+
+  action :on_drag, v: :i64 do
+    @dragging = v > 0
+  end
+
+  component :DragHandle do
+    prop :cur, :string, default: "grab"
+    state :active, :bool, default: false
+    emits :i64
+    on_mouse_down do |x, y|
+      @active = true
+      emit 1
+    end
+    div :cursor_ew_resize, cursor: (@active ? "grabbing" : "ew_resize") do
+      div cursor: :grab do
+        div cursor: cur do
+          text "knob"
+        end
+      end
+    end
+  end
+
+  view :Root do
+    column :size_full, :cursor_default do
+      row :cursor_pointer do
+        div :cursor_text do text "t" end
+        div :cursor_crosshair do text "c" end
+        div :cursor_grab do text "g" end
+        div :cursor_grabbing do text "gb" end
+        div :cursor_ew_resize do text "ew" end
+        div :cursor_ns_resize do text "ns" end
+        div :cursor_move do text "m" end
+        div :cursor_not_allowed do text "na" end
+        div :cursor_none do text "no" end
+      end
+      div cursor: :crosshair do text "sym" end
+      div cursor: "ew_resize" do text "str" end
+      div cursor: (@dragging ? "grabbing" : "ew_resize") do text "dyn" end
+      div cursor: @mode do text "field" end
+      drag_handle cur: "ns_resize", on_change: :on_drag
+    end
+  end
+
+  window :Root, title: "Menu Cursor Smoke"
+end
+"##;
+    let ir = compile("menu_cursor_smoke.rbst", src).expect("menu/cursor smoke compiles");
+    let files = emit::files(&ir);
+    let rt = &files["src/runtime.rs"];
+    assert!(rt.contains("gpui::actions!(r2r_app, [Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen]);"));
+    assert!(rt.contains("cx.on_action(|_: &Quit, cx| cx.quit());"));
+    assert!(rt.contains("cx.on_action(|_: &Hide, cx| cx.hide());"));
+    assert!(rt.contains("cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());"));
+    assert!(rt.contains("cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());"));
+    assert!(rt.contains("window.minimize_window()"));
+    assert!(rt.contains("window.zoom_window()"));
+    assert!(rt.contains("window.toggle_fullscreen()"));
+    assert!(rt.contains(r#"gpui::KeyBinding::new("cmd-q", Quit, None)"#));
+    assert!(rt.contains(r#"gpui::KeyBinding::new("cmd-h", Hide, None)"#));
+    assert!(rt.contains(r#"gpui::KeyBinding::new("cmd-alt-h", HideOthers, None)"#));
+    assert!(rt.contains(r#"gpui::KeyBinding::new("cmd-m", Minimize, None)"#));
+    assert!(rt.contains(r#"gpui::KeyBinding::new("cmd-ctrl-f", ToggleFullScreen, None)"#));
+    assert!(!rt.contains(r#""cmd-w""#), "runtime must not bind cmd-w globally");
+    assert!(rt.contains("cx.set_menus(vec!["));
+    assert!(rt.contains("name: WINDOW_TITLE.into()"));
+    assert!(rt.contains(r#"name: "Window".into()"#));
+
+    let views = &files["src/views.rs"];
+    for needle in [
+        ".cursor(gpui::CursorStyle::Arrow)",
+        ".cursor(gpui::CursorStyle::IBeam)",
+        ".cursor(gpui::CursorStyle::Crosshair)",
+        ".cursor(gpui::CursorStyle::OpenHand)",
+        ".cursor(gpui::CursorStyle::ClosedHand)",
+        ".cursor(gpui::CursorStyle::ResizeLeftRight)",
+        ".cursor(gpui::CursorStyle::ResizeUpDown)",
+        ".cursor(gpui::CursorStyle::OperationNotAllowed)",
+        ".cursor(gpui::CursorStyle::None)",
+        ".as_str()",
+    ] {
+        assert!(views.contains(needle), "views.rs missing {needle}");
+    }
+    assert!(files["src/components.rs"].contains(".cursor(gpui::CursorStyle::OpenHand)"));
+    assert!(files["src/components.rs"].contains(".as_str()"));
+
+    let stubs = gpui_stub_crates();
+    check_crate_with_stubs("gpui_menu_cursor_smoke", &files, "src/main.rs", "bin", &stubs)
+        .expect("menus, shortcuts, and cursor styles must compile under rustc -D warnings");
 }

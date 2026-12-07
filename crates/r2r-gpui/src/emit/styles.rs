@@ -97,7 +97,17 @@ fn flag_method(name: &str, allow_occlude: bool) -> Option<&'static str> {
         "justify_between" => Some(".justify_between()"),
         "justify_end" => Some(".justify_end()"),
         "overflow_hidden" => Some(".overflow_hidden()"),
+        "cursor_default" => Some(".cursor(gpui::CursorStyle::Arrow)"),
         "cursor_pointer" => Some(".cursor_pointer()"),
+        "cursor_text" => Some(".cursor(gpui::CursorStyle::IBeam)"),
+        "cursor_crosshair" => Some(".cursor(gpui::CursorStyle::Crosshair)"),
+        "cursor_grab" => Some(".cursor(gpui::CursorStyle::OpenHand)"),
+        "cursor_grabbing" => Some(".cursor(gpui::CursorStyle::ClosedHand)"),
+        "cursor_ew_resize" => Some(".cursor(gpui::CursorStyle::ResizeLeftRight)"),
+        "cursor_ns_resize" => Some(".cursor(gpui::CursorStyle::ResizeUpDown)"),
+        "cursor_move" => Some(".cursor(gpui::CursorStyle::ClosedHand)"),
+        "cursor_not_allowed" => Some(".cursor(gpui::CursorStyle::OperationNotAllowed)"),
+        "cursor_none" => Some(".cursor(gpui::CursorStyle::None)"),
         "text_center" => Some(".text_center()"),
         "font_bold" => Some(".font_bold()"),
         "border_1" => Some(".border_1()"),
@@ -234,6 +244,7 @@ pub fn emit_attr_methods_skip(
                 "xxl" | "2xl" => { let _ = writeln!(out, "{pad}.text_2xl()"); }
                 _ => { let _ = writeln!(out, "{pad}.text_size(gpui::px({}))", lower_f32_expr(raw_val, ctx)); }
             },
+            "cursor" => emit_cursor_attr(out, raw_val, ctx, pad),
             "hover" => emit_hover_attr(out, raw_val, ctx, pad),
             "rotate" if is_svg => {
                 let deg = lower_f32_expr(raw_val, ctx);
@@ -345,6 +356,45 @@ pub(crate) fn lower_font_expr(raw_val: &str, ctx: &StyleCtx<'_>, depth: u8) -> S
         return format!("{sym:?}");
     }
     compile_expr(&ctx.expr_env(), trimmed, Some(&Type::Scalar(ScalarType::String)), ctx.params)
+}
+
+fn cursor_style_variant(name: &str) -> Option<&'static str> {
+    match name {
+        "default" | "arrow" => Some("gpui::CursorStyle::Arrow"),
+        "pointer" | "pointing_hand" => Some("gpui::CursorStyle::PointingHand"),
+        "text" | "ibeam" => Some("gpui::CursorStyle::IBeam"),
+        "crosshair" => Some("gpui::CursorStyle::Crosshair"),
+        "grab" | "open_hand" => Some("gpui::CursorStyle::OpenHand"),
+        "grabbing" | "closed_hand" | "move" => Some("gpui::CursorStyle::ClosedHand"),
+        "ew_resize" | "col_resize" => Some("gpui::CursorStyle::ResizeLeftRight"),
+        "ns_resize" | "row_resize" => Some("gpui::CursorStyle::ResizeUpDown"),
+        "not_allowed" => Some("gpui::CursorStyle::OperationNotAllowed"),
+        "none" => Some("gpui::CursorStyle::None"),
+        _ => None,
+    }
+}
+
+fn emit_cursor_attr(out: &mut String, raw_val: &str, ctx: &StyleCtx<'_>, pad: &str) {
+    let trimmed = raw_val.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let parsed = ruby_prism::parse(trimmed.as_bytes());
+    if let Some(prog) = parsed.node().as_program_node() {
+        let stmts: Vec<_> = prog.statements().body().iter().collect();
+        if stmts.len() == 1 {
+            if let Some(lit) = as_symbol_or_string(&stmts[0]) {
+                let variant = cursor_style_variant(&lit).unwrap_or("gpui::CursorStyle::Arrow");
+                let _ = writeln!(out, "{pad}.cursor({variant})");
+                return;
+            }
+        }
+    }
+    let expr = compile_expr(&ctx.expr_env(), trimmed, Some(&Type::Scalar(ScalarType::String)), ctx.params);
+    let _ = writeln!(
+        out,
+        "{pad}.cursor(match ({expr}).as_str() {{ \"pointer\" | \"pointing_hand\" => gpui::CursorStyle::PointingHand, \"text\" | \"ibeam\" => gpui::CursorStyle::IBeam, \"crosshair\" => gpui::CursorStyle::Crosshair, \"grab\" | \"open_hand\" => gpui::CursorStyle::OpenHand, \"grabbing\" | \"closed_hand\" | \"move\" => gpui::CursorStyle::ClosedHand, \"ew_resize\" | \"col_resize\" => gpui::CursorStyle::ResizeLeftRight, \"ns_resize\" | \"row_resize\" => gpui::CursorStyle::ResizeUpDown, \"not_allowed\" => gpui::CursorStyle::OperationNotAllowed, \"none\" => gpui::CursorStyle::None, _ => gpui::CursorStyle::Arrow }})"
+    );
 }
 
 fn emit_hover_attr(out: &mut String, raw_val: &str, ctx: &StyleCtx<'_>, pad: &str) {
