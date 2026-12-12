@@ -204,18 +204,36 @@ fn sqlite_existing_db_live_runtime_preserves_legacy_columns() {
     std::fs::write(tests_dir.join("live_existing_db.rs"), LIVE_RUNTIME_TEST).unwrap();
 
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(|d| std::path::PathBuf::from(d).join("r2r_sql_existing_db_live"))
-        .unwrap_or_else(|| std::env::temp_dir().join("r2r_sql_existing_db_live_target"));
-    let out = Command::new("cargo")
-        .args(["test", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .arg("--test")
-        .arg("live_existing_db")
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("cargo test should run for the emitted existing_db crate");
+        .map(|d| std::path::PathBuf::from(d).join("r2r_sql_emitted_shared"))
+        .unwrap_or_else(|| std::env::temp_dir().join("r2r_sql_emitted_shared"));
+    let run_cargo = |offline: bool| {
+        let mut cmd = Command::new("cargo");
+        cmd.arg("test");
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("--manifest-path")
+            .arg(dir.join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .arg("--test")
+            .arg("live_existing_db")
+            .env("RUSTFLAGS", "-Dwarnings")
+            .output()
+            .expect("cargo test should run for the emitted existing_db crate")
+    };
+    let mut out = run_cargo(true);
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("--offline")
+            || err.contains("no matching package named")
+            || err.contains("attempting to make an HTTP request")
+            || err.contains("failed to select a version")
+            || err.contains("cannot access the network")
+        {
+            out = run_cargo(false);
+        }
+    }
     let ok = out.status.success();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();

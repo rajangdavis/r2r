@@ -3,7 +3,7 @@
 
 use r2r_axum::{compile, emit_files};
 use std::path::PathBuf;
-use std::process::Command;
+mod common;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MIXED_APP: &str = r##"
@@ -234,20 +234,16 @@ fn generated_sql_session_web_crate_compiles() {
         }
         std::fs::write(full, content).unwrap();
     }
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(|d| PathBuf::from(d).join("axum_emitted_sql_web"))
-        .unwrap_or_else(|| std::env::temp_dir().join("r2r_axum_emitted_sql_web"));
-    let out = Command::new("cargo")
-        .args(["check", "--locked", "--offline", "--manifest-path"])
-        .arg(out_dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("cargo check should run");
+    let target_dir = common::shared_emitted_target_dir();
+    let out = common::run_cargo_offline_first(
+        &["check", "--locked"],
+        &out_dir.join("Cargo.toml"),
+        Some(&target_dir),
+        true,
+    );
     assert!(
         out.status.success(),
-        "Generated SQL web crate failed RUSTFLAGS=-Dwarnings cargo check --locked --offline:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        "Generated SQL web crate failed RUSTFLAGS=-Dwarnings cargo check --locked:\nSTDOUT:\n{}\nSTDERR:\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );

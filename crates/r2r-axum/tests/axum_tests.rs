@@ -6,6 +6,7 @@ use r2r_core::profile::Profiler;
 use r2r_core::reflect::Effect;
 use r2r_hyper::TlsProfile;
 use r2r_sql::SqlAdapter;
+mod common;
 
 #[test]
 fn starter_application_hello_web() {
@@ -860,7 +861,6 @@ fn propshaft_rejects_static_symlink_escape() {
 }
 #[test]
 fn lockfile_pin_matches_cargo_locked_offline() {
-    use std::process::Command;
     let base = std::env::temp_dir().join(format!("r2r_axum_lock_verify_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("src")).unwrap();
@@ -881,27 +881,20 @@ fn lockfile_pin_matches_cargo_locked_offline() {
         if let Some(p) = full.parent() { std::fs::create_dir_all(p).unwrap(); }
         std::fs::write(full, content).unwrap();
     }
-    let mut out = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--locked", "--offline", "--manifest-path"])
-        .arg(base.join("Cargo.toml"))
-        .output()
-        .expect("cargo metadata should run");
-    if !out.status.success() {
-        let off_err = String::from_utf8_lossy(&out.stderr);
-        if off_err.contains("--offline") || off_err.contains("no matching package named") {
-            out = Command::new("cargo")
-                .args(["metadata", "--format-version", "1", "--locked", "--manifest-path"])
-                .arg(base.join("Cargo.toml"))
-                .output()
-                .expect("cargo metadata --locked should run");
-        }
-    }
+    let out = common::run_cargo_offline_first(
+        &["metadata", "--format-version", "1", "--locked"],
+        &base.join("Cargo.toml"),
+        None,
+        false,
+    );
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        let _ = Command::new("cargo")
-            .args(["metadata", "--format-version", "1", "--offline", "--manifest-path"])
-            .arg(base.join("Cargo.toml"))
-            .output();
+        let _ = common::run_cargo_offline_first(
+            &["metadata", "--format-version", "1"],
+            &base.join("Cargo.toml"),
+            None,
+            false,
+        );
         let actual = std::fs::read_to_string(base.join("Cargo.lock")).unwrap_or_default();
         let mut diffs = Vec::new();
         let a_lines: Vec<&str> = pinned_lock.lines().collect();
@@ -979,20 +972,22 @@ end
 }
 
 fn assert_cargo_locked_offline(dir: &std::path::Path, label: &str, pinned_lock: &str) {
-    use std::process::Command;
-    let meta = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--locked", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .output()
-        .expect("cargo metadata should run");
+    let meta = common::run_cargo_offline_first(
+        &["metadata", "--format-version", "1", "--locked"],
+        &dir.join("Cargo.toml"),
+        None,
+        false,
+    );
     if meta.status.success() {
         return;
     }
     let err = String::from_utf8_lossy(&meta.stderr).into_owned();
-    let _ = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .output();
+    let _ = common::run_cargo_offline_first(
+        &["metadata", "--format-version", "1"],
+        &dir.join("Cargo.toml"),
+        None,
+        false,
+    );
     let actual = std::fs::read_to_string(dir.join("Cargo.lock")).unwrap_or_default();
     let a_pkgs: std::collections::BTreeMap<String, &str> = pinned_lock
         .split("[[package]]\n")
@@ -1025,25 +1020,20 @@ fn assert_cargo_locked_offline(dir: &std::path::Path, label: &str, pinned_lock: 
             diffs.push(format!("=== EXTRA IN PINNED {k} ==="));
         }
     }
-    panic!("{label} Cargo.lock failed cargo metadata --locked --offline:\n{err}\n{}", diffs.join("\n"));
+    panic!("{label} Cargo.lock failed cargo metadata --locked:\n{err}\n{}", diffs.join("\n"));
 }
 
 fn assert_cargo_check_deny_warnings(dir: &std::path::Path, label: &str) {
-    use std::process::Command;
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(|d| std::path::PathBuf::from(d).join("axum_emitted_check"))
-        .unwrap_or_else(|| std::env::temp_dir().join("r2r_axum_emitted_check"));
-    let out = Command::new("cargo")
-        .args(["check", "--locked", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("cargo check should run");
+    let target_dir = common::shared_emitted_target_dir();
+    let out = common::run_cargo_offline_first(
+        &["check", "--locked"],
+        &dir.join("Cargo.toml"),
+        Some(&target_dir),
+        true,
+    );
     assert!(
         out.status.success(),
-        "{label} emitted binary crate failed RUSTFLAGS=-Dwarnings cargo check --locked --offline:\n{}",
+        "{label} emitted binary crate failed RUSTFLAGS=-Dwarnings cargo check --locked:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
 }

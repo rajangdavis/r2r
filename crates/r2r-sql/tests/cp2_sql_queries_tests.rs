@@ -222,16 +222,34 @@ fn live_sqlite_runtime_oracle_executes_all_queries_fts5_cascades_and_tx_rollback
     std::fs::write(dir.join("src/main.rs"), LIVE_SQLITE_DRIVER).unwrap();
 
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(|d| PathBuf::from(d).join("r2r_sql_cp2_live_sqlite"))
-        .unwrap_or_else(|| std::env::temp_dir().join("r2r_sql_cp2_live_sqlite_target"));
-    let out = Command::new("cargo")
-        .args(["run", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("cargo run live sqlite oracle");
+        .map(|d| PathBuf::from(d).join("r2r_sql_emitted_shared"))
+        .unwrap_or_else(|| std::env::temp_dir().join("r2r_sql_emitted_shared"));
+    let run_cargo = |offline: bool| {
+        let mut cmd = Command::new("cargo");
+        cmd.arg("run");
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("--manifest-path")
+            .arg(dir.join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .env("RUSTFLAGS", "-Dwarnings")
+            .output()
+            .expect("cargo run live sqlite oracle")
+    };
+    let mut out = run_cargo(true);
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("--offline")
+            || err.contains("no matching package named")
+            || err.contains("attempting to make an HTTP request")
+            || err.contains("failed to select a version")
+            || err.contains("cannot access the network")
+        {
+            out = run_cargo(false);
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         out.status.success(),

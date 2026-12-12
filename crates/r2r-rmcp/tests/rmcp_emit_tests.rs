@@ -21,15 +21,19 @@ fn smoke_target_dir() -> PathBuf {
 }
 
 
-fn run_cargo_locked(
+fn run_cargo_mode(
     prefix_args: &[&str],
     manifest: &std::path::Path,
     target_dir: Option<&std::path::Path>,
     deny_warnings: bool,
+    locked: bool,
 ) -> std::process::Output {
     let run = |offline: bool| {
         let mut cmd = Command::new("cargo");
-        cmd.args(prefix_args).arg("--locked");
+        cmd.args(prefix_args);
+        if locked {
+            cmd.arg("--locked");
+        }
         if offline {
             cmd.arg("--offline");
         }
@@ -48,6 +52,8 @@ fn run_cargo_locked(
         if err.contains("--offline")
             || err.contains("no matching package named")
             || err.contains("attempting to make an HTTP request")
+            || err.contains("failed to select a version")
+            || err.contains("cannot access the network")
         {
             return run(false);
         }
@@ -55,14 +61,20 @@ fn run_cargo_locked(
     out
 }
 
+fn run_cargo_locked(
+    prefix_args: &[&str],
+    manifest: &std::path::Path,
+    target_dir: Option<&std::path::Path>,
+    deny_warnings: bool,
+) -> std::process::Output {
+    run_cargo_mode(prefix_args, manifest, target_dir, deny_warnings, true)
+}
+
 fn assert_locked_matches(dir: &PathBuf, pinned_lock: &str) {
     let out = run_cargo_locked(&["metadata", "--format-version", "1"], &dir.join("Cargo.toml"), None, false);
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        let _ = Command::new("cargo")
-            .args(["metadata", "--format-version", "1", "--offline", "--manifest-path"])
-            .arg(dir.join("Cargo.toml"))
-            .output();
+        let _ = run_cargo_mode(&["metadata", "--format-version", "1"], &dir.join("Cargo.toml"), None, false, false);
         let actual = std::fs::read_to_string(dir.join("Cargo.lock")).unwrap_or_default();
         let a_pkgs: std::collections::BTreeMap<&str, &str> = pinned_lock
             .split("[[package]]\n")

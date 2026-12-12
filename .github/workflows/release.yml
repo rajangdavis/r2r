@@ -313,6 +313,7 @@ jobs:
           fi
 
       - name: Publish AUR packages (r2r-bin and r2r)
+        if: vars.ENABLE_AUR_PUBLISH == 'true'
         shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.version }}

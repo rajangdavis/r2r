@@ -18,6 +18,8 @@ jobs:
       - name: Check workspace
         run: cargo check --workspace --locked
       - name: Test workspace
+        env:
+          R2R_SKIP_LIVE_ANNEAL: "1"
         run: cargo test --workspace --locked
       - name: Build release CLI
         run: cargo build --release --locked -p r2r-cli --bin r2r

@@ -1,6 +1,6 @@
 use r2r_axum::{compile, emit_files};
 use std::path::PathBuf;
-use std::process::Command;
+mod common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -21,30 +21,27 @@ fn assert_emitted_crate_checks(dir: &std::path::Path, label: &str, files: &std::
         }
         std::fs::write(full, content).unwrap();
     }
-    let meta = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--locked", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .output()
-        .expect("cargo metadata should run");
+    let meta = common::run_cargo_offline_first(
+        &["metadata", "--format-version", "1", "--locked"],
+        &dir.join("Cargo.toml"),
+        None,
+        false,
+    );
     assert!(
         meta.status.success(),
-        "{label} Cargo.lock failed cargo metadata --locked --offline:\n{}",
+        "{label} Cargo.lock failed cargo metadata --locked:\n{}",
         String::from_utf8_lossy(&meta.stderr)
     );
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(|d| PathBuf::from(d).join("axum_model_emitted_check"))
-        .unwrap_or_else(|| std::env::temp_dir().join("r2r_axum_model_emitted_check"));
-    let out = Command::new("cargo")
-        .args(["check", "--locked", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("cargo check should run");
+    let target_dir = common::shared_emitted_target_dir();
+    let out = common::run_cargo_offline_first(
+        &["check", "--locked"],
+        &dir.join("Cargo.toml"),
+        Some(&target_dir),
+        true,
+    );
     assert!(
         out.status.success(),
-        "{label} emitted binary crate failed RUSTFLAGS=-Dwarnings cargo check --locked --offline:\n{}",
+        "{label} emitted binary crate failed RUSTFLAGS=-Dwarnings cargo check --locked:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
 }

@@ -4,7 +4,7 @@ use r2r_axum::{
 use r2r_jobs::MailTransport;
 use r2r_tower::LayerKind;
 use std::path::PathBuf;
-use std::process::Command;
+mod common;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -210,20 +210,16 @@ end
         std::fs::write(full, content).unwrap();
     }
 
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(|d| PathBuf::from(d).join("axum_emitted_t6_sqlite_e2e"))
-        .unwrap_or_else(|| std::env::temp_dir().join("r2r_axum_emitted_t6_sqlite_e2e"));
-    let test_out = Command::new("cargo")
-        .args(["test", "--locked", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("cargo test should run");
+    let target_dir = common::shared_emitted_target_dir();
+    let test_out = common::run_cargo_offline_first(
+        &["test", "--locked"],
+        &dir.join("Cargo.toml"),
+        Some(&target_dir),
+        true,
+    );
     assert!(
         test_out.status.success(),
-        "Emitted T6 SQLite crate failed RUSTFLAGS=-Dwarnings cargo test --locked --offline:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        "Emitted T6 SQLite crate failed RUSTFLAGS=-Dwarnings cargo test --locked:\nSTDOUT:\n{}\nSTDERR:\n{}",
         String::from_utf8_lossy(&test_out.stdout),
         String::from_utf8_lossy(&test_out.stderr),
     );
@@ -257,20 +253,16 @@ end
         if let Some(p) = full.parent() { std::fs::create_dir_all(p).unwrap(); }
         std::fs::write(full, content).unwrap();
     }
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(|d| PathBuf::from(d).join("axum_emitted_t6_s3_mem"))
-        .unwrap_or_else(|| std::env::temp_dir().join("r2r_axum_emitted_t6_s3_mem"));
-    let test_out = Command::new("cargo")
-        .args(["test", "--locked", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("cargo test should run");
+    let target_dir = common::shared_emitted_target_dir();
+    let test_out = common::run_cargo_offline_first(
+        &["test", "--locked"],
+        &dir.join("Cargo.toml"),
+        Some(&target_dir),
+        true,
+    );
     if !test_out.status.success() {
         let pinned = files["Cargo.lock"].clone();
-        let _ = Command::new("cargo").args(["metadata", "--format-version", "1", "--offline", "--manifest-path"]).arg(dir.join("Cargo.toml")).output();
+        let _ = common::run_cargo_offline_first(&["metadata", "--format-version", "1"], &dir.join("Cargo.toml"), None, false);
         let actual = std::fs::read_to_string(dir.join("Cargo.lock")).unwrap_or_default();
         let a_pkgs: std::collections::BTreeMap<&str, &str> = pinned.split("[[package]]\n").skip(1).filter_map(|b| Some((b.lines().next()?, b))).collect();
         let b_pkgs: std::collections::BTreeMap<&str, &str> = actual.split("[[package]]\n").skip(1).filter_map(|b| Some((b.lines().next()?, b))).collect();

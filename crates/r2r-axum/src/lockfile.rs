@@ -488,24 +488,10 @@ mod tests {
         .unwrap();
         std::fs::write(base.join("Cargo.lock"), &lock).unwrap();
         std::fs::write(base.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
-        let out = std::process::Command::new("cargo")
-            .args([
-                "metadata",
-                "--format-version",
-                "1",
-                "--locked",
-                "--offline",
-                "--manifest-path",
-            ])
-            .arg(base.join("Cargo.toml"))
-            .output()
-            .expect("cargo metadata should execute");
+        let out = run_metadata(&base.join("Cargo.toml"), true);
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).into_owned();
-            let _ = std::process::Command::new("cargo")
-                .args(["metadata", "--format-version", "1", "--offline", "--manifest-path"])
-                .arg(base.join("Cargo.toml"))
-                .output();
+            let _ = run_metadata(&base.join("Cargo.toml"), false);
             let actual = std::fs::read_to_string(base.join("Cargo.lock")).unwrap_or_default();
             let a_pkgs: BTreeMap<&str, &str> = lock
                 .split("[[package]]\n")
@@ -529,9 +515,25 @@ mod tests {
                 }
             }
             let _ = std::fs::remove_dir_all(&base);
-            panic!("cargo metadata --locked --offline failed:\n{err}\n{}", diffs.join("\n"));
+            panic!("cargo metadata --locked failed:\n{err}\n{}", diffs.join("\n"));
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn run_metadata(manifest: &std::path::Path, locked: bool) -> std::process::Output {
+        let run = |offline: bool| {
+            let mut cmd = std::process::Command::new("cargo");
+            cmd.args(["metadata", "--format-version", "1"]);
+            if locked { cmd.arg("--locked"); }
+            if offline { cmd.arg("--offline"); }
+            cmd.arg("--manifest-path").arg(manifest).output().expect("cargo metadata should execute")
+        };
+        let out = run(true);
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() && ["--offline", "no matching package named", "attempting to make an HTTP request", "failed to select a version", "cannot access the network"].iter().any(|p| err.contains(p)) {
+            return run(false);
+        }
+        out
     }
 
     #[test]
@@ -564,14 +566,10 @@ mod tests {
         std::fs::write(base.join("Cargo.toml"), toml).unwrap();
         std::fs::write(base.join("Cargo.lock"), &lock).unwrap();
         std::fs::write(base.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
-        let out = std::process::Command::new("cargo")
-            .args(["metadata", "--format-version", "1", "--locked", "--offline", "--manifest-path"])
-            .arg(base.join("Cargo.toml"))
-            .output()
-            .expect("cargo metadata should execute");
+        let out = run_metadata(&base.join("Cargo.toml"), true);
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         let _ = std::fs::remove_dir_all(&base);
-        assert!(out.status.success(), "cargo metadata --locked --offline failed:\n{stderr}");
+        assert!(out.status.success(), "cargo metadata --locked failed:\n{stderr}");
     }
 
     #[test]

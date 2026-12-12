@@ -3,7 +3,7 @@
 
 use r2r_axum::{compile, emit};
 use std::path::PathBuf;
-use std::process::Command;
+mod common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -206,22 +206,17 @@ end
     std::fs::write(out_dir.join("logo.bin"), logo_bytes).unwrap();
     let _ = std::fs::remove_dir_all(&app_dir);
 
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(|d| PathBuf::from(d).join("axum_emitted_cp5a"))
-        .unwrap_or_else(|| std::env::temp_dir().join("r2r_axum_emitted_cp5a"));
-    let test_out = Command::new("cargo")
-        .current_dir(&out_dir)
-        .args(["test", "--locked", "--offline", "--manifest-path"])
-        .arg(out_dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("cargo test should run");
+    let target_dir = common::shared_emitted_target_dir();
+    let test_out = common::run_cargo_offline_first(
+        &["test", "--locked"],
+        &out_dir.join("Cargo.toml"),
+        Some(&target_dir),
+        true,
+    );
     let _ = std::fs::remove_dir_all(&out_dir);
     assert!(
         test_out.status.success(),
-        "CP5a emitted crate failed RUSTFLAGS=-Dwarnings cargo test --locked --offline:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        "CP5a emitted crate failed RUSTFLAGS=-Dwarnings cargo test --locked:\nSTDOUT:\n{}\nSTDERR:\n{}",
         String::from_utf8_lossy(&test_out.stdout),
         String::from_utf8_lossy(&test_out.stderr),
     );

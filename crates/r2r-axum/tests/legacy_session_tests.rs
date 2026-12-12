@@ -2,7 +2,7 @@ use r2r_axum::ir::AxumIr;
 use r2r_axum::{compile, emit_files};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Command;
+mod common;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -44,21 +44,17 @@ fn run_emitted(ir: &AxumIr, extra: &str, prefix: &str) -> BTreeMap<String, Strin
         std::fs::write(full, content).unwrap();
     }
 
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(|d| PathBuf::from(d).join("axum_emitted_legacy").join(prefix))
-        .unwrap_or_else(|| std::env::temp_dir().join("r2r_axum_emitted_legacy").join(prefix));
-    let out = Command::new("cargo")
-        .args(["test", "--locked", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("cargo test should run");
+    let target_dir = common::shared_emitted_target_dir();
+    let out = common::run_cargo_offline_first(
+        &["test", "--locked"],
+        &dir.join("Cargo.toml"),
+        Some(&target_dir),
+        true,
+    );
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         out.status.success(),
-        "Emitted legacy_session crate failed RUSTFLAGS=-Dwarnings cargo test --locked --offline:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        "Emitted legacy_session crate failed RUSTFLAGS=-Dwarnings cargo test --locked:\nSTDOUT:\n{}\nSTDERR:\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );

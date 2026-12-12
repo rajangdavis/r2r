@@ -400,6 +400,34 @@ fn run_cargo_locked(args: &[&str], manifest: &PathBuf, target: &PathBuf) -> std:
     out
 }
 
+fn run_cargo_generate_lockfile(manifest: &PathBuf, target: &PathBuf) -> std::process::Output {
+    let run = |offline: bool| {
+        let mut cmd = Command::new("cargo");
+        cmd.arg("generate-lockfile");
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("--manifest-path")
+            .arg(manifest)
+            .env("CARGO_TARGET_DIR", target)
+            .output()
+            .expect("cargo generate-lockfile should run")
+    };
+    let out = run(true);
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("--offline")
+            || err.contains("no matching package named")
+            || err.contains("attempting to make an HTTP request")
+            || err.contains("failed to select a version")
+            || err.contains("cannot access the network")
+        {
+            return run(false);
+        }
+    }
+    out
+}
+
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind free port");
     listener.local_addr().expect("free port addr").port()
@@ -610,15 +638,10 @@ fn generated_client_keeps_session_and_recovers_across_outages() {
     let dir = smoke_dir("client");
     write_emitted(&dir, &files);
     let target = smoke_target_dir();
-    let generate = Command::new("cargo")
-        .args(["generate-lockfile", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .env("CARGO_TARGET_DIR", &target)
-        .output()
-        .expect("cargo generate-lockfile should run");
+    let generate = run_cargo_generate_lockfile(&dir.join("Cargo.toml"), &target);
     assert!(
         generate.status.success(),
-        "offline lock generation failed:\n{}",
+        "lock generation failed:\n{}",
         String::from_utf8_lossy(&generate.stderr)
     );
     let resolved = std::fs::read_to_string(dir.join("Cargo.lock")).expect("resolved lock");
@@ -685,15 +708,10 @@ fn emitted_client_streams_sse_and_recovers_on_reconnect() {
     let dir = smoke_dir("sse_client");
     write_emitted(&dir, &files);
     let target = smoke_target_dir();
-    let generate = Command::new("cargo")
-        .args(["generate-lockfile", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .env("CARGO_TARGET_DIR", &target)
-        .output()
-        .expect("cargo generate-lockfile should run");
+    let generate = run_cargo_generate_lockfile(&dir.join("Cargo.toml"), &target);
     assert!(
         generate.status.success(),
-        "offline lock generation failed:\n{}",
+        "lock generation failed:\n{}",
         String::from_utf8_lossy(&generate.stderr)
     );
     let out = run_cargo_locked(&["test"], &dir.join("Cargo.toml"), &target);

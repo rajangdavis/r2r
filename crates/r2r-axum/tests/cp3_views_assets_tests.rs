@@ -2,7 +2,7 @@
 
 use r2r_axum::{compile, emit_files};
 use std::path::PathBuf;
-use std::process::Command;
+mod common;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -247,21 +247,16 @@ end
         std::fs::write(full, bytes).unwrap();
     }
 
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(|d| PathBuf::from(d).join("axum_emitted_cp3_views"))
-        .unwrap_or_else(|| std::env::temp_dir().join("r2r_axum_emitted_cp3_views"));
-    let test_out = Command::new("cargo")
-        .current_dir(&out_dir)
-        .args(["test", "--locked", "--offline", "--manifest-path"])
-        .arg(out_dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("cargo test should run");
+    let target_dir = common::shared_emitted_target_dir();
+    let test_out = common::run_cargo_offline_first(
+        &["test", "--locked"],
+        &out_dir.join("Cargo.toml"),
+        Some(&target_dir),
+        true,
+    );
     assert!(
         test_out.status.success(),
-        "CP3 emitted crate failed RUSTFLAGS=-Dwarnings cargo test --locked --offline:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        "CP3 emitted crate failed RUSTFLAGS=-Dwarnings cargo test --locked:\nSTDOUT:\n{}\nSTDERR:\n{}",
         String::from_utf8_lossy(&test_out.stdout),
         String::from_utf8_lossy(&test_out.stderr),
     );

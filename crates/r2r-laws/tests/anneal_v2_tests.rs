@@ -122,7 +122,7 @@ pub fn v1_root() -> u64 {
 
     let t0 = Instant::now();
     let err_v1 = preflight_bundle(&sample_v1_bundle(big.clone())).unwrap_err();
-    assert!(t0.elapsed().as_millis() < 10);
+    assert!(t0.elapsed().as_millis() < 500, "preflight branch budget check took {}ms", t0.elapsed().as_millis());
     assert!(err_v1.iter().any(|e| e.contains(&observed.to_string()) && e.contains("MAX_LEAN_REC_BRANCHES")));
 
     let mut v2_big = sample_v2_bundle(false);

@@ -84,17 +84,31 @@ fn run_cargo(prefix: &str, files: &BTreeMap<String, String>, test: bool) {
         std::fs::write(full, content).unwrap();
     }
     let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(|d| PathBuf::from(d).join(format!("axum_emitted_t7c_{prefix}")))
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("r2r_axum_emitted_t7c_{prefix}")));
-    let out = Command::new("cargo")
-        .arg(if test { "test" } else { "check" })
-        .args(["--locked", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("cargo should execute");
+        .map(|d| PathBuf::from(d).join("axum_emitted_shared"))
+        .unwrap_or_else(|| std::env::temp_dir().join("r2r_axum_emitted_shared"));
+    let subcmd = if test { "test" } else { "check" };
+    let manifest = dir.join("Cargo.toml");
+    let run = |offline: bool| {
+        let mut cmd = Command::new("cargo");
+        cmd.arg(subcmd).arg("--locked");
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("--manifest-path")
+            .arg(&manifest)
+            .arg("--target-dir")
+            .arg(&target)
+            .env("RUSTFLAGS", "-Dwarnings")
+            .output()
+            .expect("cargo should execute")
+    };
+    let mut out = run(true);
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if ["--offline", "no matching package named", "attempting to make an HTTP request", "failed to select a version", "cannot access the network"].iter().any(|p| stderr.contains(p)) {
+            out = run(false);
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(out.status.success(), "T7C {prefix} crate failed RUSTFLAGS=-Dwarnings:\nSTDOUT:\n{}\nSTDERR:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
