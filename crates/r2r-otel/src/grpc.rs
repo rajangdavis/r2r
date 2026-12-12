@@ -522,6 +522,9 @@ mod tests {
             let mut tb = [0u8; 64];
             let tn = h2::hpack_encode_header(&mut tb, b"grpc-status", b"0").unwrap();
             send_frame(&mut stream, h2::FRAME_HEADERS, h2::FLAG_END_STREAM | h2::FLAG_END_HEADERS, 1, &tb[..tn]).unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut drain = [0u8; 64];
+            while let Ok(n) = stream.read(&mut drain) { if n == 0 { break; } }
         });
         let result = export_otlp_grpc_h2c(&addr, &[sample_span()], "test-svc", Duration::from_secs(5)).unwrap();
         assert_eq!(result.grpc_status, 0);
@@ -567,6 +570,9 @@ mod tests {
             let mut tb = [0u8; 64];
             let tn = h2::hpack_encode_header(&mut tb, b"grpc-status", b"0").unwrap();
             send_frame(&mut s, h2::FRAME_HEADERS, h2::FLAG_END_STREAM | h2::FLAG_END_HEADERS, 1, &tb[..tn]).unwrap();
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let mut drain = [0u8; 64];
+            while let Ok(n) = s.read(&mut drain) { if n == 0 { break; } }
         });
         let mut big = sample_span();
         big.name = "x".repeat(20_000);
