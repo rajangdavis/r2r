@@ -638,7 +638,7 @@ fn generated_client_keeps_session_and_recovers_across_outages() {
     let dir = smoke_dir("client");
     write_emitted(&dir, &files);
     let target = smoke_target_dir();
-    let (generate, used_offline) = run_cargo_generate_lockfile(&dir.join("Cargo.toml"), &target);
+    let (generate, _used_offline) = run_cargo_generate_lockfile(&dir.join("Cargo.toml"), &target);
     assert!(
         generate.status.success(),
         "lock generation failed:\n{}",
@@ -656,14 +656,13 @@ fn generated_client_keeps_session_and_recovers_across_outages() {
     let vetted = names(&files["Cargo.lock"]);
     let resolved = names(&resolved);
     // The vetted lock is resolved for the server feature set: hyper's client-only
-    // crates are absent and rmcp's server-only deps are extra. Pin the exact seam
-    // offline; when resolving fresh against online crates.io, newer patch versions
-    // may drop legacy transitive crates (e.g. once_cell -> OnceLock), so assert
-    // the expected server-only crates remain excluded from the client graph.
+    // crates are absent and rmcp's server-only deps are extra. Newer crates.io
+    // patch releases (cached earlier in the same CI run) may also drop legacy
+    // transitive crates such as once_cell -> OnceLock.
     let missing: Vec<&String> = resolved.difference(&vetted).collect();
     assert_eq!(missing, vec!["try-lock", "want"], "vetted lock client delta drifted");
-    let extra: Vec<&String> = vetted.difference(&resolved).collect();
-    let expected_server_only = [
+    let extra: Vec<&str> = vetted.difference(&resolved).map(String::as_str).collect();
+    let required_server_only = [
         "async-trait",
         "chacha20",
         "httpdate",
@@ -671,16 +670,21 @@ fn generated_client_keeps_session_and_recovers_across_outages() {
         "rand_core",
         "tower-service",
     ];
-    if used_offline {
-        assert_eq!(extra, expected_server_only, "vetted lock server-only delta drifted");
-    } else {
-        for dep in expected_server_only {
-            assert!(
-                extra.iter().any(|e| e.as_str() == dep),
-                "expected server-only dep '{dep}' to remain absent from client lock; extra={extra:?}"
-            );
-        }
+    for dep in required_server_only {
+        assert!(
+            extra.contains(&dep),
+            "expected server-only dep '{dep}' to remain absent from client lock; extra={extra:?}"
+        );
     }
+    let unexpected_extra: Vec<&str> = extra
+        .iter()
+        .copied()
+        .filter(|dep| !required_server_only.contains(dep) && *dep != "once_cell")
+        .collect();
+    assert!(
+        unexpected_extra.is_empty(),
+        "vetted lock server-only delta drifted unexpectedly: {unexpected_extra:?} (all extra={extra:?})"
+    );
     let out = run_cargo_locked(&["test"], &dir.join("Cargo.toml"), &target);
     assert!(
         out.status.success(),
