@@ -400,7 +400,7 @@ fn run_cargo_locked(args: &[&str], manifest: &PathBuf, target: &PathBuf) -> std:
     out
 }
 
-fn run_cargo_generate_lockfile(manifest: &PathBuf, target: &PathBuf) -> std::process::Output {
+fn run_cargo_generate_lockfile(manifest: &PathBuf, target: &PathBuf) -> (std::process::Output, bool) {
     let run = |offline: bool| {
         let mut cmd = Command::new("cargo");
         cmd.arg("generate-lockfile");
@@ -422,10 +422,10 @@ fn run_cargo_generate_lockfile(manifest: &PathBuf, target: &PathBuf) -> std::pro
             || err.contains("failed to select a version")
             || err.contains("cannot access the network")
         {
-            return run(false);
+            return (run(false), false);
         }
     }
-    out
+    (out, true)
 }
 
 fn free_port() -> u16 {
@@ -638,7 +638,7 @@ fn generated_client_keeps_session_and_recovers_across_outages() {
     let dir = smoke_dir("client");
     write_emitted(&dir, &files);
     let target = smoke_target_dir();
-    let generate = run_cargo_generate_lockfile(&dir.join("Cargo.toml"), &target);
+    let (generate, used_offline) = run_cargo_generate_lockfile(&dir.join("Cargo.toml"), &target);
     assert!(
         generate.status.success(),
         "lock generation failed:\n{}",
@@ -656,15 +656,31 @@ fn generated_client_keeps_session_and_recovers_across_outages() {
     let vetted = names(&files["Cargo.lock"]);
     let resolved = names(&resolved);
     // The vetted lock is resolved for the server feature set: hyper's client-only
-    // crates are absent and rmcp's server-only deps are extra. Pin the exact seam.
+    // crates are absent and rmcp's server-only deps are extra. Pin the exact seam
+    // offline; when resolving fresh against online crates.io, newer patch versions
+    // may drop legacy transitive crates (e.g. once_cell -> OnceLock), so assert
+    // the expected server-only crates remain excluded from the client graph.
     let missing: Vec<&String> = resolved.difference(&vetted).collect();
     assert_eq!(missing, vec!["try-lock", "want"], "vetted lock client delta drifted");
     let extra: Vec<&String> = vetted.difference(&resolved).collect();
-    assert_eq!(
-        extra,
-        vec!["async-trait", "chacha20", "httpdate", "rand", "rand_core", "tower-service"],
-        "vetted lock server-only delta drifted"
-    );
+    let expected_server_only = [
+        "async-trait",
+        "chacha20",
+        "httpdate",
+        "rand",
+        "rand_core",
+        "tower-service",
+    ];
+    if used_offline {
+        assert_eq!(extra, expected_server_only, "vetted lock server-only delta drifted");
+    } else {
+        for dep in expected_server_only {
+            assert!(
+                extra.iter().any(|e| e.as_str() == dep),
+                "expected server-only dep '{dep}' to remain absent from client lock; extra={extra:?}"
+            );
+        }
+    }
     let out = run_cargo_locked(&["test"], &dir.join("Cargo.toml"), &target);
     assert!(
         out.status.success(),
@@ -708,7 +724,7 @@ fn emitted_client_streams_sse_and_recovers_on_reconnect() {
     let dir = smoke_dir("sse_client");
     write_emitted(&dir, &files);
     let target = smoke_target_dir();
-    let generate = run_cargo_generate_lockfile(&dir.join("Cargo.toml"), &target);
+    let (generate, _used_offline) = run_cargo_generate_lockfile(&dir.join("Cargo.toml"), &target);
     assert!(
         generate.status.success(),
         "lock generation failed:\n{}",
