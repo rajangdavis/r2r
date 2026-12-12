@@ -5,27 +5,36 @@ use clap::{Args, Parser, Subcommand};
 use std::process::ExitCode;
 
 // rust_item: injected Rust, checked by rustc
+mod doctor_provenance;
+mod lsp;
+mod regressions;
 mod runner;
 mod runtime;
+mod sim_cmd;
 mod superpowers;
 mod templates;
+mod tier0;
+mod tier0_web;
 use runner::*;
 use runtime::*;
+use sim_cmd::*;
 use superpowers::*;
+use tier0::*;
+use tier0_web::*;
 
-// helper `default_dir` (cli.rbst:23)
+// helper `default_dir` (cli.rbst:26)
 fn helper_default_dir(dir: &str) -> String {
     let dir = dir.to_string();
     if dir.is_empty() { ".".to_string() } else { dir }
 }
 
-// helper `valid_identifier` (cli.rbst:27)
+// helper `valid_identifier` (cli.rbst:30)
 fn helper_valid_identifier(s: &str) -> bool {
     let s = s.to_string();
     if s.is_empty() { false } else if (s.starts_with("_") || s.starts_with("-")) { false } else if (((s.contains(" ") || s.contains("/")) || s.contains(".")) || s.contains("-")) { false } else { (&*s == &*s.to_lowercase()) }
 }
 
-// helper `format_version_line` (cli.rbst:39), used only by laws
+// helper `format_version_line` (cli.rbst:42), used only by laws
 #[cfg(test)]
 fn helper_format_version_line(ver: &str, mode: &str) -> String {
     let ver = ver.to_string();
@@ -33,7 +42,7 @@ fn helper_format_version_line(ver: &str, mode: &str) -> String {
     format!("r2r {} ({})", ver, mode)
 }
 
-/// args :CheckArgs (line 43)
+/// args :CheckArgs (line 46)
 #[derive(Args, Debug, Clone)]
 struct CheckArgs {
     #[arg(help = "Path to .rbst source file")]
@@ -50,7 +59,7 @@ struct CheckArgs {
     pqc: bool,
 }
 
-/// args :InspectArgs (line 52)
+/// args :InspectArgs (line 55)
 #[derive(Args, Debug, Clone)]
 struct InspectArgs {
     #[arg(help = "Path to .rbst source file")]
@@ -61,9 +70,11 @@ struct InspectArgs {
     profile: bool,
     #[arg(long, help = "Emit proof-carrying build manifest instead of reflection table")]
     manifest: bool,
+    #[arg(long, help = "Emit compact Layer 3 token-efficient catalog summary")]
+    catalog: bool,
 }
 
-/// args :BuildArgs (line 59)
+/// args :BuildArgs (line 63)
 #[derive(Args, Debug, Clone)]
 struct BuildArgs {
     #[arg(help = "Path to .rbst source file")]
@@ -86,7 +97,7 @@ struct BuildArgs {
     sandbox: bool,
 }
 
-/// args :RunArgs (line 71)
+/// args :RunArgs (line 75)
 #[derive(Args, Debug, Clone)]
 struct RunArgs {
     #[arg(help = "Path to .rbst source file")]
@@ -105,7 +116,7 @@ struct RunArgs {
     pass: Vec<String>,
 }
 
-/// args :VerifyArgs (line 81)
+/// args :VerifyArgs (line 85)
 #[derive(Args, Debug, Clone)]
 struct VerifyArgs {
     #[arg(help = "Path to r2r-manifest.json, build output directory, or .rbst source file")]
@@ -116,11 +127,74 @@ struct VerifyArgs {
     html: bool,
     #[arg(long, help = "Emit bounded #[cfg(kani)] formal verification harnesses")]
     kani: bool,
+    #[arg(long, help = "Emit google/anneal Lean 4 Profile v1/v2 proof bundle and verify via cargo-anneal")]
+    anneal: bool,
+    #[arg(long, help = "Fail closed unless live Anneal verification succeeds with an untainted Receipt Schema v3")]
+    strict: bool,
+    #[arg(long, help = "Select google/anneal MIR profile (default: v1; v2 targets core frames/fixed-arrays; auto picks v2 when present)", value_parser = clap::builder::PossibleValuesParser::new(["v1", "v2", "auto"]))]
+    anneal_profile: Option<String>,
+    #[arg(long, help = "Run Tier-0 vs Tier-1 differential equivalence verification on shared seeded vectors")]
+    diff: bool,
+    #[arg(long, help = "Deterministic PRNG seed for --diff (decimal or 0x hex)")]
+    seed: Option<String>,
+    #[arg(long, help = "Override number of property test cases per law for --diff")]
+    cases: Option<String>,
     #[arg(long, help = "Output format", value_parser = clap::builder::PossibleValuesParser::new(["text", "json"]), default_value = "text")]
     format: String,
 }
 
-/// args :GrammarArgs (line 89)
+/// args :LawArgs (line 99)
+#[derive(Args, Debug, Clone)]
+struct LawArgs {
+    #[arg(help = "Path to .rbst source file")]
+    file: String,
+    #[arg(long, help = "Deterministic PRNG seed (decimal or 0x hex; default 0x5A30C0DE00000001)")]
+    seed: Option<String>,
+    #[arg(long, help = "Override number of property test cases per law")]
+    cases: Option<String>,
+    #[arg(long, help = "Per-evaluation Tier-0 instruction fuel budget (default 1000000)")]
+    fuel: Option<String>,
+    #[arg(long, help = "Output format", value_parser = clap::builder::PossibleValuesParser::new(["text", "json"]), default_value = "text")]
+    format: String,
+}
+
+/// args :SimArgs (line 107)
+#[derive(Args, Debug, Clone)]
+struct SimArgs {
+    #[arg(help = "Path to .rbst source file (core, compose, or temporal)")]
+    file: String,
+    #[arg(long, help = "Deterministic PRNG seed (decimal or 0x hex; default 0x5A30C0DE00000001)")]
+    seed: Option<String>,
+    #[arg(long, help = "Simulation steps (default 256)")]
+    steps: Option<String>,
+    #[arg(long, help = "Comma-separated fault profile (drop,delay,reorder,storage,clock)")]
+    faults: Option<String>,
+    #[arg(long, help = "Per-evaluation Tier-0 instruction fuel budget (default 1000000)")]
+    fuel: Option<String>,
+    #[arg(long, help = "Output format", value_parser = clap::builder::PossibleValuesParser::new(["text", "json"]), default_value = "text")]
+    format: String,
+    #[arg(long, help = "Optional path to write JSON replay trace")]
+    trace: Option<String>,
+}
+
+/// args :TestArgs (line 117)
+#[derive(Args, Debug, Clone)]
+struct TestArgs {
+    #[arg(help = "Path to .rbst source file (application, views, or mcp)")]
+    file: String,
+    #[arg(long, help = "Execute lowered IR routes, views, and MCP tools in-memory via SimHost (< 50 ms, zero cargo)")]
+    tier0: bool,
+    #[arg(long, help = "Optional JSON assertion suite file (requests, expected status/body/html/mcp checks)")]
+    suite: Option<String>,
+    #[arg(long, help = "Deterministic PRNG seed")]
+    seed: Option<String>,
+    #[arg(long, help = "Per-evaluation Tier-0 instruction fuel budget (default 1000000)")]
+    fuel: Option<String>,
+    #[arg(long, help = "Output format", value_parser = clap::builder::PossibleValuesParser::new(["text", "json"]), default_value = "text")]
+    format: String,
+}
+
+/// args :GrammarArgs (line 126)
 #[derive(Args, Debug, Clone)]
 struct GrammarArgs {
     #[arg(help = "Optional .rbst file for reflection-specialized GBNF")]
@@ -131,7 +205,7 @@ struct GrammarArgs {
     root: Option<String>,
 }
 
-/// args :SchemaDiffArgs (line 95)
+/// args :SchemaDiffArgs (line 132)
 #[derive(Args, Debug, Clone)]
 struct SchemaDiffArgs {
     #[arg(help = "Path to older ReflectionTable JSON or .rbst file")]
@@ -142,7 +216,7 @@ struct SchemaDiffArgs {
     format: String,
 }
 
-/// args :DoctorArgs (line 101)
+/// args :DoctorArgs (line 138)
 #[derive(Args, Debug, Clone)]
 struct DoctorArgs {
     #[arg(long, help = "Output format", value_parser = clap::builder::PossibleValuesParser::new(["text", "json"]), default_value = "text")]
@@ -153,21 +227,21 @@ struct DoctorArgs {
     pqc: bool,
 }
 
-/// args :FormatArgs (line 107)
+/// args :FormatArgs (line 144)
 #[derive(Args, Debug, Clone)]
 struct FormatArgs {
     #[arg(long, help = "Output format", value_parser = clap::builder::PossibleValuesParser::new(["text", "json"]), default_value = "text")]
     format: String,
 }
 
-/// args :DomainsArgs (line 111)
+/// args :DomainsArgs (line 148)
 #[derive(Args, Debug, Clone)]
 struct DomainsArgs {
     #[arg(help = "Directory to scan for .rbst files")]
     dir: Option<String>,
 }
 
-/// args :NewArgs (line 115)
+/// args :NewArgs (line 152)
 #[derive(Args, Debug, Clone)]
 struct NewArgs {
     #[arg(help = "Domain, compiler crate, or root keyword")]
@@ -180,7 +254,7 @@ struct NewArgs {
     force: bool,
 }
 
-/// args :DevArgs (line 122)
+/// args :DevArgs (line 159)
 #[derive(Args, Debug, Clone)]
 struct DevArgs {
     #[arg(help = "Path to .rbst source file")]
@@ -191,7 +265,14 @@ struct DevArgs {
     release: bool,
 }
 
-/// args :InstallArgs (line 128)
+/// args :LspArgs (line 165)
+#[derive(Args, Debug, Clone)]
+struct LspArgs {
+    #[arg(long, help = "Communicate over stdio JSON-RPC 2.0 (default)")]
+    stdio: bool,
+}
+
+/// args :InstallArgs (line 169)
 #[derive(Args, Debug, Clone)]
 struct InstallArgs {
     #[arg(help = "Domain or compiler crate to install")]
@@ -201,7 +282,7 @@ struct InstallArgs {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "r2r", version = "0.1.0", about = "Ruby* (.rbst) to Rust compiler toolchain")]
+#[command(name = "r2r", version = "0.1.1", about = "Ruby* (.rbst) to Rust compiler toolchain")]
 struct Cli {
     /// Print the result as one JSON object: {"ok":true,"output":...} or {"ok":false,"error":...,"exit":N}
     #[arg(long, global = true)]
@@ -220,8 +301,14 @@ enum Command {
     Build(BuildArgs),
     /// Compile a .rbst file to a cached build directory and run it
     Run(RunArgs),
-    /// Verify emitted artifacts against r2r-manifest.json, render receipts, or emit Kani proofs
+    /// Verify emitted artifacts against r2r-manifest.json, render receipts, emit Kani proofs, or verify an Anneal Profile v1/v2 bundle
     Verify(VerifyArgs),
+    /// Evaluate laws and state invariants directly in Tier-0 IR (< 20 ms, zero cargo)
+    Law(LawArgs),
+    /// Run deterministic Tier-0 simulation testing (DST) over SimHost
+    Sim(SimArgs),
+    /// Run Tier-0 in-memory web, template, and MCP tests over SimHost
+    Test(TestArgs),
     /// Emit GBNF constrained-decoding grammar for core Ruby* or a .rbst schema
     Grammar(GrammarArgs),
     /// Compare two ReflectionTable JSON or .rbst files for schema evolution compatibility
@@ -237,14 +324,14 @@ enum Command {
     /// Run a live dev loop for a .rbst file
     Dev(DevArgs),
     /// Start the stdio language server
-    Lsp,
+    Lsp(LspArgs),
     /// Install a domain into R2R_DOMAIN_HOME
     Install(InstallArgs),
     /// Print the r2r version
     Version,
 }
 
-// command `check` (cli.rbst:133)
+// command `check` (cli.rbst:174)
 fn cmd_check(args: &CheckArgs) -> Result<String, String> {
     let file = args.file.clone();
     let format = args.format.clone();
@@ -255,16 +342,17 @@ fn cmd_check(args: &CheckArgs) -> Result<String, String> {
     Ok(run_check(&*file, &*format, profile, pure, fips, pqc)?)
 }
 
-// command `inspect` (cli.rbst:139)
+// command `inspect` (cli.rbst:180)
 fn cmd_inspect(args: &InspectArgs) -> Result<String, String> {
     let file = args.file.clone();
     let format = args.format.clone();
     let profile = args.profile.clone();
     let manifest = args.manifest.clone();
-    Ok(run_inspect(&*file, &*format, profile, manifest)?)
+    let catalog = args.catalog.clone();
+    Ok(run_inspect(&*file, &*format, profile, manifest, catalog)?)
 }
 
-// command `build` (cli.rbst:145)
+// command `build` (cli.rbst:186)
 fn cmd_build(args: &BuildArgs) -> Result<String, String> {
     let file = args.file.clone();
     let out = args.out.clone();
@@ -278,7 +366,7 @@ fn cmd_build(args: &BuildArgs) -> Result<String, String> {
     Ok(run_build(&*file, &*out.unwrap_or("".to_string()), release, emit_only, profile, pure, fips, pqc, sandbox)?)
 }
 
-// command `run` (cli.rbst:151)
+// command `run` (cli.rbst:192)
 fn cmd_run(args: &RunArgs) -> Result<String, String> {
     let file = args.file.clone();
     let out = args.out.clone();
@@ -290,17 +378,56 @@ fn cmd_run(args: &RunArgs) -> Result<String, String> {
     Ok(run_run(&*file, &*out.unwrap_or("".to_string()), debug, pure, fips, pqc, &*pass)?)
 }
 
-// command `verify` (cli.rbst:157)
+// command `verify` (cli.rbst:198)
 fn cmd_verify(args: &VerifyArgs) -> Result<String, String> {
     let target = args.target.clone();
     let receipt = args.receipt.clone();
     let html = args.html.clone();
     let kani = args.kani.clone();
+    let anneal = args.anneal.clone();
+    let strict = args.strict.clone();
+    let anneal_profile = args.anneal_profile.clone();
+    let diff = args.diff.clone();
+    let seed = args.seed.clone();
+    let cases = args.cases.clone();
     let format = args.format.clone();
-    Ok(run_verify(&*target, receipt, html, kani, &*format)?)
+    Ok(run_verify(&*target, receipt, html, kani, anneal, strict, &*anneal_profile.unwrap_or("".to_string()), diff, &*seed.unwrap_or("".to_string()), &*cases.unwrap_or("".to_string()), &*format)?)
 }
 
-// command `grammar` (cli.rbst:163)
+// command `law` (cli.rbst:204)
+fn cmd_law(args: &LawArgs) -> Result<String, String> {
+    let file = args.file.clone();
+    let seed = args.seed.clone();
+    let cases = args.cases.clone();
+    let fuel = args.fuel.clone();
+    let format = args.format.clone();
+    Ok(run_law(&*file, &*seed.unwrap_or("".to_string()), &*cases.unwrap_or("".to_string()), &*fuel.unwrap_or("".to_string()), &*format)?)
+}
+
+// command `sim` (cli.rbst:210)
+fn cmd_sim(args: &SimArgs) -> Result<String, String> {
+    let file = args.file.clone();
+    let seed = args.seed.clone();
+    let steps = args.steps.clone();
+    let faults = args.faults.clone();
+    let fuel = args.fuel.clone();
+    let format = args.format.clone();
+    let trace = args.trace.clone();
+    Ok(run_sim(&*file, &*seed.unwrap_or("".to_string()), &*steps.unwrap_or("".to_string()), &*faults.unwrap_or("".to_string()), &*fuel.unwrap_or("".to_string()), &*format, &*trace.unwrap_or("".to_string()))?)
+}
+
+// command `test` (cli.rbst:216)
+fn cmd_test(args: &TestArgs) -> Result<String, String> {
+    let file = args.file.clone();
+    let tier0 = args.tier0.clone();
+    let suite = args.suite.clone();
+    let seed = args.seed.clone();
+    let fuel = args.fuel.clone();
+    let format = args.format.clone();
+    Ok(run_test(&*file, tier0, &*suite.unwrap_or("".to_string()), &*seed.unwrap_or("".to_string()), &*fuel.unwrap_or("".to_string()), &*format)?)
+}
+
+// command `grammar` (cli.rbst:222)
 fn cmd_grammar(args: &GrammarArgs) -> Result<String, String> {
     let file = args.file.clone();
     let gbnf = args.gbnf.clone();
@@ -308,7 +435,7 @@ fn cmd_grammar(args: &GrammarArgs) -> Result<String, String> {
     Ok(run_grammar(&*file.unwrap_or("".to_string()), gbnf, &*root.unwrap_or("".to_string()))?)
 }
 
-// command `schema_diff` (cli.rbst:169)
+// command `schema_diff` (cli.rbst:228)
 fn cmd_schema_diff(args: &SchemaDiffArgs) -> Result<String, String> {
     let old_path = args.old_path.clone();
     let new_path = args.new_path.clone();
@@ -316,7 +443,7 @@ fn cmd_schema_diff(args: &SchemaDiffArgs) -> Result<String, String> {
     Ok(run_schema_diff(&*old_path, &*new_path, &*format)?)
 }
 
-// command `doctor` (cli.rbst:175)
+// command `doctor` (cli.rbst:234)
 fn cmd_doctor(args: &DoctorArgs) -> Result<String, String> {
     let format = args.format.clone();
     let fips = args.fips.clone();
@@ -324,19 +451,19 @@ fn cmd_doctor(args: &DoctorArgs) -> Result<String, String> {
     Ok(run_doctor(&*format, fips, pqc)?)
 }
 
-// command `packs` (cli.rbst:181)
+// command `packs` (cli.rbst:240)
 fn cmd_packs(args: &FormatArgs) -> Result<String, String> {
     let format = args.format.clone();
     Ok(run_packs(&*format)?)
 }
 
-// command `domains` (cli.rbst:187)
+// command `domains` (cli.rbst:246)
 fn cmd_domains(args: &DomainsArgs) -> Result<String, String> {
     let dir = args.dir.clone();
     Ok(run_domains(&*helper_default_dir(&*dir.unwrap_or("".to_string())))?)
 }
 
-// command `new` (cli.rbst:193)
+// command `new` (cli.rbst:252)
 fn cmd_new(args: &NewArgs) -> Result<String, String> {
     let domain = args.domain.clone();
     let name = args.name.clone();
@@ -345,7 +472,7 @@ fn cmd_new(args: &NewArgs) -> Result<String, String> {
     Ok(if helper_valid_identifier(&*name) { run_new(&*domain, &*name, &*out, force)? } else { return Err(format!("invalid name `{}`: must match ^[a-z][a-z0-9_]*$", name)) })
 }
 
-// command `dev` (cli.rbst:203)
+// command `dev` (cli.rbst:262)
 fn cmd_dev(args: &DevArgs) -> Result<String, String> {
     let file = args.file.clone();
     let out = args.out.clone();
@@ -353,19 +480,20 @@ fn cmd_dev(args: &DevArgs) -> Result<String, String> {
     Ok(run_dev(&*file, &*out.unwrap_or("".to_string()), release)?)
 }
 
-// command `lsp` (cli.rbst:209)
-fn cmd_lsp() -> Result<String, String> {
-    Ok(run_lsp()?)
+// command `lsp` (cli.rbst:268)
+fn cmd_lsp(args: &LspArgs) -> Result<String, String> {
+    let stdio = args.stdio.clone();
+    Ok(run_lsp(stdio)?)
 }
 
-// command `install` (cli.rbst:215)
+// command `install` (cli.rbst:274)
 fn cmd_install(args: &InstallArgs) -> Result<String, String> {
     let dsl = args.dsl.clone();
     let path = args.path.clone();
     Ok(run_install(&*dsl, &*path.unwrap_or("".to_string()))?)
 }
 
-// command `version` (cli.rbst:221)
+// command `version` (cli.rbst:280)
 fn cmd_version() -> Result<String, String> {
     Ok(run_version()?)
 }
@@ -418,6 +546,9 @@ pub fn run() -> ExitCode {
         Command::Build(a) => cmd_build(a).map_err(|e| (1, e)),
         Command::Run(a) => cmd_run(a).map_err(|e| (1, e)),
         Command::Verify(a) => cmd_verify(a).map_err(|e| (1, e)),
+        Command::Law(a) => cmd_law(a).map_err(|e| (1, e)),
+        Command::Sim(a) => cmd_sim(a).map_err(|e| (1, e)),
+        Command::Test(a) => cmd_test(a).map_err(|e| (1, e)),
         Command::Grammar(a) => cmd_grammar(a).map_err(|e| (1, e)),
         Command::SchemaDiff(a) => cmd_schema_diff(a).map_err(|e| (1, e)),
         Command::Doctor(a) => cmd_doctor(a).map_err(|e| (1, e)),
@@ -425,7 +556,7 @@ pub fn run() -> ExitCode {
         Command::Domains(a) => cmd_domains(a).map_err(|e| (1, e)),
         Command::New(a) => cmd_new(a).map_err(|e| (1, e)),
         Command::Dev(a) => cmd_dev(a).map_err(|e| (1, e)),
-        Command::Lsp => cmd_lsp().map_err(|e| (1, e)),
+        Command::Lsp(a) => cmd_lsp(a).map_err(|e| (1, e)),
         Command::Install(a) => cmd_install(a).map_err(|e| (1, e)),
         Command::Version => cmd_version().map_err(|e| (1, e)),
     };
@@ -434,7 +565,7 @@ pub fn run() -> ExitCode {
             if cli.json {
                 println!("{{\"ok\":true,\"output\":{}}}", json_str(&out));
             } else {
-                println!("{out}");
+                if !out.is_empty() { println!("{out}"); }
             }
             ExitCode::SUCCESS
         }
@@ -460,7 +591,7 @@ mod laws {
         TestRunner::new(Config { cases, failure_persistence: None, rng_seed: RngSeed::Fixed(seed), ..Config::default() })
     }
 
-    // law `default_dir_uses_dot_when_empty` (cli.rbst:227)
+    // law `default_dir_uses_dot_when_empty` (cli.rbst:286)
     fn law_default_dir_uses_dot_when_empty() -> Result<bool, String> {
         Ok((&*helper_default_dir("") == ".") && (&*helper_default_dir("examples") == "examples"))
     }
@@ -469,12 +600,12 @@ mod laws {
     fn default_dir_uses_dot_when_empty() {
         match law_default_dir_uses_dot_when_empty() {
             Ok(true) => {}
-            Ok(false) => panic!("law default_dir_uses_dot_when_empty (cli.rbst:227) does not hold"),
-            Err(e) => panic!("law default_dir_uses_dot_when_empty (cli.rbst:227) failed: {e}"),
+            Ok(false) => panic!("law default_dir_uses_dot_when_empty (cli.rbst:286) does not hold"),
+            Err(e) => panic!("law default_dir_uses_dot_when_empty (cli.rbst:286) failed: {e}"),
         }
     }
 
-    // law `valid_identifier_checks_basic_snake_case` (cli.rbst:231)
+    // law `valid_identifier_checks_basic_snake_case` (cli.rbst:290)
     fn law_valid_identifier_checks_basic_snake_case() -> Result<bool, String> {
         Ok(((((helper_valid_identifier("demo_tool") && (!helper_valid_identifier(""))) && (!helper_valid_identifier("_leading"))) && (!helper_valid_identifier("BadCase"))) && (!helper_valid_identifier("bad-name"))) && (!helper_valid_identifier("bad/path")))
     }
@@ -483,22 +614,22 @@ mod laws {
     fn valid_identifier_checks_basic_snake_case() {
         match law_valid_identifier_checks_basic_snake_case() {
             Ok(true) => {}
-            Ok(false) => panic!("law valid_identifier_checks_basic_snake_case (cli.rbst:231) does not hold"),
-            Err(e) => panic!("law valid_identifier_checks_basic_snake_case (cli.rbst:231) failed: {e}"),
+            Ok(false) => panic!("law valid_identifier_checks_basic_snake_case (cli.rbst:290) does not hold"),
+            Err(e) => panic!("law valid_identifier_checks_basic_snake_case (cli.rbst:290) failed: {e}"),
         }
     }
 
-    // law `format_version_line_renders_engine_tag` (cli.rbst:240)
+    // law `format_version_line_renders_engine_tag` (cli.rbst:299)
     fn law_format_version_line_renders_engine_tag() -> Result<bool, String> {
-        Ok(&*helper_format_version_line("0.1.0", "native") == "r2r 0.1.0 (native)")
+        Ok(&*helper_format_version_line("0.1.1", "native") == "r2r 0.1.1 (native)")
     }
 
     #[test]
     fn format_version_line_renders_engine_tag() {
         match law_format_version_line_renders_engine_tag() {
             Ok(true) => {}
-            Ok(false) => panic!("law format_version_line_renders_engine_tag (cli.rbst:240) does not hold"),
-            Err(e) => panic!("law format_version_line_renders_engine_tag (cli.rbst:240) failed: {e}"),
+            Ok(false) => panic!("law format_version_line_renders_engine_tag (cli.rbst:299) does not hold"),
+            Err(e) => panic!("law format_version_line_renders_engine_tag (cli.rbst:299) failed: {e}"),
         }
     }
 
@@ -529,8 +660,8 @@ mod laws {
         });
         match res {
             Ok(()) => {}
-            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args CheckArgs (cli.rbst:43): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
-            Err(e) => panic!("args CheckArgs (cli.rbst:43): generators and parser disagree: {e}"),
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args CheckArgs (cli.rbst:46): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args CheckArgs (cli.rbst:46): generators and parser disagree: {e}"),
         }
     }
 
@@ -544,12 +675,13 @@ mod laws {
     #[test]
     fn domain_inspect_args() {
         let mut r = runner("domain_InspectArgs", 256);
-        let res = r.run(&(any::<String>(), proptest::sample::select(vec!["text", "json"]).prop_map(|s: &str| s.to_string()), any::<bool>(), any::<bool>()), |(file, format, profile, manifest)| {
-            let want = InspectArgs { file: file.clone(), format: format.clone(), profile: profile.clone(), manifest: manifest.clone() };
+        let res = r.run(&(any::<String>(), proptest::sample::select(vec!["text", "json"]).prop_map(|s: &str| s.to_string()), any::<bool>(), any::<bool>(), any::<bool>()), |(file, format, profile, manifest, catalog)| {
+            let want = InspectArgs { file: file.clone(), format: format.clone(), profile: profile.clone(), manifest: manifest.clone(), catalog: catalog.clone() };
             let mut argv: Vec<std::ffi::OsString> = vec!["probe".into()];
             argv.push(format!("--format={}", format).into());
             if profile { argv.push("--profile".into()); }
             if manifest { argv.push("--manifest".into()); }
+            if catalog { argv.push("--catalog".into()); }
             argv.push("--".into());
             argv.push(file.to_string().into());
             let got = ProbeInspectArgs::try_parse_from(&argv)
@@ -559,8 +691,8 @@ mod laws {
         });
         match res {
             Ok(()) => {}
-            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args InspectArgs (cli.rbst:52): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
-            Err(e) => panic!("args InspectArgs (cli.rbst:52): generators and parser disagree: {e}"),
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args InspectArgs (cli.rbst:55): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args InspectArgs (cli.rbst:55): generators and parser disagree: {e}"),
         }
     }
 
@@ -594,8 +726,8 @@ mod laws {
         });
         match res {
             Ok(()) => {}
-            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args BuildArgs (cli.rbst:59): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
-            Err(e) => panic!("args BuildArgs (cli.rbst:59): generators and parser disagree: {e}"),
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args BuildArgs (cli.rbst:63): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args BuildArgs (cli.rbst:63): generators and parser disagree: {e}"),
         }
     }
 
@@ -627,8 +759,8 @@ mod laws {
         });
         match res {
             Ok(()) => {}
-            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args RunArgs (cli.rbst:71): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
-            Err(e) => panic!("args RunArgs (cli.rbst:71): generators and parser disagree: {e}"),
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args RunArgs (cli.rbst:75): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args RunArgs (cli.rbst:75): generators and parser disagree: {e}"),
         }
     }
 
@@ -642,12 +774,18 @@ mod laws {
     #[test]
     fn domain_verify_args() {
         let mut r = runner("domain_VerifyArgs", 256);
-        let res = r.run(&(any::<String>(), any::<bool>(), any::<bool>(), any::<bool>(), proptest::sample::select(vec!["text", "json"]).prop_map(|s: &str| s.to_string())), |(target, receipt, html, kani, format)| {
-            let want = VerifyArgs { target: target.clone(), receipt: receipt.clone(), html: html.clone(), kani: kani.clone(), format: format.clone() };
+        let res = r.run(&(any::<String>(), any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>(), proptest::option::of(proptest::sample::select(vec!["v1", "v2", "auto"]).prop_map(|s: &str| s.to_string())), any::<bool>(), proptest::option::of(any::<String>()), proptest::option::of(any::<String>()), proptest::sample::select(vec!["text", "json"]).prop_map(|s: &str| s.to_string())), |(target, receipt, html, kani, anneal, strict, anneal_profile, diff, seed, cases, format)| {
+            let want = VerifyArgs { target: target.clone(), receipt: receipt.clone(), html: html.clone(), kani: kani.clone(), anneal: anneal.clone(), strict: strict.clone(), anneal_profile: anneal_profile.clone(), diff: diff.clone(), seed: seed.clone(), cases: cases.clone(), format: format.clone() };
             let mut argv: Vec<std::ffi::OsString> = vec!["probe".into()];
             if receipt { argv.push("--receipt".into()); }
             if html { argv.push("--html".into()); }
             if kani { argv.push("--kani".into()); }
+            if anneal { argv.push("--anneal".into()); }
+            if strict { argv.push("--strict".into()); }
+            if let Some(v) = &anneal_profile { argv.push(format!("--anneal-profile={v}").into()); }
+            if diff { argv.push("--diff".into()); }
+            if let Some(v) = &seed { argv.push(format!("--seed={v}").into()); }
+            if let Some(v) = &cases { argv.push(format!("--cases={v}").into()); }
             argv.push(format!("--format={}", format).into());
             argv.push("--".into());
             argv.push(target.to_string().into());
@@ -658,8 +796,104 @@ mod laws {
         });
         match res {
             Ok(()) => {}
-            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args VerifyArgs (cli.rbst:81): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
-            Err(e) => panic!("args VerifyArgs (cli.rbst:81): generators and parser disagree: {e}"),
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args VerifyArgs (cli.rbst:85): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args VerifyArgs (cli.rbst:85): generators and parser disagree: {e}"),
+        }
+    }
+
+    #[derive(Parser, Debug)]
+    struct ProbeLawArgs {
+        #[command(flatten)]
+        inner: LawArgs,
+    }
+
+    // automatic law: every generated LawArgs is accepted by the CLI and parses back to itself
+    #[test]
+    fn domain_law_args() {
+        let mut r = runner("domain_LawArgs", 256);
+        let res = r.run(&(any::<String>(), proptest::option::of(any::<String>()), proptest::option::of(any::<String>()), proptest::option::of(any::<String>()), proptest::sample::select(vec!["text", "json"]).prop_map(|s: &str| s.to_string())), |(file, seed, cases, fuel, format)| {
+            let want = LawArgs { file: file.clone(), seed: seed.clone(), cases: cases.clone(), fuel: fuel.clone(), format: format.clone() };
+            let mut argv: Vec<std::ffi::OsString> = vec!["probe".into()];
+            if let Some(v) = &seed { argv.push(format!("--seed={v}").into()); }
+            if let Some(v) = &cases { argv.push(format!("--cases={v}").into()); }
+            if let Some(v) = &fuel { argv.push(format!("--fuel={v}").into()); }
+            argv.push(format!("--format={}", format).into());
+            argv.push("--".into());
+            argv.push(file.to_string().into());
+            let got = ProbeLawArgs::try_parse_from(&argv)
+                .map_err(|e| TestCaseError::fail(format!("the CLI rejects generated input {argv:?}: {e}")))?;
+            prop_assert_eq!(format!("{:?}", got.inner), format!("{:?}", want));
+            Ok(())
+        });
+        match res {
+            Ok(()) => {}
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args LawArgs (cli.rbst:99): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args LawArgs (cli.rbst:99): generators and parser disagree: {e}"),
+        }
+    }
+
+    #[derive(Parser, Debug)]
+    struct ProbeSimArgs {
+        #[command(flatten)]
+        inner: SimArgs,
+    }
+
+    // automatic law: every generated SimArgs is accepted by the CLI and parses back to itself
+    #[test]
+    fn domain_sim_args() {
+        let mut r = runner("domain_SimArgs", 256);
+        let res = r.run(&(any::<String>(), proptest::option::of(any::<String>()), proptest::option::of(any::<String>()), proptest::option::of(any::<String>()), proptest::option::of(any::<String>()), proptest::sample::select(vec!["text", "json"]).prop_map(|s: &str| s.to_string()), proptest::option::of(any::<String>())), |(file, seed, steps, faults, fuel, format, trace)| {
+            let want = SimArgs { file: file.clone(), seed: seed.clone(), steps: steps.clone(), faults: faults.clone(), fuel: fuel.clone(), format: format.clone(), trace: trace.clone() };
+            let mut argv: Vec<std::ffi::OsString> = vec!["probe".into()];
+            if let Some(v) = &seed { argv.push(format!("--seed={v}").into()); }
+            if let Some(v) = &steps { argv.push(format!("--steps={v}").into()); }
+            if let Some(v) = &faults { argv.push(format!("--faults={v}").into()); }
+            if let Some(v) = &fuel { argv.push(format!("--fuel={v}").into()); }
+            argv.push(format!("--format={}", format).into());
+            if let Some(v) = &trace { argv.push(format!("--trace={v}").into()); }
+            argv.push("--".into());
+            argv.push(file.to_string().into());
+            let got = ProbeSimArgs::try_parse_from(&argv)
+                .map_err(|e| TestCaseError::fail(format!("the CLI rejects generated input {argv:?}: {e}")))?;
+            prop_assert_eq!(format!("{:?}", got.inner), format!("{:?}", want));
+            Ok(())
+        });
+        match res {
+            Ok(()) => {}
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args SimArgs (cli.rbst:107): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args SimArgs (cli.rbst:107): generators and parser disagree: {e}"),
+        }
+    }
+
+    #[derive(Parser, Debug)]
+    struct ProbeTestArgs {
+        #[command(flatten)]
+        inner: TestArgs,
+    }
+
+    // automatic law: every generated TestArgs is accepted by the CLI and parses back to itself
+    #[test]
+    fn domain_test_args() {
+        let mut r = runner("domain_TestArgs", 256);
+        let res = r.run(&(any::<String>(), any::<bool>(), proptest::option::of(any::<String>()), proptest::option::of(any::<String>()), proptest::option::of(any::<String>()), proptest::sample::select(vec!["text", "json"]).prop_map(|s: &str| s.to_string())), |(file, tier0, suite, seed, fuel, format)| {
+            let want = TestArgs { file: file.clone(), tier0: tier0.clone(), suite: suite.clone(), seed: seed.clone(), fuel: fuel.clone(), format: format.clone() };
+            let mut argv: Vec<std::ffi::OsString> = vec!["probe".into()];
+            if tier0 { argv.push("--tier0".into()); }
+            if let Some(v) = &suite { argv.push(format!("--suite={v}").into()); }
+            if let Some(v) = &seed { argv.push(format!("--seed={v}").into()); }
+            if let Some(v) = &fuel { argv.push(format!("--fuel={v}").into()); }
+            argv.push(format!("--format={}", format).into());
+            argv.push("--".into());
+            argv.push(file.to_string().into());
+            let got = ProbeTestArgs::try_parse_from(&argv)
+                .map_err(|e| TestCaseError::fail(format!("the CLI rejects generated input {argv:?}: {e}")))?;
+            prop_assert_eq!(format!("{:?}", got.inner), format!("{:?}", want));
+            Ok(())
+        });
+        match res {
+            Ok(()) => {}
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args TestArgs (cli.rbst:117): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args TestArgs (cli.rbst:117): generators and parser disagree: {e}"),
         }
     }
 
@@ -687,8 +921,8 @@ mod laws {
         });
         match res {
             Ok(()) => {}
-            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args GrammarArgs (cli.rbst:89): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
-            Err(e) => panic!("args GrammarArgs (cli.rbst:89): generators and parser disagree: {e}"),
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args GrammarArgs (cli.rbst:126): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args GrammarArgs (cli.rbst:126): generators and parser disagree: {e}"),
         }
     }
 
@@ -716,8 +950,8 @@ mod laws {
         });
         match res {
             Ok(()) => {}
-            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args SchemaDiffArgs (cli.rbst:95): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
-            Err(e) => panic!("args SchemaDiffArgs (cli.rbst:95): generators and parser disagree: {e}"),
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args SchemaDiffArgs (cli.rbst:132): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args SchemaDiffArgs (cli.rbst:132): generators and parser disagree: {e}"),
         }
     }
 
@@ -745,8 +979,8 @@ mod laws {
         });
         match res {
             Ok(()) => {}
-            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args DoctorArgs (cli.rbst:101): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
-            Err(e) => panic!("args DoctorArgs (cli.rbst:101): generators and parser disagree: {e}"),
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args DoctorArgs (cli.rbst:138): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args DoctorArgs (cli.rbst:138): generators and parser disagree: {e}"),
         }
     }
 
@@ -772,8 +1006,8 @@ mod laws {
         });
         match res {
             Ok(()) => {}
-            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args FormatArgs (cli.rbst:107): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
-            Err(e) => panic!("args FormatArgs (cli.rbst:107): generators and parser disagree: {e}"),
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args FormatArgs (cli.rbst:144): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args FormatArgs (cli.rbst:144): generators and parser disagree: {e}"),
         }
     }
 
@@ -799,8 +1033,8 @@ mod laws {
         });
         match res {
             Ok(()) => {}
-            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args DomainsArgs (cli.rbst:111): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
-            Err(e) => panic!("args DomainsArgs (cli.rbst:111): generators and parser disagree: {e}"),
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args DomainsArgs (cli.rbst:148): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args DomainsArgs (cli.rbst:148): generators and parser disagree: {e}"),
         }
     }
 
@@ -829,8 +1063,8 @@ mod laws {
         });
         match res {
             Ok(()) => {}
-            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args NewArgs (cli.rbst:115): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
-            Err(e) => panic!("args NewArgs (cli.rbst:115): generators and parser disagree: {e}"),
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args NewArgs (cli.rbst:152): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args NewArgs (cli.rbst:152): generators and parser disagree: {e}"),
         }
     }
 
@@ -858,8 +1092,35 @@ mod laws {
         });
         match res {
             Ok(()) => {}
-            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args DevArgs (cli.rbst:122): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
-            Err(e) => panic!("args DevArgs (cli.rbst:122): generators and parser disagree: {e}"),
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args DevArgs (cli.rbst:159): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args DevArgs (cli.rbst:159): generators and parser disagree: {e}"),
+        }
+    }
+
+    #[derive(Parser, Debug)]
+    struct ProbeLspArgs {
+        #[command(flatten)]
+        inner: LspArgs,
+    }
+
+    // automatic law: every generated LspArgs is accepted by the CLI and parses back to itself
+    #[test]
+    fn domain_lsp_args() {
+        let mut r = runner("domain_LspArgs", 256);
+        let res = r.run(&(any::<bool>(),), |(stdio,)| {
+            let want = LspArgs { stdio: stdio.clone() };
+            let mut argv: Vec<std::ffi::OsString> = vec!["probe".into()];
+            if stdio { argv.push("--stdio".into()); }
+            argv.push("--".into());
+            let got = ProbeLspArgs::try_parse_from(&argv)
+                .map_err(|e| TestCaseError::fail(format!("the CLI rejects generated input {argv:?}: {e}")))?;
+            prop_assert_eq!(format!("{:?}", got.inner), format!("{:?}", want));
+            Ok(())
+        });
+        match res {
+            Ok(()) => {}
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args LspArgs (cli.rbst:165): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args LspArgs (cli.rbst:165): generators and parser disagree: {e}"),
         }
     }
 
@@ -886,8 +1147,8 @@ mod laws {
         });
         match res {
             Ok(()) => {}
-            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args InstallArgs (cli.rbst:128): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
-            Err(e) => panic!("args InstallArgs (cli.rbst:128): generators and parser disagree: {e}"),
+            Err(proptest::test_runner::TestError::Fail(why, input)) => panic!("args InstallArgs (cli.rbst:169): generators and parser disagree: {why}\n  minimal failing input: {input:?}"),
+            Err(e) => panic!("args InstallArgs (cli.rbst:169): generators and parser disagree: {e}"),
         }
     }
 }

@@ -19,10 +19,11 @@ pub enum Effect {
     Clock,
     Elicit,
     Crypto,
+    Proc,
 }
 
 impl Effect {
-    /// Parses a DSL effect identifier (e.g. `"pure"`, `"io"`, `"crypto"`).
+    /// Parses a DSL effect identifier (e.g. `"pure"`, `"io"`, `"crypto"`, `"proc"`).
     pub fn from_dsl(s: &str) -> Option<Self> {
         match s {
             "pure" => Some(Effect::Pure),
@@ -36,6 +37,7 @@ impl Effect {
             "clock" => Some(Effect::Clock),
             "elicit" => Some(Effect::Elicit),
             "crypto" => Some(Effect::Crypto),
+            "proc" => Some(Effect::Proc),
             _ => None,
         }
     }
@@ -51,6 +53,7 @@ impl Effect {
                 | Effect::Clock
                 | Effect::Elicit
                 | Effect::Crypto
+                | Effect::Proc
                 | Effect::Extern
         )
     }
@@ -70,6 +73,7 @@ impl Effect {
             Effect::Clock => r2r_zero::EffectMask::CLOCK,
             Effect::Elicit => r2r_zero::EffectMask::ELICIT,
             Effect::Crypto => r2r_zero::EffectMask::CRYPTO,
+            Effect::Proc => r2r_zero::EffectMask::PROC,
         }
     }
 
@@ -94,6 +98,7 @@ impl fmt::Display for Effect {
             Effect::Clock => "clock",
             Effect::Elicit => "elicit",
             Effect::Crypto => "crypto",
+            Effect::Proc => "proc",
         };
         f.write_str(s)
     }
@@ -203,6 +208,10 @@ pub struct ResourceBudget {
     pub max_rss_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_p99_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sram_budget_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dram_budget_bytes: Option<u64>,
 }
 
 impl ResourceBudget {
@@ -217,6 +226,12 @@ impl ResourceBudget {
         }
         if let Some(ms) = self.max_p99_ms {
             parts.push(format!("max_p99_ms={ms}"));
+        }
+        if let Some(bytes) = self.sram_budget_bytes {
+            parts.push(format!("sram_budget_bytes={bytes}"));
+        }
+        if let Some(bytes) = self.dram_budget_bytes {
+            parts.push(format!("dram_budget_bytes={bytes}"));
         }
         if parts.is_empty() {
             "none".to_string()

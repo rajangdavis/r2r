@@ -1,0 +1,22 @@
+# frozen_string_literal: true
+
+slm :tiny_demo do
+  target chip: :cpu_scalar, sram_budget: 8.mb, dram_budget: 6.gb
+  arch dim: 16, layers: 2, vocab: 32, max_seq: 32, quant: :q8_0_f16, tie_embeddings: true do
+    attention heads: 2, kv_heads: 2, head_dim: 8, qk_norm: true, rope_theta: 10000.0
+    hybrid_schedule [
+      { every: 2, kind: :gqa },
+      { otherwise: :gated_deltanet, state_dim: 8 }
+    ]
+    ffn :swiglu, hidden: 32
+  end
+  engram_table :demo_engram do
+    backing :direct_io, alignment: 4096, ram_budget: 0
+    ngram_hashes 4
+    entries 16
+    dim 1024
+    prefetch_ahead 2
+    pin_schema_fp true
+  end
+  decoding grammar: :gbnf, vocab_mask: true
+end

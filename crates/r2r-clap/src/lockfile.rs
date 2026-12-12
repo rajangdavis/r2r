@@ -98,6 +98,9 @@ pub fn vetted_names() -> BTreeSet<String> {
 
 /// Returns `true` iff every crate declared by `ir` is covered by `VETTED_LOCK`.
 pub fn is_pinned(ir: &CliIr) -> bool {
+    if ir.uses_sqlite_runtime || ir.sql.is_some() {
+        return false;
+    }
     if ir.crates.is_empty() {
         return true;
     }
@@ -109,6 +112,9 @@ pub fn is_pinned(ir: &CliIr) -> bool {
 /// emitted root package, formatted in canonical Cargo v4 `Cargo.lock` order.
 /// Returns `None` if any `rust_crate` in `ir` is not in `VETTED_LOCK`.
 pub fn pin(ir: &CliIr) -> Option<String> {
+    if ir.uses_sqlite_runtime || ir.sql.is_some() {
+        return None;
+    }
     let all = parse_vetted_packages();
     let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, pkg) in all.iter().enumerate() {

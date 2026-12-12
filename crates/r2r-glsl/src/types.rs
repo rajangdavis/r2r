@@ -41,6 +41,7 @@ pub enum Target {
     GlslEs300,
     Wgsl,
     Sksl,
+    Msl,
 }
 
 impl Target {
@@ -49,6 +50,7 @@ impl Target {
             Target::GlslEs300 => "glsl_es300",
             Target::Wgsl => "wgsl",
             Target::Sksl => "sksl",
+            Target::Msl => "msl",
         }
     }
 
@@ -57,6 +59,7 @@ impl Target {
             "glsl_es300" => Some(Target::GlslEs300),
             "wgsl" => Some(Target::Wgsl),
             "sksl" => Some(Target::Sksl),
+            "msl" => Some(Target::Msl),
             _ => None,
         }
     }
@@ -94,6 +97,7 @@ pub enum GlslType {
     Shader,
     Struct(String),
     Array(Box<GlslType>, usize),
+    RuntimeArray(Box<GlslType>),
 }
 
 pub const SWIZZLE_SETS: &[&str] = &["xyzw", "rgba", "stpq"];
@@ -159,6 +163,18 @@ impl GlslType {
 
     pub fn is_array(&self) -> bool {
         matches!(self, GlslType::Array(_, _))
+    }
+
+    pub fn is_runtime_array(&self) -> bool {
+        matches!(self, GlslType::RuntimeArray(_))
+    }
+
+    pub fn contains_runtime_array(&self) -> bool {
+        match self {
+            GlslType::RuntimeArray(_) => true,
+            GlslType::Array(elem, _) => elem.contains_runtime_array(),
+            _ => false,
+        }
     }
 
     pub fn is_shader(&self) -> bool {
@@ -336,7 +352,15 @@ impl GlslType {
             GlslType::Void => allow_void,
             GlslType::Shader => false,
             GlslType::Struct(name) => structs.contains_key(name),
-            GlslType::Array(elem, size) => *size > 0 && elem.is_valid(structs, false),
+            GlslType::Array(elem, size) => {
+                *size > 0 && !elem.contains_runtime_array() && elem.is_valid(structs, false)
+            }
+            GlslType::RuntimeArray(elem) => {
+                !elem.contains_runtime_array()
+                    && !matches!(**elem, GlslType::Void | GlslType::Shader)
+                    && !elem.is_bool_like()
+                    && elem.is_valid(structs, false)
+            }
             _ => true,
         }
     }
@@ -367,6 +391,7 @@ impl GlslType {
             GlslType::Shader => "sampler2D".to_string(),
             GlslType::Struct(name) => name.clone(),
             GlslType::Array(elem, size) => format!("{}[{size}]", elem.glsl_name()),
+            GlslType::RuntimeArray(elem) => format!("{}[]", elem.glsl_name()),
         }
     }
 
@@ -374,6 +399,7 @@ impl GlslType {
     pub fn dsl_name(&self) -> String {
         match self {
             GlslType::Array(elem, size) => format!("array({}, {size})", elem.dsl_name()),
+            GlslType::RuntimeArray(elem) => format!("array({})", elem.dsl_name()),
             GlslType::Shader => "shader".to_string(),
             _ => self.glsl_name(),
         }
@@ -405,6 +431,7 @@ impl GlslType {
             GlslType::Shader => "texture_2d<f32>".to_string(),
             GlslType::Struct(name) => name.clone(),
             GlslType::Array(elem, size) => format!("array<{}, {size}>", elem.wgsl_name()),
+            GlslType::RuntimeArray(elem) => format!("array<{}>", elem.wgsl_name()),
         }
     }
 
@@ -479,6 +506,7 @@ pub fn wgsl_align(ty: &GlslType, structs: &BTreeMap<String, StructSpec>) -> usiz
         | GlslType::Mat3
         | GlslType::Mat4 => 16,
         GlslType::Array(elem, _) => round_up(16, wgsl_align(elem, structs)),
+        GlslType::RuntimeArray(elem) => wgsl_align(elem, structs),
         GlslType::Struct(name) => structs
             .get(name)
             .and_then(|s| s.fields.iter().map(|f| wgsl_align(&f.ty, structs)).max())
@@ -498,6 +526,7 @@ pub fn wgsl_size(ty: &GlslType, structs: &BTreeMap<String, StructSpec>) -> usize
         GlslType::Mat3 => 48,
         GlslType::Mat4 => 64,
         GlslType::Array(elem, size) => round_up(16, wgsl_size(elem, structs)) * size,
+        GlslType::RuntimeArray(_) => 0,
         GlslType::Struct(name) => {
             if let Some(s) = structs.get(name) {
                 let mut offset = 0;

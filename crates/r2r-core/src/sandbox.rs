@@ -54,6 +54,11 @@ fn build_wasi_capabilities(safe_unit: &str, eff_set: &BTreeSet<Effect>) -> WasiC
     } else {
         denied.push("wasi:cli/environment");
     }
+    if eff_set.contains(&Effect::Proc) {
+        allowed.push("proc:spawn");
+    } else {
+        denied.push("proc");
+    }
     WasiCapabilitiesProfile {
         schema: "r2r.wasi.capabilities.v1",
         unit: safe_unit.to_string(),
@@ -110,6 +115,7 @@ fn build_seccomp_profile(eff_set: &BTreeSet<Effect>) -> OciSeccompProfile {
     let has_db_read = eff_set.contains(&Effect::DbRead);
     let has_clock = eff_set.contains(&Effect::Clock);
     let has_crypto = eff_set.contains(&Effect::Crypto);
+    let has_proc = eff_set.contains(&Effect::Proc);
     let has_extern = eff_set.contains(&Effect::Extern);
 
     let mut syscalls = vec![OciSeccompSyscall {
@@ -190,13 +196,24 @@ fn build_seccomp_profile(eff_set: &BTreeSet<Effect>) -> OciSeccompProfile {
         });
     }
 
-    if has_extern {
+    let proc_syscalls = vec![
+        "clone", "clone3", "execve", "execveat", "fork", "vfork", "wait4", "waitid",
+    ];
+    if has_proc {
         syscalls.push(OciSeccompSyscall {
-            names: vec!["clone", "execve"],
+            names: proc_syscalls,
+            action: "SCMP_ACT_ALLOW",
+            comment: Some("Effect::Proc subprocess execution syscalls"),
+        });
+    } else {
+        syscalls.push(OciSeccompSyscall {
+            names: proc_syscalls,
             action: "SCMP_ACT_ERRNO",
-            comment: Some(
-                "Effect::Extern note: clone/execve remain denied by default; audit FFI before widening",
-            ),
+            comment: Some(if has_extern {
+                "Effect::Extern without Effect::Proc: process spawn syscalls remain denied by default"
+            } else {
+                "Process spawn syscalls denied without Effect::Proc"
+            }),
         });
     }
 

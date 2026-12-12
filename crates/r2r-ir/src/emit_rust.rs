@@ -70,7 +70,7 @@ fn emit_newtype(nt: &IrNewtype, no_std: bool, out: &mut String) {
     let _ = writeln!(out, "impl {} {{", nt.name);
     let _ = writeln!(out, "    pub fn try_new(value: {inner_ty}) -> Result<Self, &'static str> {{");
     if nt.inner.is_integer() {
-        let unsigned = matches!(nt.inner, IrType::U32 | IrType::U64);
+        let unsigned = nt.inner.is_unsigned();
         if let Some(min) = nt.min {
             if !unsigned || min > 0 {
                 let _ = writeln!(out, "        if value < {min}{inner_ty} {{ return Err(\"{}: value below minimum\"); }}", nt.name);
@@ -150,17 +150,30 @@ fn emit_fn(func: &IrFn, ctx: &EmitCtx, out: &mut String) {
     let vis = if func.public { "pub " } else { "" };
     let needs_host = ctx.host_fns.contains(&func.name);
     let generics = if needs_host { "<H: CapHost>" } else { "" };
+    let is_self_method = func.mut_self_state.is_some()
+        && func.params.first().is_some_and(|p| p.name == "self");
     let mut params = Vec::new();
+    if is_self_method { params.push("&mut self".to_string()); }
     if needs_host { params.push("host: &mut H".to_string()); }
-    for p in &func.params { params.push(format!("{}: {}", p.name, p.ty.rust_type_for(ctx.no_std))); }
+    for p in func.params.iter().skip(usize::from(is_self_method)) {
+        params.push(format!("{}: {}", p.name, p.ty.rust_type_for(ctx.no_std)));
+    }
     let ret = if func.ret == IrType::Unit { String::new() } else { format!(" -> {}", func.ret.rust_type_for(ctx.no_std)) };
-    let _ = writeln!(out, "{vis}fn {}{generics}({}){ret} {{", func.name, params.join(", "));
     let fctx = FnCtx {
         result_str_err: matches!(&func.ret, IrType::Result { err, .. } if matches!(err.as_ref(), IrType::Str)),
         law_name: None,
     };
-    emit_stmts(&func.body, 1, func.ret != IrType::Unit, ctx, fctx, out);
-    out.push_str("}\n\n");
+    if let (true, Some(state_name)) = (is_self_method, &func.mut_self_state) {
+        let method = func.name.strip_prefix(&format!("{state_name}__")).unwrap_or(&func.name);
+        let _ = writeln!(out, "impl {state_name} {{");
+        let _ = writeln!(out, "    {vis}fn {method}{generics}({}){ret} {{", params.join(", "));
+        emit_stmts(&func.body, 2, func.ret != IrType::Unit, ctx, fctx, out);
+        out.push_str("    }\n}\n\n");
+    } else {
+        let _ = writeln!(out, "{vis}fn {}{generics}({}){ret} {{", func.name, params.join(", "));
+        emit_stmts(&func.body, 1, func.ret != IrType::Unit, ctx, fctx, out);
+        out.push_str("}\n\n");
+    }
 }
 
 fn emit_laws(laws: &[IrLaw], ctx: &EmitCtx, out: &mut String) {
@@ -197,6 +210,8 @@ fn emit_stmts(stmts: &[IrStmt], indent: usize, allow_tail: bool, ctx: &EmitCtx, 
                 let _ = writeln!(out, "{pad}let {m}{name}{ann} = {};", emit_expr(value, ctx, fctx));
             }
             IrStmt::Assign { target, value } => { let _ = writeln!(out, "{pad}{target} = {};", emit_expr(value, ctx, fctx)); }
+            IrStmt::AssignField { target, field, value } => { let _ = writeln!(out, "{pad}{target}.{field} = {};", emit_expr(value, ctx, fctx)); }
+            IrStmt::AssignIndex { target, index, value } => { let _ = writeln!(out, "{pad}{target}[{} as usize] = {};", emit_atom(index, ctx, fctx), emit_expr(value, ctx, fctx)); }
             IrStmt::If { cond, then_body, else_body } => {
                 let _ = writeln!(out, "{pad}if {} {{", emit_expr(cond, ctx, fctx));
                 emit_stmts(then_body, indent + 1, false, ctx, fctx, out);
@@ -274,6 +289,26 @@ fn emit_expr(expr: &IrExpr, ctx: &EmitCtx, fctx: FnCtx<'_>) -> String {
         IrExpr::ArrayLit(items) => format!("[{}]", items.iter().map(|a| emit_expr(a, ctx, fctx)).collect::<Vec<_>>().join(", ")),
         IrExpr::IfExpr { cond, then_expr, else_expr } => format!("if {} {{ {} }} else {{ {} }}", emit_expr(cond, ctx, fctx), emit_expr(then_expr, ctx, fctx), emit_expr(else_expr, ctx, fctx)),
         IrExpr::Try(inner) => format!("{}?", emit_atom(inner, ctx, fctx)),
+        IrExpr::Cast { expr, ty } => format!("({} as {})", emit_atom(expr, ctx, fctx), ty.rust_type_for(ctx.no_std)),
+        IrExpr::MethodCall { receiver, method, args } => {
+            let rendered: Vec<String> = args.iter().map(|a| emit_expr(a, ctx, fctx)).collect();
+            format!("{}.{method}({})", emit_atom(receiver, ctx, fctx), rendered.join(", "))
+        }
+        IrExpr::OptionLit(None) => "None".to_string(),
+        IrExpr::OptionLit(Some(inner)) => format!("Some({})", emit_expr(inner, ctx, fctx)),
+        IrExpr::ArrayRepeat { value, len } => format!("[{}; {len}]", emit_expr(value, ctx, fctx)),
+        IrExpr::Fold { start, end, inclusive, init, acc_var, item_var, body, .. } => {
+            let range = if *inclusive { format!("({}..={})", emit_expr(start, ctx, fctx), emit_expr(end, ctx, fctx)) }
+                else { format!("({}..{})", emit_expr(start, ctx, fctx), emit_expr(end, ctx, fctx)) };
+            let mut b = String::new();
+            emit_stmts(body, 0, true, ctx, fctx, &mut b);
+            format!("{range}.fold({}, |{acc_var}, {item_var}| {{ {} }})", emit_expr(init, ctx, fctx), b.trim().replace('\n', " "))
+        }
+        IrExpr::Block(stmts) => {
+            let mut b = String::new();
+            emit_stmts(stmts, 0, true, ctx, fctx, &mut b);
+            format!("{{ {} }}", b.trim().replace('\n', " "))
+        }
     }
 }
 
@@ -292,7 +327,7 @@ fn emit_unary(op: UnaryOp, inner: &IrExpr, ctx: &EmitCtx, fctx: FnCtx<'_>) -> St
     match op {
         UnaryOp::Not | UnaryOp::BitNot => format!("!{target}"),
         UnaryOp::Neg(mode) => {
-            if matches!(inner, IrExpr::Lit(IrLit::F64(_))) { return format!("-{target}"); }
+            if matches!(inner, IrExpr::Lit(IrLit::F32(_) | IrLit::F64(_))) { return format!("-{target}"); }
             match mode {
                 ArithMode::Checked => checked_unwrap(&format!("{target}.checked_neg()"), fctx),
                 ArithMode::Saturating => format!("{target}.saturating_neg()"),
@@ -303,7 +338,8 @@ fn emit_unary(op: UnaryOp, inner: &IrExpr, ctx: &EmitCtx, fctx: FnCtx<'_>) -> St
 }
 
 fn emit_binary(op: BinOp, lhs: &IrExpr, rhs: &IrExpr, ctx: &EmitCtx, fctx: FnCtx<'_>) -> String {
-    let is_float = matches!(lhs, IrExpr::Lit(IrLit::F64(_))) || matches!(rhs, IrExpr::Lit(IrLit::F64(_)));
+    let is_float = matches!(lhs, IrExpr::Lit(IrLit::F32(_) | IrLit::F64(_)))
+        || matches!(rhs, IrExpr::Lit(IrLit::F32(_) | IrLit::F64(_)));
     let l = emit_atom(lhs, ctx, fctx);
     let rf = emit_expr(rhs, ctx, fctx);
     let r = emit_atom(rhs, ctx, fctx);
@@ -362,10 +398,14 @@ fn emit_lit(lit: &IrLit) -> String {
     match lit {
         IrLit::Unit => "()".to_string(),
         IrLit::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-        IrLit::I32(v) => format!("{v}i32"),
-        IrLit::I64(v) => format!("{v}i64"),
+        IrLit::U8(v) => format!("{v}u8"),
+        IrLit::U16(v) => format!("{v}u16"),
         IrLit::U32(v) => format!("{v}u32"),
         IrLit::U64(v) => format!("{v}u64"),
+        IrLit::Usize(v) => format!("{v}usize"),
+        IrLit::I32(v) => format!("{v}i32"),
+        IrLit::I64(v) => format!("{v}i64"),
+        IrLit::F32(v) => format!("{v:?}f32"),
         IrLit::F64(v) => format!("{v:?}f64"),
         IrLit::Str(s) => format!("String::from({s:?})"),
         IrLit::Bytes(b) => format!("vec!{b:?}"),
@@ -396,10 +436,14 @@ fn default_val_for(ty: &IrType) -> String {
     match ty {
         IrType::Unit => "()".to_string(),
         IrType::Bool => "false".to_string(),
-        IrType::I32 => "0i32".to_string(),
-        IrType::I64 => "0i64".to_string(),
+        IrType::U8 => "0u8".to_string(),
+        IrType::U16 => "0u16".to_string(),
         IrType::U32 => "0u32".to_string(),
         IrType::U64 => "0u64".to_string(),
+        IrType::Usize => "0usize".to_string(),
+        IrType::I32 => "0i32".to_string(),
+        IrType::I64 => "0i64".to_string(),
+        IrType::F32 => "0.0f32".to_string(),
         IrType::F64 => "0.0f64".to_string(),
         IrType::Str => "String::new()".to_string(),
         IrType::Bytes | IrType::Vec(_) => "Vec::new()".to_string(),
@@ -452,7 +496,14 @@ fn compute_host_needed_fns(module: &IrModule) -> BTreeSet<String> {
 fn scan_stmts_for_caps(stmts: &[IrStmt], has_cap: &mut bool, callees: &mut BTreeSet<String>) {
     for stmt in stmts {
         match stmt {
-            IrStmt::Let { value, .. } | IrStmt::Assign { value, .. } | IrStmt::Expr(value) => scan_expr_for_caps(value, has_cap, callees),
+            IrStmt::Let { value, .. }
+            | IrStmt::Assign { value, .. }
+            | IrStmt::AssignField { value, .. }
+            | IrStmt::Expr(value) => scan_expr_for_caps(value, has_cap, callees),
+            IrStmt::AssignIndex { index, value, .. } => {
+                scan_expr_for_caps(index, has_cap, callees);
+                scan_expr_for_caps(value, has_cap, callees);
+            }
             IrStmt::If { cond, then_body, else_body } => {
                 scan_expr_for_caps(cond, has_cap, callees);
                 scan_stmts_for_caps(then_body, has_cap, callees);
@@ -472,7 +523,23 @@ fn scan_stmts_for_caps(stmts: &[IrStmt], has_cap: &mut bool, callees: &mut BTree
 fn scan_expr_for_caps(expr: &IrExpr, has_cap: &mut bool, callees: &mut BTreeSet<String>) {
     match expr {
         IrExpr::Lit(_) | IrExpr::Var(_) => {}
-        IrExpr::Unary { expr, .. } | IrExpr::Field { base: expr, .. } | IrExpr::Try(expr) => scan_expr_for_caps(expr, has_cap, callees),
+        IrExpr::Unary { expr, .. }
+        | IrExpr::Field { base: expr, .. }
+        | IrExpr::Try(expr)
+        | IrExpr::Cast { expr, .. }
+        | IrExpr::ArrayRepeat { value: expr, .. } => scan_expr_for_caps(expr, has_cap, callees),
+        IrExpr::OptionLit(inner) => { if let Some(e) = inner { scan_expr_for_caps(e, has_cap, callees); } }
+        IrExpr::MethodCall { receiver, args, .. } => {
+            scan_expr_for_caps(receiver, has_cap, callees);
+            for a in args { scan_expr_for_caps(a, has_cap, callees); }
+        }
+        IrExpr::Fold { start, end, init, body, .. } => {
+            scan_expr_for_caps(start, has_cap, callees);
+            scan_expr_for_caps(end, has_cap, callees);
+            scan_expr_for_caps(init, has_cap, callees);
+            scan_stmts_for_caps(body, has_cap, callees);
+        }
+        IrExpr::Block(stmts) => scan_stmts_for_caps(stmts, has_cap, callees),
         IrExpr::Binary { lhs, rhs, .. } | IrExpr::Index { base: lhs, index: rhs } => {
             scan_expr_for_caps(lhs, has_cap, callees);
             scan_expr_for_caps(rhs, has_cap, callees);

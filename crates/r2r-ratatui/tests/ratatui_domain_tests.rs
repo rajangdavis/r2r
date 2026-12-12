@@ -449,6 +449,7 @@ fn connected_i32_required_and_optional_lowers_to_i32() {
         module_name: "Backend".to_string(),
         client_mod: "backend_client".to_string(),
         ops,
+        has_events: false,
     }];
     let src = r#"
 tui "i32_demo", backend: :crossterm do
@@ -485,4 +486,55 @@ end
         part.mod_rs
     );
     assert!(part.mod_rs.contains("crate::backend_client::query(a0, a1).await;"));
+}
+
+#[test]
+fn refuses_bad_on_event_canvas_and_collapse_below() {
+    let event_src = r#"
+tui "bad_event" do
+  state do
+    field :log, :string, default: ""
+  end
+
+  action :on_daemon, kind: :string, data: :string do
+    @log = kind
+  end
+
+  on_event from: :Daemon, call: :on_daemon
+
+  view :Main do
+    text @log
+  end
+end
+"#;
+    let err = compile("bad_event.rbst", event_src).unwrap_err();
+    assert_eq!(err.diagnostics[0].code.as_deref(), Some("E-TUI-EVENT"));
+    assert!(err.diagnostics[0].message.contains("unknown provider"), "{:?}", err.diagnostics[0].message);
+
+    let canvas_src = r#"
+tui "bad_canvas" do
+  view :Main do
+    vstack do
+      canvas title: "x" do |i|
+        [i.id, i.id]
+      end
+    end
+  end
+end
+"#;
+    let err = compile("bad_canvas.rbst", canvas_src).unwrap_err();
+    assert_eq!(err.diagnostics[0].code.as_deref(), Some("E-TUI-VIEW"));
+
+    let collapse_src = r#"
+tui "bad_collapse" do
+  view :Main do
+    vstack collapse_below: 60 do
+      text "a"
+    end
+  end
+end
+"#;
+    let err = compile("bad_collapse.rbst", collapse_src).unwrap_err();
+    assert_eq!(err.diagnostics[0].code.as_deref(), Some("E-TUI-VIEW"));
+    assert!(err.diagnostics[0].message.contains("collapse_below"), "{:?}", err.diagnostics[0].message);
 }

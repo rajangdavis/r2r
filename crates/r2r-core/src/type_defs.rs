@@ -1,6 +1,9 @@
 use crate::types::{ScalarType, Type};
 use serde::{Deserialize, Serialize};
 
+pub mod methods;
+pub use methods::*;
+
 /// Payload shape for a variant of a tagged-union enum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnumPayload {
@@ -182,25 +185,6 @@ fn int_cmp_expr(inner: ScalarType, op: &str, bound: i64) -> String {
     }
 }
 
-fn format_f64_lit(v: f64) -> String {
-    if v.is_nan() {
-        "f64::NAN".to_string()
-    } else if v.is_infinite() {
-        if v.is_sign_positive() {
-            "f64::INFINITY".to_string()
-        } else {
-            "f64::NEG_INFINITY".to_string()
-        }
-    } else {
-        let s = format!("{v}");
-        if s.contains('.') || s.contains('e') || s.contains('E') {
-            format!("{s}f64")
-        } else {
-            format!("{s}.0f64")
-        }
-    }
-}
-
 /// Emit a deterministic, warning-free `#[repr(transparent)]` Rust newtype for `spec`.
 pub fn emit_newtype_rust(spec: &NewtypeSpec) -> String {
     let name = &spec.name;
@@ -256,12 +240,18 @@ pub fn emit_newtype_rust(spec: &NewtypeSpec) -> String {
                 lines.push("        }".to_string());
             }
             if let Some(min) = spec.min_f64 {
-                lines.push(format!("        if value < {} {{", format_f64_lit(min)));
+                lines.push(format!(
+                    "        if value < {} {{",
+                    crate::emit_util::format_f64_lit(min)
+                ));
                 lines.push(format!("            return Err(format!(\"{name}: value {{value}} must be >= {min}\"));"));
                 lines.push("        }".to_string());
             }
             if let Some(max) = spec.max_f64 {
-                lines.push(format!("        if value > {} {{", format_f64_lit(max)));
+                lines.push(format!(
+                    "        if value > {} {{",
+                    crate::emit_util::format_f64_lit(max)
+                ));
                 lines.push(format!("            return Err(format!(\"{name}: value {{value}} must be <= {max}\"));"));
                 lines.push("        }".to_string());
             }
@@ -338,6 +328,33 @@ pub fn emit_newtype_rust(spec: &NewtypeSpec) -> String {
     lines.push("    }".to_string());
     lines.push("}".to_string());
 
+    lines.join("\n")
+}
+
+/// Specification of a plain Rust struct lowered from `struct :Name do field ... end`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructSpec {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
+    pub line: usize,
+}
+
+impl StructSpec {
+    pub fn field(&self, name: &str) -> Option<&Type> {
+        self.fields.iter().find(|(f, _)| f == name).map(|(_, ty)| ty)
+    }
+}
+
+/// Emit a deterministic, `Default`-able Rust `pub struct` for `spec`.
+pub fn emit_struct_rust(spec: &StructSpec) -> String {
+    let mut lines = vec![
+        "#[derive(Clone, Debug, Default, PartialEq)]".to_string(),
+        format!("pub struct {} {{", spec.name),
+    ];
+    for (name, ty) in &spec.fields {
+        lines.push(format!("    pub {name}: {},", ty.rust_type()));
+    }
+    lines.push("}".to_string());
     lines.join("\n")
 }
 

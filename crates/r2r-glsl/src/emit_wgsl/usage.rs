@@ -9,6 +9,12 @@ impl<'a> WgslEmitter<'a> {
         for v in &self.shader.varyings {
             self.declared_names.insert(v.name.clone());
         }
+        for s in &self.shader.storages {
+            self.declared_names.insert(s.name.clone());
+        }
+        for w in &self.shader.workgroups {
+            self.declared_names.insert(w.name.clone());
+        }
         for s in &self.shader.structs {
             self.declared_names.insert(s.name.clone());
         }
@@ -31,6 +37,9 @@ impl<'a> WgslEmitter<'a> {
         }
         if let Some(ref fb) = shader.fragment_body {
             self.walk_stmts_usage(fb);
+        }
+        if let Some(ref c) = shader.compute {
+            self.walk_stmts_usage(&c.body);
         }
         for c in &shader.consts {
             if c.ty.is_array()
@@ -81,10 +90,15 @@ impl<'a> WgslEmitter<'a> {
                     self.const_referenced_consts.insert(name.clone());
                 }
                 if *kind == VarKind::Builtin {
-                    if name == "front_facing" {
-                        self.uses_front_facing = true;
-                    } else if name == "vertex_id" {
-                        self.uses_vertex_id = true;
+                    match name.as_str() {
+                        "front_facing" => self.uses_front_facing = true,
+                        "vertex_id" => self.uses_vertex_id = true,
+                        "global_invocation_id" => self.uses_global_invocation_id = true,
+                        "local_invocation_id" => self.uses_local_invocation_id = true,
+                        "local_invocation_index" => self.uses_local_invocation_index = true,
+                        "workgroup_id" => self.uses_workgroup_id = true,
+                        "num_workgroups" => self.uses_num_workgroups = true,
+                        _ => {}
                     }
                 }
             }

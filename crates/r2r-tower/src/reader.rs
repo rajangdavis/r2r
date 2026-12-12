@@ -11,7 +11,8 @@ const KNOWN_SET_KEYS: &[&str] = &["rust", "fips", "pqc", "force_ssl"];
 const KNOWN_LAYER_OPTIONS: &[&str] = &[
     "security_headers", "cache_mb", "secs", "max", "per_sec",
     "origins", "csp", "hsts_secs", "header", "cookie", "effects",
-    "host", "status", "skip_paths",
+    "host", "status", "skip_paths", "secret_env",
+    "etag", "vary_accept", "preload", "refresh_cookies", "session_cookie", "except", "version", "revision",
 ];
 
 /// Parse a single layer declaration (`use_layer :kind, ...` or shorthand `kind ...`).
@@ -266,12 +267,45 @@ fn parse_layer_option(
             let s = parse_non_empty_str(path, source, vnode, key)?;
             options.insert(key.to_string(), s);
         }
+        "secret_env" => {
+            require_kind(path, source, kloc, key, kind, &[LayerKind::Csrf])?;
+            let s = parse_non_empty_str(path, source, vnode, key)?;
+            options.insert(key.to_string(), s);
+        }
+        "skip_paths" => {
+            require_kind(path, source, kloc, key, kind, &[LayerKind::CanonicalHost, LayerKind::FetchMetadata, LayerKind::Csrf])?;
+            let s = prism_util::as_string_array(vnode)
+                .map(|v| v.join(","))
+                .or_else(|| prism_util::as_string(vnode))
+                .ok_or_else(|| bad_loc(path, source, &vnode.location(), "E-LAYER-OPT", "`skip_paths:` expects a comma-separated path string"))?;
+            options.insert(key.to_string(), s);
+        }
         "effects" => {
             let effs = normalize_effects(parse_effects_value(path, source, vnode)?);
             let joined = effs.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
             options.insert(key.to_string(), joined);
         }
-        "host" | "status" | "skip_paths" => {
+        "etag" | "vary_accept" => {
+            require_kind(path, source, kloc, key, kind, &[LayerKind::RackDefaults])?;
+            let b = prism_util::as_bool(vnode).ok_or_else(|| bad_loc(path, source, &vnode.location(), "E-LAYER-OPT", format!("`{key}:` expects a boolean")))?;
+            options.insert(key.to_string(), b.to_string());
+        }
+        "preload" | "refresh_cookies" | "except" => {
+            require_kind(path, source, kloc, key, kind, &[LayerKind::RackDefaults])?;
+            let items = parse_string_array_opt(path, source, vnode, key)?;
+            options.insert(key.to_string(), items.join(","));
+        }
+        "session_cookie" => {
+            require_kind(path, source, kloc, key, kind, &[LayerKind::RackDefaults])?;
+            let s = parse_non_empty_str(path, source, vnode, key)?;
+            options.insert(key.to_string(), s);
+        }
+        "version" | "revision" => {
+            require_kind(path, source, kloc, key, kind, &[LayerKind::RackDefaults])?;
+            let s = prism_util::as_symbol_or_string(vnode).ok_or_else(|| bad_loc(path, source, &vnode.location(), "E-LAYER-OPT", format!("`{key}:` expects a symbol or string")))?;
+            options.insert(key.to_string(), s);
+        }
+        "host" | "status" => {
             require_kind(path, source, kloc, key, kind, &[LayerKind::CanonicalHost])?;
         }
         _ => {
@@ -310,6 +344,21 @@ fn parse_bounded_int(
         return Err(bad_loc(path, source, &vnode.location(), "E-LAYER-OPT", format!("`{key}:` must be >= {min}")));
     }
     Ok(n)
+}
+
+fn parse_string_array_opt(
+    path: &str,
+    source: &str,
+    vnode: &ruby_prism::Node<'_>,
+    key: &str,
+) -> Result<Vec<String>, CompileError> {
+    let items = prism_util::as_string_array(vnode).ok_or_else(|| {
+        bad_loc(path, source, &vnode.location(), "E-LAYER-OPT", format!("`{key}:` expects an array of strings"))
+    })?;
+    if items.iter().any(|s| s.trim().is_empty()) {
+        return Err(bad_loc(path, source, &vnode.location(), "E-LAYER-OPT", format!("`{key}:` entries cannot be empty")));
+    }
+    Ok(items)
 }
 
 fn parse_non_empty_str(
@@ -419,14 +468,19 @@ fn validate_canonical_host(path: &str, layer: &TowerLayerSpec) -> Result<(), Com
         }
     }
     if let Some(skip_raw) = layer.options.get("skip_paths") {
-        let entries: Vec<&str> = skip_raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-        if entries.is_empty() {
-            return Err(err_at_line(path, layer.line, CODE, "`:canonical_host` `skip_paths:` cannot be empty"));
-        }
-        for entry in entries {
-            if !entry.starts_with('/') {
-                return Err(err_at_line(path, layer.line, CODE, format!("`:canonical_host` `skip_paths:` entry `{entry}` must start with `/`")));
-            }
+        validate_skip_paths(path, layer.line, CODE, layer.kind.as_dsl(), skip_raw)?;
+    }
+    Ok(())
+}
+
+fn validate_skip_paths(path: &str, line: usize, code: &str, kind: &str, skip_raw: &str) -> Result<(), CompileError> {
+    let entries: Vec<&str> = skip_raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if entries.is_empty() {
+        return Err(err_at_line(path, line, code, format!("`:{kind}` `skip_paths:` cannot be empty")));
+    }
+    for entry in entries {
+        if !entry.starts_with('/') {
+            return Err(err_at_line(path, line, code, format!("`:{kind}` `skip_paths:` entry `{entry}` must start with `/`")));
         }
     }
     Ok(())
@@ -440,6 +494,18 @@ fn validate_layer_bounds(path: &str, layer: &TowerLayerSpec) -> Result<(), Compi
             })?;
             if n < min {
                 return Err(err_at_line(path, layer.line, "E-LAYER-OPT", format!("`{key}:` must be >= {min}")));
+            }
+        }
+    }
+    if matches!(layer.kind, LayerKind::FetchMetadata | LayerKind::Csrf) {
+        if let Some(skip_raw) = layer.options.get("skip_paths") {
+            validate_skip_paths(path, layer.line, "E-LAYER-OPT", layer.kind.as_dsl(), skip_raw)?;
+        }
+    }
+    if layer.kind == LayerKind::Csrf {
+        if let Some(env_name) = layer.options.get("secret_env") {
+            if env_name.trim().is_empty() {
+                return Err(err_at_line(path, layer.line, "E-LAYER-OPT", "`secret_env:` cannot be empty"));
             }
         }
     }

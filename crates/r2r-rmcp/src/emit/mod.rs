@@ -1,13 +1,20 @@
+pub mod auth;
+pub mod body_regex;
 pub mod cargo;
 pub mod client;
 mod client_template;
+pub mod commands;
 pub mod elicit;
+pub mod events;
 
 pub use client::{client_rs, client_rs_for_contract, ClientArtifact, ClientOpSpec, ClientParamSpec};
 pub mod handlers;
+pub mod modules;
+pub mod otel;
 pub mod resources;
 pub mod server;
 pub mod settings;
+pub mod sql;
 pub mod tls;
 
 use crate::ir::McpIr;
@@ -26,8 +33,23 @@ pub fn files(ir: &McpIr) -> BTreeMap<String, String> {
     out.insert("src/types.rs".to_string(), handlers::emit_types_rs(ir));
     out.insert("src/schema.rs".to_string(), emit_schema_rs(ir));
     out.insert("src/main.rs".to_string(), server::emit_main_rs(ir, true));
+    if ir.uses_auth_module() {
+        out.insert("src/auth.rs".to_string(), auth::emit_auth_rs(ir, true));
+    }
     if ir.uses_tls_module() {
         out.insert("src/tls.rs".to_string(), tls::emit_tls_rs(ir));
+    }
+    if ir.has_telemetry() {
+        out.insert("src/otel.rs".to_string(), otel::emit_otel_rs(ir));
+    }
+    if sql::emits_db(ir) {
+        out.insert("src/db.rs".to_string(), sql::emit_db_rs(ir));
+    }
+    if ir.uses_commands() {
+        out.insert("src/commands.rs".to_string(), commands::emit_commands_rs(ir));
+    }
+    if let Some(ref es) = ir.event_stream {
+        out.insert("src/events.rs".to_string(), events::emit_events_rs(es));
     }
     for rf in &ir.rust_files {
         if let Some(ref src) = rf.source {
@@ -43,8 +65,23 @@ pub fn part_files(ir: &McpIr) -> BTreeMap<String, String> {
     out.insert("types.rs".to_string(), handlers::emit_types_rs(ir));
     out.insert("schema.rs".to_string(), emit_schema_rs(ir));
     out.insert("mod.rs".to_string(), server::emit_main_rs(ir, false));
+    if ir.uses_auth_module() {
+        out.insert("auth.rs".to_string(), auth::emit_auth_rs(ir, false));
+    }
     if ir.uses_tls_module() {
         out.insert("tls.rs".to_string(), tls::emit_tls_rs(ir));
+    }
+    if ir.has_telemetry() {
+        out.insert("otel.rs".to_string(), otel::emit_otel_rs(ir));
+    }
+    if sql::emits_db(ir) {
+        out.insert("db.rs".to_string(), sql::emit_db_rs(ir));
+    }
+    if ir.uses_commands() {
+        out.insert("commands.rs".to_string(), commands::emit_commands_rs(ir));
+    }
+    if let Some(ref es) = ir.event_stream {
+        out.insert("events.rs".to_string(), events::emit_events_rs(es));
     }
     for rf in &ir.rust_files {
         if let Some(ref src) = rf.source {

@@ -1,6 +1,7 @@
 use crate::ir::{AxumIr, StaticAssetEntry};
 use r2r_core::diagnostic::{CompileError, Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 const PROPSHAFT_VERSION: &[u8] = b"1.0";
@@ -313,17 +314,19 @@ pub fn hydrate_assets(path: &str, app_root: Option<&Path>, ir: &mut AxumIr) -> R
                 } else {
                     ir.html.options.asset_digests.push((logical_rel.clone(), url_path));
                 }
+                let etag = format!("\"{}\"", &sha1_hex(&compiled)[..16]);
                 ir.emitted_binaries.insert(disk_rel.clone(), compiled);
                 ir.static_assets.push(StaticAssetEntry {
-                    mount_idx, url_rel: fingerprinted.clone(), disk_rel, content_type: mime_for_path(logical_rel).to_string(),
+                    mount_idx, url_rel: fingerprinted.clone(), disk_rel, content_type: mime_for_path(logical_rel).to_string(), etag,
                 });
             }
         } else {
             for (logical_rel, raw_bytes) in &raw_files {
                 let disk_rel = format!("{dir_trim}/{logical_rel}");
+                let etag = format!("\"{}\"", &sha1_hex(raw_bytes)[..16]);
                 ir.emitted_binaries.insert(disk_rel.clone(), raw_bytes.clone());
                 ir.static_assets.push(StaticAssetEntry {
-                    mount_idx, url_rel: logical_rel.clone(), disk_rel, content_type: mime_for_path(logical_rel).to_string(),
+                    mount_idx, url_rel: logical_rel.clone(), disk_rel, content_type: mime_for_path(logical_rel).to_string(), etag,
                 });
             }
         }
@@ -344,4 +347,110 @@ pub fn hydrate_assets(path: &str, app_root: Option<&Path>, ir: &mut AxumIr) -> R
         }
     }
     Ok(())
+}
+
+fn rust_str_lit(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// Emit `STATIC_ASSETS_{idx}` tables and ETag/304-aware `serve_static_{idx}` handlers.
+pub(crate) fn emit_static_handlers(ir: &AxumIr, out: &mut String) {
+    if ir.statics.is_empty() {
+        return;
+    }
+    out.push_str("fn static_etag_matches(headers: &axum::http::HeaderMap, etag: &str) -> bool {\n");
+    out.push_str("    let target = etag.strip_prefix(\"W/\").unwrap_or(etag);\n");
+    out.push_str("    for val in headers.get_all(axum::http::header::IF_NONE_MATCH) {\n");
+    out.push_str("        if let Ok(raw) = val.to_str() {\n");
+    out.push_str("            for part in raw.split(',') {\n");
+    out.push_str("                let tag = part.trim();\n");
+    out.push_str("                if tag == \"*\" || tag.strip_prefix(\"W/\").unwrap_or(tag) == target {\n");
+    out.push_str("                    return true;\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("    false\n");
+    out.push_str("}\n\n");
+    for (idx, spec) in ir.statics.iter().enumerate() {
+        let _ = writeln!(out, "pub const STATIC_ASSETS_{idx}: &[(&str, &str, &str, &str)] = &[");
+        for asset in ir.static_assets.iter().filter(|a| a.mount_idx == idx) {
+            let _ = writeln!(
+                out,
+                "    ({}, {}, {}, {}),",
+                rust_str_lit(&asset.url_rel),
+                rust_str_lit(&asset.disk_rel),
+                rust_str_lit(&asset.content_type),
+                rust_str_lit(&asset.etag),
+            );
+        }
+        out.push_str("];\n\n");
+        let _ = writeln!(
+            out,
+            "pub async fn serve_static_{idx}(headers: axum::http::HeaderMap, axum::extract::Path(rest): axum::extract::Path<String>) -> axum::response::Response {{"
+        );
+        out.push_str("    let key = rest.trim_start_matches('/');\n");
+        let _ = writeln!(out, "    for &(url_rel, disk_rel, content_type, etag) in STATIC_ASSETS_{idx} {{");
+        out.push_str("        if url_rel == key {\n");
+        let max_age = spec.max_age.unwrap_or(0);
+        let cc = if max_age > 0 {
+            if spec.digest {
+                Some(format!("public, max-age={max_age}, immutable"))
+            } else {
+                Some(format!("public, max-age={max_age}"))
+            }
+        } else {
+            None
+        };
+        out.push_str("            if !std::path::Path::new(disk_rel).is_file() {\n");
+        out.push_str("                return axum::http::StatusCode::NOT_FOUND.into_response();\n");
+        out.push_str("            }\n");
+        out.push_str("            if !etag.is_empty() && static_etag_matches(&headers, etag) {\n");
+        if let Some(ref cc_val) = cc {
+            out.push_str("                return (\n");
+            out.push_str("                    axum::http::StatusCode::NOT_MODIFIED,\n");
+            out.push_str("                    [\n");
+            out.push_str("                        (axum::http::header::ETAG, etag),\n");
+            let _ = writeln!(out, "                        (axum::http::header::CACHE_CONTROL, {}),", rust_str_lit(cc_val));
+            out.push_str("                    ],\n");
+            out.push_str("                )\n");
+            out.push_str("                    .into_response();\n");
+        } else {
+            out.push_str("                return (\n");
+            out.push_str("                    axum::http::StatusCode::NOT_MODIFIED,\n");
+            out.push_str("                    [(axum::http::header::ETAG, etag)],\n");
+            out.push_str("                )\n");
+            out.push_str("                    .into_response();\n");
+        }
+        out.push_str("            }\n");
+        out.push_str("            if let Ok(bytes) = std::fs::read(disk_rel) {\n");
+        if let Some(ref cc_val) = cc {
+            out.push_str("                return (\n");
+            out.push_str("                    axum::http::StatusCode::OK,\n");
+            out.push_str("                    [\n");
+            out.push_str("                        (axum::http::header::CONTENT_TYPE, content_type),\n");
+            out.push_str("                        (axum::http::header::ETAG, etag),\n");
+            let _ = writeln!(out, "                        (axum::http::header::CACHE_CONTROL, {}),", rust_str_lit(cc_val));
+            out.push_str("                    ],\n");
+            out.push_str("                    bytes,\n");
+            out.push_str("                )\n");
+            out.push_str("                    .into_response();\n");
+        } else {
+            out.push_str("                return (\n");
+            out.push_str("                    axum::http::StatusCode::OK,\n");
+            out.push_str("                    [\n");
+            out.push_str("                        (axum::http::header::CONTENT_TYPE, content_type),\n");
+            out.push_str("                        (axum::http::header::ETAG, etag),\n");
+            out.push_str("                    ],\n");
+            out.push_str("                    bytes,\n");
+            out.push_str("                )\n");
+            out.push_str("                    .into_response();\n");
+        }
+        out.push_str("            }\n");
+        out.push_str("            return axum::http::StatusCode::NOT_FOUND.into_response();\n");
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+        out.push_str("    axum::http::StatusCode::NOT_FOUND.into_response()\n");
+        out.push_str("}\n\n");
+    }
 }

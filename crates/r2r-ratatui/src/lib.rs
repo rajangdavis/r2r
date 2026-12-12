@@ -1,6 +1,8 @@
 pub mod analyzer;
 pub mod bindings;
 mod bindings_parse;
+mod canvas;
+mod charts;
 pub mod connected;
 pub mod emit;
 pub mod emit_composed;
@@ -8,6 +10,7 @@ pub mod expr;
 pub mod fragments;
 pub mod ir;
 pub mod reader;
+pub mod responsive;
 pub mod reflect;
 pub mod view_compiler;
 
@@ -17,7 +20,7 @@ pub use emit_composed::{part_files, PartOutput};
 pub use ir::TuiIr;
 pub use reflect::build_reflection;
 
-use fragments::{LoadedSources, ParsedSources};
+use fragments::ParsedSources;
 use r2r_core::{CompileError, Domain, Profiler, ReflectionTable};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -33,7 +36,7 @@ pub fn compile_with_connected(
     source: &str,
     connected: &[ConnectedModule],
 ) -> Result<TuiIr, CompileError> {
-    let loaded = LoadedSources::load(path, source)?;
+    let loaded = fragments::load(path, source)?;
     let parsed = ParsedSources::parse(&loaded)?;
     let app = reader::read_sources(&parsed, connected)?;
     analyzer::analyze_sources(&parsed, &app)
@@ -56,7 +59,7 @@ pub fn compile_with_connected_profiled(
     profiler: &mut Profiler,
 ) -> Result<TuiIr, CompileError> {
     let t0 = Instant::now();
-    let loaded = LoadedSources::load(path, source)?;
+    let loaded = fragments::load(path, source)?;
     let parsed = ParsedSources::parse(&loaded)?;
     let app = reader::read_sources(&parsed, connected)?;
     let micros = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);

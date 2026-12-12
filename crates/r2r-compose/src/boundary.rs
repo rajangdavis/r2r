@@ -58,6 +58,20 @@ pub struct BoundaryEntry {
     pub operations: Vec<BoundaryOp>,
 }
 
+/// Pinned pack boundary manifest inside boundary.lock.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundaryPack {
+    pub name: String,
+    #[serde(default)]
+    pub owns_tables: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub exports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_prefix: Option<String>,
+}
+
 /// Deterministic, timestamp-free boundary.lock conservation manifest.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundaryLock {
@@ -67,6 +81,8 @@ pub struct BoundaryLock {
     pub digests: BoundaryDigests,
     pub shapes: BTreeMap<String, Vec<BoundaryField>>,
     pub boundaries: Vec<BoundaryEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packs: Vec<BoundaryPack>,
 }
 
 #[derive(Serialize)]
@@ -87,6 +103,8 @@ struct CanonicalLock<'a> {
     compose_name: &'a str,
     shapes: &'a BTreeMap<String, Vec<BoundaryField>>,
     boundaries: &'a [BoundaryEntry],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    packs: &'a Vec<BoundaryPack>,
 }
 
 fn compute_op_fp(op: &BoundaryOp) -> String {
@@ -164,11 +182,31 @@ pub fn build_boundary_lock(ir: &ComposeIr, links: &[AnalyzedLink]) -> BoundaryLo
             .then(a.over.cmp(&b.over))
     });
 
+    let sort_dedup = |xs: &[String]| -> Vec<String> {
+        let mut out = xs.to_vec();
+        out.sort();
+        out.dedup();
+        out
+    };
+    let mut packs: Vec<BoundaryPack> = ir
+        .packs
+        .iter()
+        .map(|p| BoundaryPack {
+            name: p.manifest.name.clone(),
+            owns_tables: sort_dedup(&p.manifest.owns_tables),
+            depends_on: sort_dedup(&p.manifest.depends_on),
+            exports: sort_dedup(&p.manifest.exports),
+            mount_prefix: p.manifest.mount_prefix.clone(),
+        })
+        .collect();
+    packs.sort_by(|a, b| a.name.cmp(&b.name));
+
     let canonical = CanonicalLock {
         schema_version: BOUNDARY_LOCK_SCHEMA_VERSION,
         compose_name: &ir.name,
         shapes: &shapes,
         boundaries: &boundaries,
+        packs: &packs,
     };
     let canonical_json = serde_json::to_string(&canonical).unwrap_or_default();
     let sha256 = sha256_hex(canonical_json.as_bytes());
@@ -181,6 +219,7 @@ pub fn build_boundary_lock(ir: &ComposeIr, links: &[AnalyzedLink]) -> BoundaryLo
         digests: BoundaryDigests { sha256, sha384 },
         shapes,
         boundaries,
+        packs,
     }
 }
 
@@ -306,6 +345,21 @@ pub fn verify_against_lock(
                     pop.name, pop.op_fp, eop.op_fp
                 ));
             }
+        }
+    }
+
+    let expected_packs: BTreeMap<&str, &BoundaryPack> = expected
+        .packs
+        .iter()
+        .map(|p| (p.name.as_str(), p))
+        .collect();
+    for pp in &pinned.packs {
+        match expected_packs.get(pp.name.as_str()) {
+            None => drifts.push(format!("pack '{}' was removed", pp.name)),
+            Some(ep) if *ep != pp => {
+                drifts.push(format!("pack '{}' boundary manifest changed", pp.name));
+            }
+            Some(_) => {}
         }
     }
 

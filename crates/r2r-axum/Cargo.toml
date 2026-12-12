@@ -10,7 +10,9 @@ r2r-hyper = { path = "../r2r-hyper" }
 r2r-tower = { path = "../r2r-tower" }
 r2r-sql = { path = "../r2r-sql" }
 r2r-html = { path = "../r2r-html" }
+r2r-ir = { path = "../r2r-ir" }
 r2r-jobs = { path = "../r2r-jobs" }
+r2r-otel = { path = "../r2r-otel", features = ["dsl"] }
 ruby-prism.workspace = true
 serde.workspace = true
 serde_json.workspace = true

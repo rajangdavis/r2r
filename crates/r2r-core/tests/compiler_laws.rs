@@ -53,6 +53,7 @@ const ALL_EFFECTS: &[Effect] = &[
     Effect::Clock,
     Effect::Elicit,
     Effect::Crypto,
+    Effect::Proc,
 ];
 
 fn synth_table(rng: &mut SplitMix64, idx: usize) -> ReflectionTable {
@@ -220,6 +221,9 @@ fn law_reflection_and_manifest_determinism() {
             files: files.clone(),
             binary_files: BTreeMap::new(),
             profile: Profiler::new(&table.source, 64).finish("r2r-clap", files.len(), 1),
+            ir_sha256: None,
+            ir_sha384: None,
+            provenance: None,
         };
 
         let m1 = BuildManifest::from_unit(&unit, &policy, passes);

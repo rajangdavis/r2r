@@ -3,6 +3,7 @@ use r2r_core::reflect::{
     ConstraintSummary, Effect, ReflectCrate, ReflectEntrypoint, ReflectExtern, ReflectField,
     ReflectHelper, ReflectLaw, ReflectType, ReflectionTable, REFLECTION_SCHEMA_VERSION,
 };
+use r2r_core::type_defs::reflect_module_methods;
 use r2r_core::{infer_transitive_effects, normalize_effects};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -115,7 +116,7 @@ pub fn build_reflection(ir: &CliIr) -> ReflectionTable {
         })
         .collect();
 
-    let helpers = ir
+    let mut helpers: Vec<ReflectHelper> = ir
         .helpers
         .iter()
         .map(|h| {
@@ -149,6 +150,7 @@ pub fn build_reflection(ir: &CliIr) -> ReflectionTable {
             }
         })
         .collect();
+    helpers.extend(reflect_module_methods(&ir.modules, &ir.struct_impls));
 
     let externs = ir
         .externs

@@ -82,7 +82,7 @@ pub fn part_files(ir: &TuiIr) -> PartOutput {
             deps.insert(c.name.clone(), c.req.clone());
         }
     }
-    if !ir.used_effects.is_empty() {
+    if !ir.used_effects.is_empty() || !sse_client_mods(ir, true).is_empty() {
         deps.insert("tokio".to_string(), TOKIO_COMPOSED_DEP.to_string());
     }
 
@@ -273,6 +273,62 @@ pub(crate) fn effects_rs(ir: &TuiIr, composed: bool) -> String {
     lines.join("\n")
 }
 
+/// Deduplicated composed client modules whose `subscribe_events` the terminal loop spawns.
+pub(crate) fn sse_client_mods(ir: &TuiIr, composed: bool) -> Vec<String> {
+    if !composed || ir.event_subs.is_empty() {
+        return Vec::new();
+    }
+    let all = ir.event_subs.iter().any(|sub| sub.provider.is_none());
+    let mut mods: Vec<String> = ir
+        .connected
+        .iter()
+        .filter(|m| m.has_events)
+        .filter(|m| {
+            all || ir
+                .event_subs
+                .iter()
+                .any(|s| s.provider.as_deref() == Some(m.provider.as_str()))
+        })
+        .map(|m| m.client_mod.clone())
+        .collect();
+    mods.sort();
+    mods.dedup();
+    mods
+}
+
+/// Emit `State::apply_stream_event(source, kind, data)` for `on_event` subscriptions.
+pub(crate) fn state_stream_events_rs(ir: &TuiIr) -> String {
+    if ir.event_subs.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![
+        "    #[allow(dead_code)]".to_string(),
+        "    pub fn apply_stream_event(&mut self, source: String, kind: String, data: String) {"
+            .to_string(),
+    ];
+    for sub in &ir.event_subs {
+        match &sub.provider {
+            None => lines.push(format!(
+                "        self.{}(source.clone(), kind.clone(), data.clone());",
+                sub.action
+            )),
+            Some(provider) => {
+                lines.push(format!(
+                    "        if source == {} {{",
+                    rust_string_literal(provider)
+                ));
+                lines.push(format!(
+                    "            self.{}(kind.clone(), data.clone());",
+                    sub.action
+                ));
+                lines.push("        }".to_string());
+            }
+        }
+    }
+    lines.push("    }".to_string());
+    lines.join("\n")
+}
+
 /// Emit drain_effects and apply_effect_result methods on State.
 pub(crate) fn state_effects_methods_rs(ir: &TuiIr) -> String {
     if ir.used_effects.is_empty() {
@@ -383,17 +439,42 @@ pub(crate) fn addr_cli_parts(ir: &TuiIr, composed: bool) -> AddrCliParts {
     }
 }
 
-/// Emit run_terminal, with optional Tokio async MCP effect drain loop.
-pub(crate) fn run_terminal_rs(async_mcp: bool) -> String {
-    let effect_setup = if async_mcp {
-        "\n    let rt = tokio::runtime::Builder::new_multi_thread()\n        .enable_all()\n        .build()\n        .map_err(std::io::Error::other)?;\n    let (eff_tx, mut eff_rx) = tokio::sync::mpsc::unbounded_channel::<EffectResult>();\n    for eff in state.drain_effects() {\n        spawn_effect(rt.handle(), &eff_tx, eff);\n    }"
+/// Emit run_terminal, with optional Tokio async MCP effect drain loop and SSE `on_event` fan-in.
+pub(crate) fn run_terminal_rs(async_mcp: bool, sse_client_mods: &[String]) -> String {
+    let has_sse = !sse_client_mods.is_empty();
+    let effect_setup = if async_mcp || has_sse {
+        let mut setup = "\n    let rt = tokio::runtime::Builder::new_multi_thread()\n        .enable_all()\n        .build()\n        .map_err(std::io::Error::other)?;".to_string();
+        if async_mcp {
+            setup.push_str("\n    let (eff_tx, mut eff_rx) = tokio::sync::mpsc::unbounded_channel::<EffectResult>();\n    for eff in state.drain_effects() {\n        spawn_effect(rt.handle(), &eff_tx, eff);\n    }");
+        }
+        if has_sse {
+            setup.push_str("\n    let (sse_tx, mut sse_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String, String)>();");
+            for cmod in sse_client_mods {
+                setup.push_str(&format!(
+                    "\n    {{\n        let tx = sse_tx.clone();\n        rt.spawn(async move {{\n            crate::{cmod}::subscribe_events(tx).await;\n        }});\n    }}"
+                ));
+            }
+        }
+        setup
     } else {
-        ""
+        String::new()
     };
-    let effect_drain_recv = if async_mcp {
-        "\n        let mut received = false;\n        while let Ok(res) = eff_rx.try_recv() {\n            state.apply_effect_result(res);\n            for eff in state.drain_effects() {\n                spawn_effect(rt.handle(), &eff_tx, eff);\n            }\n            received = true;\n        }\n        if received {\n            dirty = true;\n        }\n        if state.__quit {\n            break;\n        }"
+    let effect_drain_recv = if async_mcp || has_sse {
+        let mut body = String::from("\n        let mut received = false;");
+        if async_mcp {
+            body.push_str("\n        while let Ok(res) = eff_rx.try_recv() {\n            state.apply_effect_result(res);\n            for eff in state.drain_effects() {\n                spawn_effect(rt.handle(), &eff_tx, eff);\n            }\n            received = true;\n        }");
+        }
+        if has_sse {
+            body.push_str("\n        while let Ok((source, kind, data)) = sse_rx.try_recv() {\n            state.apply_stream_event(source, kind, data);");
+            if async_mcp {
+                body.push_str("\n            for eff in state.drain_effects() {\n                spawn_effect(rt.handle(), &eff_tx, eff);\n            }");
+            }
+            body.push_str("\n            received = true;\n        }");
+        }
+        body.push_str("\n        if received {\n            dirty = true;\n        }\n        if state.__quit {\n            break;\n        }");
+        body
     } else {
-        ""
+        String::new()
     };
     let effect_drain_key = if async_mcp {
         "\n                            for eff in state.drain_effects() {\n                                spawn_effect(rt.handle(), &eff_tx, eff);\n                            }"
@@ -405,7 +486,7 @@ pub(crate) fn run_terminal_rs(async_mcp: bool) -> String {
     } else {
         ""
     };
-    let poll_cap = if async_mcp {
+    let poll_cap = if async_mcp || has_sse {
         "if received { std::time::Duration::ZERO } else { remaining.min(std::time::Duration::from_millis(25)) }"
     } else {
         "remaining"
@@ -465,3 +546,4 @@ pub(crate) fn run_terminal_rs(async_mcp: bool) -> String {
 }}"#
     )
 }
+

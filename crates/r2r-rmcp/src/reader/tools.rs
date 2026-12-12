@@ -2,6 +2,8 @@ use crate::ir::{
     HelperSpec, LoweredSnippet, ParamsSpec, PromptMessageSpec, PromptSpec, ResourceSpec,
     ToolAnnotations, ToolSpec,
 };
+use crate::ir_auth::McpAuthSpec;
+use crate::reader::auth::parse_tool_auth_guard;
 use crate::reader::body_ext::{block_param_names, lower_mcp_block, unwrap_body_block, LowerCtx};
 use crate::reader::decl::{
     bad_loc, bad_suggest, line_of, parse_effects_kw, parse_string_array, parse_type_list_node,
@@ -100,6 +102,8 @@ pub fn parse_tool_call(
     params_map: &BTreeMap<String, &ParamsSpec>,
     lookup: &TypeLookup<'_>,
     lctx: &LowerCtx<'_>,
+    auth: Option<&McpAuthSpec>,
+    pack_ctx: (Option<&str>, bool),
 ) -> Result<ToolSpec, CompileError> {
     let name = call
         .pos
@@ -187,6 +191,7 @@ pub fn parse_tool_call(
         .unwrap_or(false);
     let task_ttl_ms = parse_optional_u64_kw(path, source, call, "task_ttl_ms")?;
     let task_poll_ms = parse_optional_u64_kw(path, source, call, "task_poll_ms")?;
+    let (pack, auth_guard) = parse_tool_auth_guard(path, source, call, &name, auth, pack_ctx.0, pack_ctx.1)?;
     let declared_effects = parse_effects_kw(path, source, call)?;
 
     let body = match &call.block {
@@ -217,6 +222,8 @@ pub fn parse_tool_call(
         task_ttl_ms,
         task_poll_ms,
         uses_elicit,
+        pack,
+        auth_guard,
         declared_effects,
         effects: normalize_effects(all_effs),
         body,

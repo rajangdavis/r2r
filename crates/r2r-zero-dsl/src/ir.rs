@@ -152,6 +152,11 @@ impl ZeroType {
 
     /// Const default Rust expression when a field omits `default:`.
     pub fn default_rust_expr(&self, enums: &[ZeroEnum]) -> String {
+        self.default_rust_expr_with(enums, &[])
+    }
+
+    /// Const default Rust expression when a field omits `default:`, including `bitflags` types.
+    pub fn default_rust_expr_with(&self, enums: &[ZeroEnum], bitflags: &[ZeroBitflags]) -> String {
         match self {
             ZeroType::Bool => "false".to_string(),
             ZeroType::U8 => "0u8".to_string(),
@@ -164,12 +169,15 @@ impl ZeroType {
             ZeroType::F32 => "0.0f32".to_string(),
             ZeroType::F64 => "0.0f64".to_string(),
             ZeroType::Bytes(n) => format!("[0u8; {n}]"),
-            ZeroType::Array(elem, n) => format!("[{}; {n}]", elem.default_rust_expr(enums)),
+            ZeroType::Array(elem, n) => format!("[{}; {n}]", elem.default_rust_expr_with(enums, bitflags)),
             ZeroType::Named(name) => {
                 if let Some(en) = enums.iter().find(|e| e.name == *name) {
                     if let Some(first) = en.variants.first() {
                         return format!("{name}::{}", to_pascal_case(first));
                     }
+                }
+                if bitflags.iter().any(|b| b.name == *name) {
+                    return format!("{name}::EMPTY");
                 }
                 format!("{name}::new()")
             }
@@ -250,6 +258,22 @@ pub struct ZeroConst {
 pub struct ZeroEnum {
     pub name: String,
     pub variants: Vec<String>,
+    pub span: Span,
+}
+
+/// Single flag entry inside a declarative `bitflags` type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZeroBitflag {
+    pub name: String,
+    pub bit: u8,
+    pub span: Span,
+}
+
+/// Declarative 64-bit `bitflags` declaration (`bitflags :Scope do ... end`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZeroBitflags {
+    pub name: String,
+    pub flags: Vec<ZeroBitflag>,
     pub span: Span,
 }
 
@@ -337,6 +361,55 @@ pub struct ZeroLaw {
     pub span: Span,
 }
 
+/// Wire-protocol frame field declaration (`field :name, :type, min: ..., max: ...`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZeroFrameField {
+    pub name: String,
+    pub ty: ZeroType,
+    pub min: Option<i128>,
+    pub max: Option<i128>,
+    pub span: Span,
+}
+
+impl ZeroFrameField {
+    /// Fixed wire size in bytes for deterministic framing layout.
+    pub fn wire_size(&self) -> Option<usize> {
+        match &self.ty {
+            ZeroType::Bool | ZeroType::U8 => Some(1),
+            ZeroType::U16 => Some(2),
+            ZeroType::U32 | ZeroType::I32 => Some(4),
+            ZeroType::U64 | ZeroType::I64 | ZeroType::Usize => Some(8),
+            ZeroType::Bytes(n) => Some(*n),
+            _ => None,
+        }
+    }
+}
+
+/// Declarative binary wire-frame header (`frame :Name, magic: ..., version: ..., max_payload: ...`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZeroFrame {
+    pub name: String,
+    pub magic: Option<[u8; 4]>,
+    pub version: Option<u8>,
+    pub max_payload: u32,
+    pub fields: Vec<ZeroFrameField>,
+    pub span: Span,
+}
+
+impl ZeroFrame {
+    /// Checked total byte length of the serialized frame header (magic + version + fields).
+    pub fn header_size(&self) -> Option<usize> {
+        let mut total: usize = if self.magic.is_some() { 4 } else { 0 };
+        if self.version.is_some() {
+            total = total.checked_add(1)?;
+        }
+        for f in &self.fields {
+            total = total.checked_add(f.wire_size()?)?;
+        }
+        Some(total)
+    }
+}
+
 /// Complete analyzed IR for one Zero-Core (`.rbst`) compilation unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZeroCoreIr {
@@ -348,12 +421,18 @@ pub struct ZeroCoreIr {
     pub pqc_strict: bool,
     pub allow_float: bool,
     pub uses_math: bool,
+    #[serde(default)]
+    pub uses_crypto: bool,
     pub consts: Vec<ZeroConst>,
     pub enums: Vec<ZeroEnum>,
+    #[serde(default)]
+    pub bitflags: Vec<ZeroBitflags>,
     pub states: Vec<ZeroState>,
     pub steps: Vec<ZeroStep>,
     pub fns: Vec<ZeroFn>,
     pub laws: Vec<ZeroLaw>,
+    #[serde(default)]
+    pub frames: Vec<ZeroFrame>,
     pub span: Span,
 }
 
@@ -402,8 +481,17 @@ const RUST_RESERVED_WORDS: &[&str] = &[
     "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true",
     "type", "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final",
     "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield", "gen",
-    "core", "__result", "__holds", "__case", "__zero_body", "__r2r_math",
+    "core", "__result", "__holds", "__case", "__zero_body", "__r2r_math", "__r2r_crypto",
 ];
+
+/// Convert a snake_case or mixed identifier into SCREAMING_SNAKE_CASE (e.g. `read_posts` -> `READ_POSTS`).
+pub fn to_screaming_snake_case(s: &str) -> String {
+    if s.chars().all(|c| !c.is_ascii_lowercase()) {
+        s.to_string()
+    } else {
+        to_snake_case(s).to_ascii_uppercase()
+    }
+}
 
 /// Returns true iff `s` is a safe ASCII Rust identifier and not a keyword or reserved internal name.
 pub fn is_valid_rust_ident(s: &str) -> bool {

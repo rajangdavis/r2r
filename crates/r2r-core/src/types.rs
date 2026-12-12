@@ -359,6 +359,33 @@ pub fn is_snake(s: &str) -> bool {
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// Matches [`is_snake`] with at most one trailing `?` (helper names like `skip_dir?`).
+pub fn is_helper_name(s: &str) -> bool {
+    match s.strip_suffix('?') {
+        Some(base) => !base.contains('?') && is_snake(base),
+        None => is_snake(s),
+    }
+}
+
+/// Map a helper name to its emitted Rust identifier (`skip_dir?` -> `skip_dir_q`).
+pub fn helper_rust_ident(name: &str) -> String {
+    match name.strip_suffix('?') {
+        Some(base) => format!("{base}_q"),
+        None => name.to_string(),
+    }
+}
+
+/// Map a Ruby local name to a safe Rust identifier (Rust keywords get a `r#`/`_rb_` prefix).
+pub fn rust_local_ident(name: &str) -> String {
+    if !is_rust_kw(name) {
+        return name.to_string();
+    }
+    match name {
+        "self" | "Self" | "super" | "crate" => format!("_rb_{name}"),
+        _ => format!("r#{name}"),
+    }
+}
+
 /// Matches `/\A[A-Z][A-Za-z0-9]*\z/`.
 pub fn is_camel(s: &str) -> bool {
     let mut bytes = s.bytes();
@@ -549,5 +576,16 @@ mod tests {
         assert_eq!(camel_to_snake("FooBar"), "foo_bar");
         assert_eq!(camel_to_snake("HTTPServer"), "http_server");
         assert_eq!(camel_to_snake("Address"), "address");
+        assert_eq!(helper_rust_ident("skip_dir?"), "skip_dir_q");
+        assert_eq!(helper_rust_ident("plain"), "plain");
+        assert!(is_helper_name("skip_dir?"));
+        assert!(is_helper_name("plain"));
+        assert!(!is_helper_name("two??"));
+        assert!(!is_helper_name("Bad?"));
+        assert_eq!(rust_local_ident("type"), "r#type");
+        assert_eq!(rust_local_ident("match"), "r#match");
+        assert_eq!(rust_local_ident("self"), "_rb_self");
+        assert_eq!(rust_local_ident("plain"), "plain");
+
     }
 }

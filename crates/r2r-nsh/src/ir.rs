@@ -293,15 +293,10 @@ impl NshIr {
     }
 }
 
-const RUST_KEYWORDS: &[&str] = &[
-    "_", "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
-    "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
-    "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true",
-    "type", "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final",
-    "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield", "gen",
-];
-
-pub fn is_rust_keyword(s: &str) -> bool { RUST_KEYWORDS.contains(&s) }
+/// Rust keywords (plus `_` and the reserved `gen`) a DSL identifier may not take.
+pub fn is_rust_keyword(s: &str) -> bool {
+    s == "_" || r2r_core::types::is_rust_kw(s) || s == "gen"
+}
 
 pub fn is_valid_ident(s: &str) -> bool {
     let mut chars = s.chars();

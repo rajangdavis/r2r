@@ -1,3 +1,5 @@
+use crate::model::{ModelQuerySpec, ModelSpec, SerializerSpec};
+use crate::schema::{MigrationFileSpec, SchemaSpec};
 use r2r_core::reflect::{Effect, ResourceBudget};
 use r2r_core::type_defs::{NewtypeSpec, TaggedEnumSpec};
 use r2r_core::types::ScalarType;
@@ -9,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub enum SqlAdapter {
     Sqlite,
     Mysql,
+    Postgres,
 }
 
 impl SqlAdapter {
@@ -16,6 +19,7 @@ impl SqlAdapter {
         match self {
             SqlAdapter::Sqlite => "sqlite",
             SqlAdapter::Mysql => "mysql",
+            SqlAdapter::Postgres => "postgres",
         }
     }
 
@@ -23,17 +27,22 @@ impl SqlAdapter {
         match s {
             "sqlite" => Some(SqlAdapter::Sqlite),
             "mysql" => Some(SqlAdapter::Mysql),
+            "postgres" => Some(SqlAdapter::Postgres),
             _ => None,
         }
     }
 }
 
-/// Database connection specification declared via `database :sqlite, ...`.
+/// Database connection specification declared via `database :sqlite, ...`, `database :mysql, ...`, or `database :postgres, ...`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatabaseSpec {
     pub adapter: SqlAdapter,
     pub path: Option<String>,
+    pub url: Option<String>,
     pub env: Option<String>,
+    pub pool: Option<u32>,
+    #[serde(default)]
+    pub existing_db: bool,
     pub line: usize,
 }
 
@@ -171,10 +180,44 @@ pub struct SqlIr {
     pub pqc_strict: bool,
     pub database: Option<DatabaseSpec>,
     pub migrations: Option<String>,
+    pub schema_path: Option<String>,
+    pub schema: Option<SchemaSpec>,
+    pub migration_files: Vec<MigrationFileSpec>,
     pub records: Vec<RecordSpec>,
+    pub models: Vec<ModelSpec>,
+    pub serializers: Vec<SerializerSpec>,
+    pub model_queries: Vec<ModelQuerySpec>,
     pub queries: Vec<QuerySpec>,
     pub executes: Vec<ExecuteSpec>,
     pub tagged_enums: Vec<TaggedEnumSpec>,
     pub newtypes: Vec<NewtypeSpec>,
     pub resource_budget: Option<ResourceBudget>,
+}
+
+impl SqlIr {
+    /// Construct an empty `SqlIr` with all optional fields defaulted.
+    pub fn empty(name: String, version: String, source: String) -> Self {
+        Self {
+            name,
+            version,
+            source,
+            pure_dsl: false,
+            fips_strict: false,
+            pqc_strict: false,
+            database: None,
+            migrations: None,
+            schema_path: None,
+            schema: None,
+            migration_files: Vec::new(),
+            records: Vec::new(),
+            models: Vec::new(),
+            serializers: Vec::new(),
+            model_queries: Vec::new(),
+            queries: Vec::new(),
+            executes: Vec::new(),
+            tagged_enums: Vec::new(),
+            newtypes: Vec::new(),
+            resource_budget: None,
+        }
+    }
 }

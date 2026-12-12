@@ -95,6 +95,13 @@ pub fn client_rs(
         })
         .collect();
 
+    let read_only_tools: std::collections::BTreeSet<String> = ir
+        .tools
+        .iter()
+        .filter(|tool| tool.annotations.read_only == Some(true))
+        .map(|tool| tool.name.clone())
+        .collect();
+
     Ok(render_client(
         &ir.name,
         part_name,
@@ -102,7 +109,9 @@ pub fn client_rs(
         &http_path,
         Some(default_addr),
         auth_env.as_deref(),
+        ir.effective_events_route(),
         &ops,
+        &read_only_tools,
     ))
 }
 
@@ -112,7 +121,18 @@ pub fn client_rs_for_contract(
     bin_name: &str,
     ops: &[ClientOpSpec],
 ) -> ClientArtifact {
-    render_client(part_name, part_name, bin_name, "/mcp", None, None, ops)
+    let no_read_only = std::collections::BTreeSet::new();
+    render_client(
+        part_name,
+        part_name,
+        bin_name,
+        "/mcp",
+        None,
+        None,
+        None,
+        ops,
+        &no_read_only,
+    )
 }
 
 /// Return the vetted Cargo dependencies required to compile an emitted MCP HTTP client.
@@ -134,6 +154,7 @@ pub fn client_deps() -> BTreeMap<String, String> {
     );
     deps.insert("http-body-util".to_string(), r#""0.1""#.to_string());
     deps.insert("bytes".to_string(), r#""1""#.to_string());
+    deps.insert("flate2".to_string(), r#""1.1""#.to_string());
     deps.insert("http".to_string(), r#""1""#.to_string());
     deps.insert("futures".to_string(), r#""0.3""#.to_string());
     deps.insert("sse-stream".to_string(), r#""0.2.4""#.to_string());
@@ -152,7 +173,9 @@ fn render_client(
     http_path: &str,
     default_addr: Option<String>,
     auth_env: Option<&str>,
+    events_route: Option<&str>,
     ops: &[ClientOpSpec],
+    read_only_tools: &std::collections::BTreeSet<String>,
 ) -> ClientArtifact {
     let default_const = match &default_addr {
         Some(addr) => format!("const DEFAULT_ADDR: &str = {};\n", rust_string_literal(addr)),
@@ -161,7 +184,7 @@ fn render_client(
     let fallback_expr = if default_addr.is_some() {
         "Some(DEFAULT_ADDR)"
     } else {
-        "None"
+        "None::<&'static str>"
     };
     let auth_const = match auth_env {
         Some(var) => format!("const AUTH_VAR: &str = {};\n", rust_string_literal(var)),
@@ -180,6 +203,24 @@ fn render_client(
         r#"    let config = StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}{HTTP_PATH}"));"#.to_string()
     };
 
+    let events_route_lit = match events_route {
+        Some(route) => format!("Some({})", rust_string_literal(route)),
+        None => "None".to_string(),
+    };
+    let sse_auth = if auth_env.is_some() {
+        [
+            "fn sse_auth_token() -> Result<Option<String>, String> {",
+            "    match std::env::var(AUTH_VAR) {",
+            "        Ok(value) if !value.is_empty() => Ok(Some(value)),",
+            r#"        _ => Err(format!("missing {AUTH_VAR}")),"#,
+            "    }",
+            "}",
+        ]
+        .join("\n")
+    } else {
+        "fn sse_auth_token() -> Result<Option<String>, String> { Ok(None) }".to_string()
+    };
+
     let flag_name = format!("{}-addr", part_name.replace('_', "-"));
     let addr_var = format!("{}_ADDR", part_name.to_ascii_uppercase());
     let addr_fn = CLIENT_ADDR_TEMPLATE
@@ -195,11 +236,14 @@ fn render_client(
         .replace("__NAME__", &rust_string_literal(server_name))
         .replace("__BIN__", &rust_string_literal(bin_name))
         .replace("__ADDR_VAR__", &rust_string_literal(&addr_var))
+        .replace("__PART_NAME__", &rust_string_literal(part_name))
+        .replace("__EVENTS_ROUTE__", &events_route_lit)
+        .replace("__SSE_AUTH__", &sse_auth)
         .replace("__HTTP_PATH__", &rust_string_literal(http_path));
 
     for op in ops {
         source.push('\n');
-        render_client_op(&mut source, op);
+        render_client_op(&mut source, op, read_only_tools.contains(&op.name));
     }
 
     ClientArtifact {
@@ -209,7 +253,7 @@ fn render_client(
     }
 }
 
-fn render_client_op(out: &mut String, op: &ClientOpSpec) {
+fn render_client_op(out: &mut String, op: &ClientOpSpec, read_only: bool) {
     let sig_params: Vec<String> = op
         .params
         .iter()
@@ -240,7 +284,11 @@ fn render_client_op(out: &mut String, op: &ClientOpSpec) {
             );
         }
     }
-    let _ = writeln!(out, "    call({}, args).await", rust_string_literal(&op.name));
+    let _ = writeln!(
+        out,
+        "    call({}, args, {read_only}).await",
+        rust_string_literal(&op.name)
+    );
     let _ = writeln!(out, "}}");
 }
 

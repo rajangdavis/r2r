@@ -1888,8 +1888,175 @@ end
     assert_eq!(seen[0].1[0].consumer, "app");
     assert_eq!(seen[0].1[0].provider, "language");
     assert_eq!(seen[0].1[0].over, r2r_compose::Transport::Lsp);
+    assert_eq!(seen[0].1[0].provider_command, vec!["r2r".to_string(), "lsp".to_string()]);
     assert!(!files.contains_key("src/language.rs"), "program part must not emit a Rust module");
     assert!(!files.contains_key("src/language/client.rs"), "LSP link must not emit an MCP client");
 }
 
+#[test]
+fn lsp_link_populates_provider_command_from_program_part() {
+    let dir = TempDir::new("compose_lsp_provider_cmd");
+    dir.write(
+        "editor.rbst",
+        r#"
+ui "editor_ui", crate: :gpui do
+  window :main do
+  end
+end
+"#,
+    );
+    let compose_src = r#"
+compose :editor_workspace do
+  part :language, external: true, command: "rust-analyzer --stdio"
+  part :editor, dsl: :ui, crate: :gpui
+  output :binary do
+    entry :editor
+    connect :editor, to: :language, over: :lsp
+  end
+end
+"#;
+    let p = dir.path_str("compose.rb");
+    let (_ir, an) = compile(&p, compose_src).expect("compile compose with :lsp link");
+    assert_eq!(an.links.len(), 1);
+    let link = &an.links[0];
+    assert_eq!(link.consumer, "editor");
+    assert_eq!(link.provider, "language");
+    assert_eq!(link.over, r2r_compose::Transport::Lsp);
+    assert_eq!(
+        link.provider_command,
+        vec!["rust-analyzer".to_string(), "--stdio".to_string()]
+    );
+}
 
+
+#[test]
+fn mcp_events_route_propagates_to_analyzed_link() {
+    let dir = TempDir::new("events_route_link");
+    dir.write(
+        "daemon.rbst",
+        r#"
+mcp "daemon", version: "0.1.0" do
+  setting :port, env: "EV_PORT", type: :i64, default: 7420
+  params :PingParams do
+    field :msg, :string
+  end
+  tool :ping, params: :PingParams do
+  end
+  transport :http, port: setting(:port), events_route: "/events", events_handler: "sse_mod::events"
+end
+"#,
+    );
+    let with_route = r#"
+compose :events_workspace do
+  shape :ping_req do
+    field :msg, :string
+  end
+
+  part :daemon, dsl: :mcp
+  part :client, dsl: :cli
+
+  output :binary do
+    serve :daemon
+    entry :client
+    connect :client, to: :daemon, over: :mcp do
+      operation :ping, takes: :ping_req
+    end
+  end
+end
+"#;
+    let path = dir.path_str("compose.rbst");
+    let (_ir, analyzed) = compile(&path, with_route).expect("events_route compose ok");
+    assert_eq!(analyzed.links.len(), 1);
+    assert_eq!(
+        analyzed.links[0].events_route.as_deref(),
+        Some("/events"),
+        "events_route must propagate to the :mcp link"
+    );
+
+    dir.write(
+        "plain.rbst",
+        r#"
+mcp "plain", version: "0.1.0" do
+  setting :port, env: "PLAIN_PORT", type: :i64, default: 7421
+  params :PingParams do
+    field :msg, :string
+  end
+  tool :ping, params: :PingParams do
+  end
+  transport :http, port: setting(:port)
+end
+"#,
+    );
+    let without_route = r#"
+compose :plain_workspace do
+  shape :ping_req do
+    field :msg, :string
+  end
+
+  part :plain, dsl: :mcp
+  part :client, dsl: :cli
+
+  output :binary do
+    serve :plain
+    entry :client
+    connect :client, to: :plain, over: :mcp do
+      operation :ping, takes: :ping_req
+    end
+  end
+end
+"#;
+    let (_ir, plain) = compile(&path, without_route).expect("plain compose ok");
+    assert_eq!(plain.links.len(), 1);
+    assert_eq!(
+        plain.links[0].events_route, None,
+        "omitted events_route must yield None on the link"
+    );
+}
+
+
+
+#[test]
+fn mcp_declarative_event_stream_propagates_to_analyzed_link() {
+    let dir = TempDir::new("decl_event_stream_link");
+    dir.write(
+        "daemon.rbst",
+        r#"
+mcp "daemon", version: "0.1.0" do
+  setting :port, env: "EV_PORT", type: :i64, default: 7422
+  params :PingParams do
+    field :msg, :string
+  end
+  tool :ping, params: :PingParams do
+  end
+  transport :http, port: setting(:port)
+  event_stream "/events", ring: 512, keepalive_secs: 15
+end
+"#,
+    );
+    let spec = r#"
+compose :decl_events_workspace do
+  shape :ping_req do
+    field :msg, :string
+  end
+
+  part :daemon, dsl: :mcp
+  part :client, dsl: :cli
+
+  output :binary do
+    serve :daemon
+    entry :client
+    connect :client, to: :daemon, over: :mcp do
+      operation :ping, takes: :ping_req
+    end
+  end
+end
+"#;
+    let path = dir.path_str("compose.rbst");
+    let (_ir, analyzed) = compile(&path, spec).expect("declarative event_stream compose ok");
+    assert_eq!(analyzed.links.len(), 1);
+    assert_eq!(
+        analyzed.links[0].events_route.as_deref(),
+        Some("/events"),
+        "declarative event_stream must propagate to AnalyzedLink.events_route"
+    );
+}

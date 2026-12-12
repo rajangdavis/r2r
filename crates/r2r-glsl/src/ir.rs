@@ -117,7 +117,51 @@ pub struct FnSpec {
     pub line: usize,
 }
 
-/// Fully type-checked, safety-linted shader IR consumed by GLSL, WGSL, and manifest emitters.
+/// Access mode for a compute storage buffer (`SSBO`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageAccess {
+    Read,
+    ReadWrite,
+}
+
+impl StorageAccess {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StorageAccess::Read => "read",
+            StorageAccess::ReadWrite => "read_write",
+        }
+    }
+}
+
+/// Storage buffer (`SSBO`) declaration for a compute shader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageSpec {
+    pub name: String,
+    pub ty: GlslType,
+    pub access: StorageAccess,
+    pub group: u32,
+    pub binding: u32,
+    pub line: usize,
+}
+
+/// Workgroup-shared variable (`var<workgroup>` / `threadgroup`) declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkgroupSpec {
+    pub name: String,
+    pub ty: GlslType,
+    pub line: usize,
+}
+
+/// Compute shader stage specification (`@compute @workgroup_size(x, y, z)`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComputeSpec {
+    pub workgroup_size: [u32; 3],
+    pub body: Vec<Stmt>,
+    pub line: usize,
+}
+
+/// Fully type-checked, safety-linted shader IR consumed by GLSL, WGSL, MSL, and manifest emitters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShaderIr {
     pub name: String,
@@ -130,6 +174,8 @@ pub struct ShaderIr {
     pub precision: Precision,
     pub targets: Vec<Target>,
     pub uniforms: Vec<UniformSpec>,
+    pub storages: Vec<StorageSpec>,
+    pub workgroups: Vec<WorkgroupSpec>,
     pub consts: Vec<ConstSpec>,
     pub varyings: Vec<VaryingSpec>,
     pub structs: Vec<StructSpec>,
@@ -138,6 +184,7 @@ pub struct ShaderIr {
     pub vertex_line: usize,
     pub fragment_body: Option<Vec<Stmt>>,
     pub fragment_line: usize,
+    pub compute: Option<ComputeSpec>,
     pub default_vertex: bool,
     pub uses_safe_pow: bool,
     pub uses_safe_atan: bool,
@@ -149,6 +196,10 @@ impl ShaderIr {
             .iter()
             .map(|s| (s.name.clone(), s.clone()))
             .collect()
+    }
+
+    pub fn is_compute(&self) -> bool {
+        self.compute.is_some()
     }
 }
 
@@ -334,6 +385,8 @@ pub enum VarKind {
     Varying,
     Const,
     Builtin,
+    Storage,
+    Workgroup,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

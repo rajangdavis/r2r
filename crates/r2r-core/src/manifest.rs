@@ -5,6 +5,7 @@ use crate::fips::{sha256_hex, CargoLockGraph, FipsCryptoAudit};
 use crate::invariants::CompilePolicy;
 use crate::pqc::cargo_audit::audit_pqc_packages;
 use crate::pqc::{sha384_hex, PqcCryptoAudit};
+use crate::provenance::{format_manifest_provenance_receipt, format_manifest_provenance_text, CausalProvenance};
 use crate::reflect::{Effect, ReflectCrate, ResourceBudget};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,14 +24,7 @@ pub struct ManifestPolicy {
     pub forbid_vacuous_laws: bool,
 }
 
-/// Summary witness over all verification laws declared in the compilation unit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LawsWitness {
-    pub total_laws: usize,
-    pub property_laws: usize,
-    pub total_cases: u64,
-    pub non_vacuous: bool,
-}
+pub use r2r_laws::{AnnealLedger, KaniLedger, LawsWitness, PccLedger, Tier0Ledger};
 
 /// Integrity digest for a single emitted build artifact (v1 `sha256` plus
 /// algorithm-tagged multi-digests for long-term crypto-agility).
@@ -70,6 +64,14 @@ pub struct BuildManifest {
     pub crypto_symbols: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_budget: Option<ResourceBudget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ir_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ir_sha384: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<CausalProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcc_ledger: Option<PccLedger>,
     pub artifacts: Vec<ArtifactDigest>,
 }
 
@@ -158,8 +160,18 @@ impl BuildManifest {
             unit_effects: summarize_unit_effects(refl),
             crypto_symbols: crypto_capability_symbols(refl),
             resource_budget: refl.resource_budget.clone(),
+            ir_sha256: unit.ir_sha256.clone(),
+            ir_sha384: unit.ir_sha384.clone(),
+            provenance: unit.provenance.clone(),
+            pcc_ledger: None,
             artifacts,
         }
+    }
+
+    /// Attaches a Proof-Carrying Code ledger, rendering it in text and HTML receipts.
+    pub fn with_pcc_ledger(mut self, ledger: PccLedger) -> Self {
+        self.pcc_ledger = Some(ledger);
+        self
     }
 
     /// Serializes the manifest as deterministic pretty-printed JSON with a trailing newline.
@@ -172,90 +184,33 @@ impl BuildManifest {
     /// Renders a concise human-readable summary of the proof-carrying build manifest.
     pub fn format_text(&self) -> String {
         let mut out = String::new();
-        let unit = if self.unit_name.is_empty() {
-            "<unnamed>"
-        } else {
-            &self.unit_name
-        };
-        let ver = if self.unit_version.is_empty() {
-            "-"
-        } else {
-            &self.unit_version
-        };
-        let _ = writeln!(
-            out,
-            "unit: {unit} (version: {ver}) [compiler: {}, domain: {}, root: {}]",
-            self.compiler, self.domain, self.root_keyword
-        );
+        let unit = if self.unit_name.is_empty() { "<unnamed>" } else { &self.unit_name };
+        let ver = if self.unit_version.is_empty() { "-" } else { &self.unit_version };
+        let _ = writeln!(out, "unit: {unit} (version: {ver}) [compiler: {}, domain: {}, root: {}]", self.compiler, self.domain, self.root_keyword);
         let _ = writeln!(out, "source: {}", self.source);
-        let _ = writeln!(
-            out,
-            "manifest: v{} (r2r {})",
-            self.manifest_version, self.r2r_version
-        );
+        let _ = writeln!(out, "manifest: v{} (r2r {})", self.manifest_version, self.r2r_version);
         let _ = writeln!(out, "schema_fp: {}", self.schema_fp);
-        let _ = writeln!(
-            out,
-            "policy: pure_dsl={}, fips_strict={}, pqc_strict={}, forbid_vacuous_laws={}",
-            self.policy.pure_dsl,
-            self.policy.fips_strict,
-            self.policy.pqc_strict,
-            self.policy.forbid_vacuous_laws
-        );
-        let inv = if self.invariants_passed.is_empty() {
-            "none".to_string()
-        } else {
-            self.invariants_passed.join(", ")
-        };
+        let _ = writeln!(out, "policy: pure_dsl={}, fips_strict={}, pqc_strict={}, forbid_vacuous_laws={}", self.policy.pure_dsl, self.policy.fips_strict, self.policy.pqc_strict, self.policy.forbid_vacuous_laws);
+        let inv = if self.invariants_passed.is_empty() { "none".to_string() } else { self.invariants_passed.join(", ") };
         let _ = writeln!(out, "invariants_passed: {inv}");
-        let _ = writeln!(
-            out,
-            "laws_witness: {} total, {} property, {} cases, non_vacuous={}",
-            self.laws_witness.total_laws,
-            self.laws_witness.property_laws,
-            self.laws_witness.total_cases,
-            self.laws_witness.non_vacuous
-        );
+        let _ = writeln!(out, "laws_witness: {} total, {} property, {} cases, non_vacuous={}", self.laws_witness.total_laws, self.laws_witness.property_laws, self.laws_witness.total_cases, self.laws_witness.non_vacuous);
         if let Some(audit) = &self.lockfile_audit {
-            let providers = if audit.approved_providers.is_empty() {
-                "none".to_string()
-            } else {
-                audit.approved_providers.join(", ")
-            };
-            let _ = writeln!(
-                out,
-                "lockfile_audit: passed={}, packages_scanned={}, approved_providers=[{providers}], violations={}",
-                audit.passed,
-                audit.packages_scanned,
-                audit.violations.len()
-            );
+            let providers = if audit.approved_providers.is_empty() { "none".to_string() } else { audit.approved_providers.join(", ") };
+            let _ = writeln!(out, "lockfile_audit: passed={}, packages_scanned={}, approved_providers=[{providers}], violations={}", audit.passed, audit.packages_scanned, audit.violations.len());
         } else {
             let _ = writeln!(out, "lockfile_audit: none (lockfile_present=false)");
         }
         if let Some(pqc_audit) = &self.pqc_lockfile_audit {
-            let providers = if pqc_audit.approved_providers.is_empty() {
-                "none".to_string()
-            } else {
-                pqc_audit.approved_providers.join(", ")
-            };
-            let _ = writeln!(
-                out,
-                "pqc_lockfile_audit: passed={}, packages_scanned={}, approved_providers=[{providers}], violations={}",
-                pqc_audit.passed,
-                pqc_audit.packages_scanned,
-                pqc_audit.violations.len()
-            );
+            let providers = if pqc_audit.approved_providers.is_empty() { "none".to_string() } else { pqc_audit.approved_providers.join(", ") };
+            let _ = writeln!(out, "pqc_lockfile_audit: passed={}, packages_scanned={}, approved_providers=[{providers}], violations={}", pqc_audit.passed, pqc_audit.packages_scanned, pqc_audit.violations.len());
         }
         if let Some(budget) = &self.resource_budget {
             let _ = writeln!(out, "budget: {}", budget.format_summary());
         }
+        format_manifest_provenance_text(self.ir_sha256.as_deref(), self.ir_sha384.as_deref(), self.provenance.as_ref(), &mut out);
         let _ = writeln!(out, "artifacts ({}):", self.artifacts.len());
         for art in &self.artifacts {
-            let _ = writeln!(
-                out,
-                "  - {} ({} bytes, sha256={})",
-                art.path, art.bytes, art.sha256
-            );
+            let _ = writeln!(out, "  - {} ({} bytes, sha256={})", art.path, art.bytes, art.sha256);
         }
         out
     }
@@ -302,11 +257,12 @@ impl BuildManifest {
         let escapes = if self.policy.pure_dsl { "0" } else { "unrestricted" };
         let _ = writeln!(
             out,
-            "Guarantees: network: {}, filesystem_io: {}, db_write: {}, crypto: {}, unvetted_rust_escapes: {escapes}",
+            "Guarantees: network: {}, filesystem_io: {}, db_write: {}, crypto: {}, proc: {}, unvetted_rust_escapes: {escapes}",
             flag(effs.contains(&Effect::Net)),
             flag(effs.contains(&Effect::Io)),
             flag(effs.contains(&Effect::DbWrite)),
-            flag(effs.contains(&Effect::Crypto))
+            flag(effs.contains(&Effect::Crypto)),
+            flag(effs.contains(&Effect::Proc))
         );
         let passes = if self.invariants_passed.is_empty() {
             "none".to_string()
@@ -345,6 +301,10 @@ impl BuildManifest {
         }
         if let Some(budget) = &self.resource_budget {
             let _ = writeln!(out, "Budget: {}", budget.format_summary());
+        }
+        format_manifest_provenance_receipt(self.ir_sha256.as_deref(), self.ir_sha384.as_deref(), self.provenance.as_ref(), &mut out);
+        if let Some(ledger) = &self.pcc_ledger {
+            out.push_str(&ledger.format_text());
         }
         let _ = writeln!(out, "Artifacts ({}):", self.artifacts.len());
         for art in &self.artifacts {
@@ -490,12 +450,7 @@ mod tests {
 
         let profile = Profiler::new("demo.rbst", 128).finish("r2r-clap", files.len(), 4);
 
-        CompiledUnit {
-            reflection,
-            files,
-            binary_files: BTreeMap::new(),
-            profile,
-        }
+        CompiledUnit { reflection, files, binary_files: BTreeMap::new(), profile, ir_sha256: None, ir_sha384: None, provenance: None }
     }
 
     #[test]

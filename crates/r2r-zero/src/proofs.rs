@@ -130,14 +130,17 @@ mod tests {
     };
 
     #[test]
-    fn test_effect_mask_exhaustive_all_1024_states() {
+    fn test_effect_mask_exhaustive_all_2048_states() {
         let limit: u16 = 1 << EFFECT_COUNT;
-        assert_eq!(limit, 1024);
+        assert_eq!(limit, 2048);
+        assert_eq!(EffectMask::PROC.bits(), 1 << 10);
+        assert!(EffectMask::PROC.has_side_effect());
+        assert!(EffectMask::PROC.is_impure_for_law());
 
         for a_bits in 0..limit {
             let a = EffectMask::from_bits_truncate(a_bits);
             assert_eq!(a.bits(), a_bits);
-            assert_eq!(EffectMask::from_bits_truncate(a_bits | 0xFC00), a);
+            assert_eq!(EffectMask::from_bits_truncate(a_bits | 0xF800), a);
             assert_eq!(a.is_pure(), a_bits == 0);
             assert_eq!(a.count(), a_bits.count_ones());
             assert_eq!(a.union(EffectMask::EMPTY), a);

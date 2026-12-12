@@ -123,12 +123,14 @@ fn sample_connected_modules() -> Vec<ConnectedModule> {
             module_name: "Backend".to_string(),
             client_mod: "backend_client".to_string(),
             ops: backend_ops,
+            has_events: false,
         },
         ConnectedModule {
             provider: "worker".to_string(),
             module_name: "Worker".to_string(),
             client_mod: "worker_client".to_string(),
             ops: worker_ops,
+            has_events: false,
         },
     ]
 }
@@ -598,4 +600,165 @@ end
 "#;
     let err = compile_with_connected("bad_sent.rbst", bad_sent, &connected).unwrap_err();
     assert_eq!(err.diagnostics[0].code.as_deref(), Some("E-TUI-LAW"));
+}
+
+fn event_connected_modules() -> Vec<ConnectedModule> {
+    let mut daemon_ops = BTreeMap::new();
+    daemon_ops.insert(
+        "status".to_string(),
+        ConnectedOp {
+            name: "status".to_string(),
+            operation: "status".to_string(),
+            params: vec![],
+            client_mod: "daemon_client".to_string(),
+        },
+    );
+    vec![
+        ConnectedModule {
+            provider: "daemon".to_string(),
+            module_name: "Daemon".to_string(),
+            client_mod: "daemon_client".to_string(),
+            ops: daemon_ops,
+            has_events: true,
+        },
+        ConnectedModule {
+            provider: "backend".to_string(),
+            module_name: "Backend".to_string(),
+            client_mod: "backend_client".to_string(),
+            ops: BTreeMap::new(),
+            has_events: false,
+        },
+    ]
+}
+
+const EVENT_APP: &str = r##"tui "events_tui", backend: :crossterm do
+  state do
+    field :log, :string, default: ""
+    field :last, :string, default: ""
+  end
+
+  action :on_any, source: :string, kind: :string, data: :string do
+    @log = "#{source}:#{kind}:#{data}"
+  end
+
+  action :on_daemon, kind: :string, data: :string do
+    @last = "#{kind}:#{data}"
+  end
+
+  on_event call: :on_any
+  on_event from: :daemon, call: :on_daemon
+
+  view :Main do
+    text "#{@log} #{@last}"
+  end
+end
+"##;
+
+#[test]
+fn on_event_subscriptions_emit_stream_runtime_and_diagnostics() {
+    let connected = event_connected_modules();
+    let ir = compile_with_connected("events_tui.rbst", EVENT_APP, &connected).expect("on_event app compiles");
+    assert_eq!(ir.event_subs.len(), 2);
+    assert_eq!(ir.event_subs[0].provider, None);
+    assert_eq!(ir.event_subs[0].action, "on_any");
+    assert_eq!(ir.event_subs[1].provider.as_deref(), Some("daemon"));
+    assert_eq!(ir.event_subs[1].action, "on_daemon");
+
+    let part = emit::part_files(&ir);
+    assert_eq!(
+        part.deps.get("tokio").map(String::as_str),
+        Some(r#"{ version = "1", features = ["rt-multi-thread", "sync"] }"#)
+    );
+    for needle in [
+        "pub fn apply_stream_event(&mut self, source: String, kind: String, data: String)",
+        "self.on_any(source.clone(), kind.clone(), data.clone());",
+        "if source == \"daemon\" {",
+        "self.on_daemon(kind.clone(), data.clone());",
+        "let (sse_tx, mut sse_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String, String)>();",
+        "crate::daemon_client::subscribe_events(tx).await;",
+        "while let Ok((source, kind, data)) = sse_rx.try_recv() {",
+        "state.apply_stream_event(source, kind, data);",
+        "remaining.min(std::time::Duration::from_millis(25))",
+    ] {
+        assert!(part.mod_rs.contains(needle), "composed mod_rs missing:\n  {needle}");
+    }
+    assert!(!part.mod_rs.contains("crate::backend_client::subscribe_events"));
+
+    // Standalone builds never reference a composed client module.
+    let standalone = emit::files(&ir);
+    let lib = &standalone["src/lib.rs"];
+    assert!(lib.contains("pub fn apply_stream_event"));
+    assert!(!lib.contains("subscribe_events"));
+
+    let no_events = r#"
+tui "no_events" do
+  state do
+    field :last, :string, default: ""
+  end
+
+  action :on_daemon, kind: :string, data: :string do
+    @last = kind
+  end
+
+  on_event from: :Backend, call: :on_daemon
+
+  view :Main do
+    text @last
+  end
+end
+"#;
+    let err = compile_with_connected("no_events.rbst", no_events, &connected).unwrap_err();
+    assert_eq!(err.diagnostics[0].code.as_deref(), Some("E-TUI-EVENT"));
+    assert!(err.diagnostics[0].message.contains("events_route:"), "{:?}", err.diagnostics[0].message);
+
+    let unknown = no_events.replace(":Backend", ":Nope");
+    let err = compile_with_connected("unknown.rbst", &unknown, &connected).unwrap_err();
+    assert_eq!(err.diagnostics[0].code.as_deref(), Some("E-TUI-EVENT"));
+
+    let bad_arity = no_events
+        .replace("from: :Backend", "from: :Daemon")
+        .replace("kind: :string, data: :string", "kind: :string");
+    let err = compile_with_connected("bad_arity.rbst", &bad_arity, &connected).unwrap_err();
+    assert_eq!(err.diagnostics[0].code.as_deref(), Some("E-TUI-EVENT"));
+
+    let all_arity = EVENT_APP
+        .replace("on_event call: :on_any\n", "")
+        .replace("on_event from: :daemon, call: :on_daemon", "on_event call: :on_daemon");
+    let err = compile_with_connected("all_arity.rbst", &all_arity, &connected).unwrap_err();
+    assert_eq!(err.diagnostics[0].code.as_deref(), Some("E-TUI-EVENT"));
+}
+
+#[test]
+fn on_event_rejects_malformed_subscriptions() {
+    let base = |decl: &str| {
+        format!(
+            r#"
+tui "event_parse" do
+  state do
+    field :log, :string, default: ""
+  end
+
+  action :on_any, source: :string, kind: :string, data: :string do
+    @log = source
+  end
+
+  {decl}
+
+  view :Main do
+    text @log
+  end
+end
+"#
+        )
+    };
+    for decl in [
+        "on_event :on_any",
+        "on_event call: :on_any do\n  end",
+        "on_event from: :Daemon",
+        "on_event call: :on_any, bogus: 1",
+    ] {
+        let src = base(decl);
+        let err = compile("event_parse.rbst", &src).unwrap_err();
+        assert_eq!(err.diagnostics[0].code.as_deref(), Some("E-TUI-EVENT"), "decl={decl}");
+    }
 }

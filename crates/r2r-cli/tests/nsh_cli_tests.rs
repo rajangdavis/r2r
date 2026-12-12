@@ -109,7 +109,7 @@ fn doctor_and_packs_register_r2r_nsh() {
         let engine = d["engine"].as_str().expect("engine").to_string();
         engines.insert(gem, engine);
     }
-    assert_eq!(engines.len(), 13, "engines={engines:?}");
+    assert_eq!(engines.len(), 15, "engines={engines:?}");
     assert_eq!(
         engines.get("r2r-nsh").map(String::as_str),
         Some("native"),

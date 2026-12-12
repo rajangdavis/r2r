@@ -19,7 +19,7 @@ r2r/
 ├── crates/
 │   ├── r2r-core/            # Shared Prism parser, typed body compiler, invariants & LSP core
 │   ├── r2r-ir/              # Shared compiler IR & typed body representations
-│   ├── r2r-cli/             # Native `r2r` CLI binary, scaffolding, doctor, check, build & LSP
+│   ├── r2r-cli/             # Native `r2r` CLI & zero-Ruby `r2r-repo` tooling (`repo_tools.rbst`)
 │   ├── r2r-axum/            # Web applications & HTTP services (Axum)
 │   ├── r2r-hyper/           # Low-level HTTP/1 & HTTP/2 server primitives
 │   ├── r2r-tower/           # Composable middleware & service layers
@@ -34,16 +34,13 @@ r2r/
 │   ├── r2r-nsh/             # Native scene & window host integration
 │   ├── r2r-audio/           # Real-time audio graphs & streams
 │   ├── r2r-dsp/             # Deterministic digital signal processing
+│   ├── r2r-slm/             # Small language model inference & quantization
 │   ├── r2r-midir/           # MIDI I/O & musical controller routing
 │   ├── r2r-fframes/         # Programmatic video & motion-graphics rendering
 │   ├── r2r-zero/            # `#![no_std]` zero-allocation runtime primitives
 │   ├── r2r-zero-dsl/        # `#![no_std]` state machines & verified core DSL
 │   ├── r2r-jiff/            # Timezones, business calendars & temporal calculations
 │   └── r2r-compose/         # Multi-dialect composition & typed cross-boundary contracts
-├── bin/
-│   ├── r2r                  # Native binary launcher helper
-│   ├── assemble_monorepo    # Public-scrub & repository hygiene gate
-│   └── check_loc            # Source LOC soft-split & ratchet verifier
 ├── packaging/               # Homebrew Formula & AUR PKGBUILD templates
 ├── Dockerfile               # Zero-Ruby native Rust toolchain image
 └── Dockerfile.fips          # Opt-in D10 FIPS 140-3 + CNSA 2.0 hardened distroless image
@@ -56,7 +53,7 @@ The workspace ships **23 pure native Rust crates** across **8 canonical domains*
 | Domain | Crates | Focus |
 | --- | --- | --- |
 | `web` | `r2r-axum`, `r2r-hyper`, `r2r-tower`, `r2r-sql`, `r2r-html`, `r2r-jobs` | Web apps, HTTP services, middleware, SQL, HTML templates & background jobs |
-| `ai` | `r2r-rmcp` | Model Context Protocol (MCP) servers & tools |
+| `ai` | `r2r-rmcp`, `r2r-slm` | Model Context Protocol (MCP) servers, tools & small language model inference |
 | `terminal` | `r2r-clap`, `r2r-ratatui` | Native CLIs & terminal user interfaces (TUIs) |
 | `gpu` | `r2r-glsl`, `r2r-gpui`, `r2r-nsh` | Shaders (GLSL / WGSL / SkSL), GPU desktop UIs & native host surfaces |
 | `audio` | `r2r-audio`, `r2r-dsp`, `r2r-midir` | Real-time audio graphs, DSP kernels & MIDI routing |

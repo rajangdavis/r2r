@@ -1,5 +1,5 @@
 use r2r_compose::{AnalyzedLink, ContractType, PartArtifact, PartKind, PartSpec, Transport};
-use r2r_core::emit_rust::{rewrite_crate_root_imports, strip_inner_crate_attrs};
+use r2r_core::emit_rust::{rewrite_crate_root_imports, rewrite_crate_to_self, strip_inner_crate_attrs};
 use r2r_core::{CompileError, Domain, Profiler, ReflectionTable};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -120,11 +120,18 @@ pub(super) fn links_to_connected_modules(
                 });
             }
             Transport::Lsp => {
-                if let Some(PartKind::Program { command }) = parts
-                    .iter()
-                    .find(|p| p.name == link.provider)
-                    .map(|p| &p.kind)
-                {
+                let command = if !link.provider_command.is_empty() {
+                    Some(&link.provider_command)
+                } else {
+                    parts
+                        .iter()
+                        .find(|p| p.name == link.provider)
+                        .and_then(|p| match &p.kind {
+                            PartKind::Program { command } => Some(command),
+                            _ => None,
+                        })
+                };
+                if let Some(command) = command {
                     out.push(r2r_gpui::ConnectedModule {
                         provider: link.provider.clone(),
                         module_name: r2r_compose::to_pascal_case(&link.provider),
@@ -230,7 +237,7 @@ fn mount_sibling_audio_parts(
         let local_mod_refs: Vec<&str> = local_mods.iter().map(String::as_str).collect();
 
         let adapted = strip_inner_crate_attrs(&emitted[primary_key]);
-        let module_rs = super::rewrite_crate_to_self(&adapted, &local_mod_refs);
+        let module_rs = rewrite_crate_to_self(&adapted, &local_mod_refs);
         files.insert(format!("src/{part_name}.rs"), module_rs);
 
         for (sub_rel, body) in raw_extra {

@@ -1,6 +1,8 @@
 use crate::ir::{
-    HtmlIr, HtmlOptions, LayoutChoice, LayoutSpec, LocalSpec, PartialSpec, TemplateNode, ViewSpec,
+    HtmlIr, HtmlOptions, LayoutChoice, LayoutSpec, LocalSpec, LocaleCatalog, PartialSpec,
+    TemplateNode, ViewSpec,
 };
+use crate::locales::{is_valid_locale_code, load_locales_from_dir, validate_locales};
 use crate::template::{
     collect_for_list_vars, collect_partial_calls, collect_referenced_var_lines,
     collect_referenced_vars, contains_yield, parse_template,
@@ -14,9 +16,10 @@ use r2r_core::type_def_reader::{
 };
 use r2r_core::types::{is_rust_kw, is_semver, is_snake, HelperType, Type};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
-const TOP_LEVEL_CMDS: &[&str] = &["set", "layout", "partial", "view", "enum", "newtype", "budget"];
-const SET_KEYS: &[&str] = &["views", "layout", "rust", "fips", "pqc"];
+const TOP_LEVEL_CMDS: &[&str] = &["set", "default_locale", "layout", "partial", "view", "enum", "newtype", "budget"];
+const SET_KEYS: &[&str] = &["views", "layout", "locales", "default_locale", "rust", "fips", "pqc"];
 
 fn err_loc(path: &str, source: &str, loc: &ruby_prism::Location<'_>, code: &str, msg: impl Into<String>) -> CompileError {
     let (s, e) = loc_byte_range(source, loc);
@@ -111,6 +114,18 @@ fn parse_set_call(path: &str, source: &str, dsl: &DslCall<'_>, options: &mut Htm
                 return Err(err_loc(path, source, &val.location(), "E-HTML-SET", "`set :views` expects a non-empty directory path string"));
             };
             options.views_dir = Some(dir);
+        }
+        "locales" => {
+            let Some(dir) = as_string(val).filter(|s| !s.is_empty()) else {
+                return Err(err_loc(path, source, &val.location(), "E-HTML-SET", "`set :locales` expects a non-empty directory path string"));
+            };
+            options.locales_dir = Some(dir);
+        }
+        "default_locale" => {
+            let Some(loc) = as_symbol_or_string(val).filter(|s| is_valid_locale_code(s)) else {
+                return Err(err_loc(path, source, &val.location(), "E-HTML-SET", "`set :default_locale` expects a locale code symbol or string (e.g. `:en`)"));
+            };
+            options.default_locale = Some(loc);
         }
         "layout" => {
             if as_bool(val) == Some(false) {
@@ -256,6 +271,7 @@ fn validate_ir(ir: &mut HtmlIr, path: &str) -> Result<(), CompileError> {
         }
         check_locals(path, "view", &view.name, view.line, &req, &view.locals)?;
     }
+    validate_locales(path, ir)?;
     Ok(())
 }
 
@@ -304,6 +320,7 @@ pub fn read_html(path: &str, source: &str) -> Result<HtmlIr, CompileError> {
         tagged_enums: Vec::new(),
         newtypes: Vec::new(),
         resource_budget: None,
+        locales: LocaleCatalog::default(),
     };
     let mut seen_layouts = BTreeSet::new();
     let mut seen_partials = BTreeSet::new();
@@ -345,6 +362,15 @@ pub fn read_html(path: &str, source: &str) -> Result<HtmlIr, CompileError> {
                     let line = parsed.span(&dsl.loc).line;
                     match dsl.name.as_str() {
                         "set" => parse_set_call(path, source, &dsl, &mut ir.options)?,
+                        "default_locale" => {
+                            if dsl.block.is_some() || !dsl.kw.is_empty() || dsl.pos.len() != 1 {
+                                return Err(err_loc(path, source, &dsl.loc, "E-HTML-SET", "`default_locale` expects a single locale code symbol or string"));
+                            }
+                            let Some(loc) = as_symbol_or_string(&dsl.pos[0]).filter(|s| is_valid_locale_code(s)) else {
+                                return Err(err_loc(path, source, &dsl.pos[0].location(), "E-HTML-SET", "`default_locale` expects a valid locale code such as `:en` or `\"pt-BR\"`"));
+                            };
+                            ir.options.default_locale = Some(loc);
+                        }
                         "layout" => {
                             if dsl.block.is_some() || dsl.pos.len() != 1 {
                                 return Err(err_loc(path, source, &dsl.loc, "E-HTML-LAYOUT", "`layout` expects `layout :name, template: ...`"));
@@ -441,6 +467,13 @@ pub fn read_html(path: &str, source: &str) -> Result<HtmlIr, CompileError> {
         }
     }
 
+    if let Some(locales_dir) = ir.options.locales_dir.clone() {
+        let base_dir = Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        ir.locales = load_locales_from_dir(base_dir, &locales_dir, ir.options.default_locale.as_deref())?;
+    }
     validate_ir(&mut ir, path)?;
     Ok(ir)
 }

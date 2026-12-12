@@ -1,12 +1,16 @@
 mod bitwise;
 mod builtins;
+mod compute;
 mod const_eval;
 mod decls;
 mod expr;
 mod sksl;
 mod stmts;
 
-use crate::ir::{ShaderIr, StructSpec, UniformSpec, VarKind, VaryingSpec};
+use crate::ir::{
+    ComputeSpec, ShaderIr, StorageAccess, StorageSpec, StructSpec, UniformSpec, VarKind,
+    VaryingSpec, WorkgroupSpec,
+};
 use crate::reader::{RawConst, RawFnDef, RawLoc, RawShader};
 use crate::types::GlslType;
 use r2r_core::diagnostic::CompileError;
@@ -64,12 +68,18 @@ const OTHER_BUILTINS: &[&str] = &[
     "safe_atan",
     "sample",
     "bitCount",
+    "workgroup_barrier",
+    "storage_barrier",
+    "array_length",
 ];
 
-fn canonical_deriv(name: &str) -> &str {
+fn canonical_builtin(name: &str) -> &str {
     match name {
         "dfdx" => "dFdx",
         "dfdy" => "dFdy",
+        "workgroupBarrier" => "workgroup_barrier",
+        "storageBarrier" => "storage_barrier",
+        "arrayLength" => "array_length",
         other => other,
     }
 }
@@ -79,12 +89,17 @@ fn canonical_stage_builtin(name: &str) -> Option<&'static str> {
         "frag_coord" | "gl_FragCoord" => Some("frag_coord"),
         "front_facing" | "gl_FrontFacing" => Some("front_facing"),
         "vertex_id" | "gl_VertexID" => Some("vertex_id"),
+        "global_invocation_id" | "global_id" => Some("global_invocation_id"),
+        "local_invocation_id" | "local_id" => Some("local_invocation_id"),
+        "local_invocation_index" => Some("local_invocation_index"),
+        "workgroup_id" => Some("workgroup_id"),
+        "num_workgroups" => Some("num_workgroups"),
         _ => None,
     }
 }
 
 fn is_all_builtin_name(name: &str) -> bool {
-    let c = canonical_deriv(name);
+    let c = canonical_builtin(name);
     UNARY_FLOAT_BUILTINS.contains(&c)
         || UNARY_SIGNED_BUILTINS.contains(&c)
         || DERIV_BUILTINS.contains(&c)
@@ -105,8 +120,9 @@ fn all_builtin_candidates() -> Vec<String> {
         out.push((*s).to_string());
     }
     for s in [
-        "dfdx", "dfdy", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "uvec2", "uvec3",
-        "uvec4", "bvec2", "bvec3", "bvec4", "mat2", "mat3", "mat4",
+        "dfdx", "dfdy", "workgroupBarrier", "storageBarrier", "arrayLength", "vec2", "vec3",
+        "vec4", "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4", "bvec2", "bvec3", "bvec4",
+        "mat2", "mat3", "mat4",
     ] {
         out.push(s.to_string());
     }
@@ -119,6 +135,7 @@ enum Stage {
     Fn,
     Vertex,
     Fragment,
+    Compute,
 }
 
 impl Stage {
@@ -128,6 +145,7 @@ impl Stage {
             Stage::Fn => "fn",
             Stage::Vertex => "vertex",
             Stage::Fragment => "fragment",
+            Stage::Compute => "compute",
         }
     }
 }
@@ -179,6 +197,8 @@ struct Analyzer<'a> {
     raw: &'a RawShader,
     structs: BTreeMap<String, StructSpec>,
     uniforms: BTreeMap<String, UniformSpec>,
+    storages: BTreeMap<String, StorageSpec>,
+    workgroups: BTreeMap<String, WorkgroupSpec>,
     varyings: BTreeMap<String, VaryingSpec>,
     consts: BTreeMap<String, &'a RawConst>,
     visible_consts: BTreeMap<String, &'a RawConst>,
@@ -189,6 +209,7 @@ struct Analyzer<'a> {
     fn_uses_discard: BTreeSet<String>,
     non_uniform_calls: Vec<(RawLoc, String)>,
     vertex_calls: Vec<(RawLoc, String)>,
+    compute_calls: Vec<(RawLoc, String)>,
     uses_safe_pow: bool,
     uses_safe_atan: bool,
     stage: Stage,
@@ -206,6 +227,8 @@ impl<'a> Analyzer<'a> {
             raw,
             structs: BTreeMap::new(),
             uniforms: BTreeMap::new(),
+            storages: BTreeMap::new(),
+            workgroups: BTreeMap::new(),
             varyings: BTreeMap::new(),
             consts: BTreeMap::new(),
             visible_consts: BTreeMap::new(),
@@ -216,6 +239,7 @@ impl<'a> Analyzer<'a> {
             fn_uses_discard: BTreeSet::new(),
             non_uniform_calls: Vec::new(),
             vertex_calls: Vec::new(),
+            compute_calls: Vec::new(),
             uses_safe_pow: false,
             uses_safe_atan: false,
             stage: Stage::Const,
@@ -232,6 +256,7 @@ impl<'a> Analyzer<'a> {
         self.index_declarations()?;
         self.validate_sksl_targets()?;
         self.validate_structs()?;
+        let resolved_storages = self.validate_compute_decls()?;
         self.validate_fn_signatures()?;
         let typed_consts = self.analyze_consts()?;
         let typed_fns = self.analyze_fns()?;
@@ -248,11 +273,23 @@ impl<'a> Analyzer<'a> {
             }
             None => None,
         };
+        let compute = match &raw.compute {
+            Some(c) => {
+                let body = self.analyze_stage(Stage::Compute, &c.body, &c.loc, GlslType::Void)?;
+                Some(ComputeSpec {
+                    workgroup_size: c.workgroup_size,
+                    body,
+                    line: c.loc.span.line,
+                })
+            }
+            None => None,
+        };
 
         self.propagate_deriv_usage();
         self.propagate_discard_usage();
         self.check_non_uniform_deriv_calls()?;
         self.check_vertex_discard_calls()?;
+        self.check_compute_forbidden_calls()?;
 
         Ok(ShaderIr {
             name: self.raw.name.clone(),
@@ -265,6 +302,8 @@ impl<'a> Analyzer<'a> {
             precision: self.raw.precision,
             targets: self.raw.targets.clone(),
             uniforms: self.raw.uniforms.clone(),
+            storages: resolved_storages,
+            workgroups: self.raw.workgroups.clone(),
             consts: typed_consts,
             varyings: self.raw.varyings.clone(),
             structs: self.raw.structs.clone(),
@@ -281,6 +320,7 @@ impl<'a> Analyzer<'a> {
                 .fragment
                 .as_ref()
                 .map_or(self.raw.root_loc.span.line, |f| f.loc.span.line),
+            compute,
             default_vertex: self.raw.default_vertex,
             uses_safe_pow: self.uses_safe_pow,
             uses_safe_atan: self.uses_safe_atan,

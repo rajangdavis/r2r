@@ -23,20 +23,47 @@ jobs:
         run: cargo build --release --locked -p r2r-cli --bin r2r
       - name: Doctor check
         run: ./target/release/r2r doctor
+      - name: Verify LSP protocol laws & Kani harnesses
+        run: |
+          ./target/release/r2r law crates/r2r-cli/laws/lsp_protocol.rbst
+          ./target/release/r2r verify crates/r2r-cli/laws/lsp_protocol.rbst --kani
+      - name: LSP stdio handshake smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          LC_ALL=C
+          frame() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+          lsp_out="$(
+            {
+              frame '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+              frame '{"jsonrpc":"2.0","method":"initialized","params":{}}'
+              frame '{"jsonrpc":"2.0","id":2,"method":"shutdown"}'
+              frame '{"jsonrpc":"2.0","method":"exit"}'
+            } | ./target/release/r2r lsp --stdio
+          )"
+          ver="$(./target/release/r2r --version)"
+          ver="${ver##* }"
+          grep -q '"r2r-lsp"' <<<"${lsp_out}"
+          grep -q '"capabilities"' <<<"${lsp_out}"
+          grep -q "${ver}" <<<"${lsp_out}"
 
   hygiene-and-packaging:
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-Dwarnings"
     steps:
       - uses: actions/checkout@v7
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "ruby"
+      - uses: dtolnay/rust-toolchain@stable
       - name: Fast hygiene and packaging tests
         run: make check-fast
+      - name: CLI version sync check
+        run: cargo run --quiet --locked -p r2r-cli --bin r2r-repo -- render-packages --verify-cli-version --repo-root .
       - name: Public-scrub and repo-hygiene gate
         run: make assemble-check
       - name: Source LOC ratchet check
         run: make loc-check
+      - name: Zero-token scrub check
+        run: make scrub-check
 
   supply-chain:
     runs-on: ubuntu-latest

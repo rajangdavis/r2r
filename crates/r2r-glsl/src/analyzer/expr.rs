@@ -203,6 +203,7 @@ impl<'a> Analyzer<'a> {
                 },
             ));
         }
+        if let Some(res) = self.try_resolve_compute_ident(loc, name) { return res; }
         if let Some(v) = self.varyings.get(name) {
             if matches!(self.stage, Stage::Fragment | Stage::Vertex) {
                 return Ok(Expr::new(
@@ -251,6 +252,7 @@ impl<'a> Analyzer<'a> {
                         },
                     ));
                 }
+                (Stage::Compute, c) => return self.resolve_compute_stage_builtin(loc, name, c),
                 _ => {
                     return Err(self.raw.bad(
                         loc,
@@ -333,6 +335,7 @@ impl<'a> Analyzer<'a> {
             if self.identifier_in_scope(name) {
                 return self.resolve_identifier(loc, name);
             }
+            if let Some(res) = self.try_resolve_bare_compute_call(loc, name) { return res; }
             if self.fns.contains_key(name) {
                 return self.analyze_user_fn_call(loc, name, &[]);
             }
@@ -371,7 +374,7 @@ impl<'a> Analyzer<'a> {
             return self.analyze_sample_call(loc, args);
         }
 
-        let canonical = canonical_deriv(name);
+        let canonical = canonical_builtin(name);
         if is_all_builtin_name(canonical) {
             return self.analyze_builtin_call(loc, canonical, args);
         }
@@ -653,6 +656,7 @@ impl<'a> Analyzer<'a> {
                 }
                 Ok((**elem).clone())
             }
+            GlslType::RuntimeArray(elem) => self.check_runtime_array_index(idx_loc, &recv_ir.ty, elem, const_idx),
             t if t.is_vector() => {
                 let dim = t.vec_dim().unwrap();
                 if let Some(i) = const_idx {

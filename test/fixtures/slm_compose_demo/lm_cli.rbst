@@ -1,0 +1,9 @@
+# frozen_string_literal: true
+
+cli "lm_demo", version: "0.1.0", about: "SLM direct-capability demo CLI" do
+  command :status, about: "Show demo status" do
+    run do
+      "ok"
+    end
+  end
+end

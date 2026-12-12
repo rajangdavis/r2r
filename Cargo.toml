@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/r2r-zero",
+  "crates/r2r-laws",
   "crates/r2r-ir",
   "crates/r2r-core",
   "crates/r2r-clap",
@@ -20,7 +21,9 @@ members = [
   "crates/r2r-midir",
   "crates/r2r-audio",
   "crates/r2r-dsp",
+  "crates/r2r-slm",
   "crates/r2r-nsh",
+  "crates/r2r-otel",
   "crates/r2r-compose",
   "crates/r2r-cli",
 ]

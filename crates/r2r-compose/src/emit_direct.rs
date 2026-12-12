@@ -21,22 +21,45 @@ pub(crate) fn emit_direct_module(
     provider: &str,
     links: &[&AnalyzedLink],
 ) -> String {
+    let mut sorted_links: Vec<&AnalyzedLink> = links.to_vec();
+    sorted_links.sort_by(|a, b| a.consumer.cmp(&b.consumer).then(a.provider.cmp(&b.provider)));
+
+    let mut consumers: BTreeSet<&str> = BTreeSet::new();
     let mut ops_by_name: BTreeMap<String, &AnalyzedOp> = BTreeMap::new();
     let mut union_mask = EffectMask::EMPTY;
-    let mut used_shapes: BTreeSet<String> = BTreeSet::new();
 
-    for link in links {
+    for link in &sorted_links {
+        consumers.insert(link.consumer.as_str());
         for op in &link.operations {
             union_mask = union_mask.union(op.effect_mask);
-            if let Some(ref s) = op.takes {
-                used_shapes.insert(s.clone());
-            }
-            if let Some(ref g) = op.gives {
-                if ir.shapes.contains_key(g) {
-                    used_shapes.insert(g.clone());
+            match ops_by_name.get(&op.effective_name) {
+                None => {
+                    ops_by_name.insert(op.effective_name.clone(), op);
+                }
+                Some(prev) => {
+                    let prefer_new = (op.takes.is_some() && prev.takes.is_none())
+                        || (op.takes.is_some() == prev.takes.is_some()
+                            && op.gives.is_some()
+                            && prev.gives.is_none());
+                    if prefer_new {
+                        ops_by_name.insert(op.effective_name.clone(), op);
+                    }
                 }
             }
-            ops_by_name.entry(op.effective_name.clone()).or_insert(op);
+        }
+    }
+
+    let mut used_shapes: BTreeSet<String> = BTreeSet::new();
+    for op in ops_by_name.values() {
+        if let Some(ref s) = op.takes {
+            if ir.shapes.contains_key(s) {
+                used_shapes.insert(s.clone());
+            }
+        }
+        if let Some(ref g) = op.gives {
+            if ir.shapes.contains_key(g) {
+                used_shapes.insert(g.clone());
+            }
         }
     }
 
@@ -53,6 +76,9 @@ pub(crate) fn emit_direct_module(
     let _ = writeln!(out);
     let _ = writeln!(out, "/// Provider part identifier for this direct capability boundary.");
     let _ = writeln!(out, "pub const PROVIDER: &str = \"{provider}\";");
+    let consumer_lits: Vec<String> = consumers.iter().map(|c| format!("\"{c}\"")).collect();
+    let _ = writeln!(out, "/// Sorted unique consumer part identifiers linked to this boundary.");
+    let _ = writeln!(out, "pub const CONSUMERS: &[&str] = &[{}];", consumer_lits.join(", "));
     let _ = writeln!(out, "/// Union of static r2r-zero EffectMask bits permitted on this boundary.");
     let _ = writeln!(out, "pub const EFFECT_MASK: u16 = 0x{:04x};", union_mask.bits());
     let op_lits: Vec<String> = ops_by_name.keys().map(|n| format!("\"{n}\"")).collect();
@@ -63,7 +89,7 @@ pub(crate) fn emit_direct_module(
     for shape_name in &used_shapes {
         if let Some(shape) = ir.shapes.get(shape_name) {
             let sname = to_pascal_case(&shape.name);
-            let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]");
+            let _ = writeln!(out, "#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]");
             let _ = writeln!(out, "pub struct {sname} {{");
             for f in &shape.fields {
                 let rty = if f.optional {
@@ -82,7 +108,7 @@ pub(crate) fn emit_direct_module(
     let _ = writeln!(out, "pub trait {pascal}Cap: Send + Sync {{");
     for (eff_name, op) in &ops_by_name {
         let ret = rust_ret_type(op.gives.as_deref());
-        let params = direct_param_sig(op, false);
+        let params = direct_param_sig(ir, op, false);
         let _ = writeln!(out, "    fn {eff_name}(&self{params}) -> Result<{ret}, String>;");
     }
     let _ = writeln!(out, "}}");
@@ -99,18 +125,19 @@ pub(crate) fn emit_direct_module(
     let _ = writeln!(out, "    pub const fn new() -> Self {{ Self }}");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
+    let _ = writeln!(out, "/// Construct the zero-hop in-process capability binding for provider '{provider}'.");
+    let _ = writeln!(out, "pub const fn in_process() -> InProcess{pascal}Cap {{");
+    let _ = writeln!(out, "    InProcess{pascal}Cap");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
     let _ = writeln!(out, "impl {pascal}Cap for InProcess{pascal}Cap {{");
     for (eff_name, op) in &ops_by_name {
         let ret = rust_ret_type(op.gives.as_deref());
         let unused_params = !is_built_part || (op.takes.is_some() && op.input.is_empty());
-        let params = direct_param_sig(op, unused_params);
+        let params = direct_param_sig(ir, op, unused_params);
         let _ = writeln!(out, "    fn {eff_name}(&self{params}) -> Result<{ret}, String> {{");
         if is_built_part {
-            let args: Vec<String> = if op.takes.is_some() {
-                op.input.iter().map(|f| format!("req.{}", f.name)).collect()
-            } else {
-                op.input.iter().map(|f| f.name.clone()).collect()
-            };
+            let args = direct_call_args(ir, op);
             let call_expr = format!("crate::{provider}::{}({})", op.provider_op, args.join(", "));
             if is_zero_core && !op.effects.contains(&Effect::Fallible) {
                 let _ = writeln!(out, "        Ok({call_expr})");
@@ -126,10 +153,36 @@ pub(crate) fn emit_direct_module(
     out
 }
 
-fn direct_param_sig(op: &AnalyzedOp, unused: bool) -> String {
+fn direct_call_args(ir: &ComposeIr, op: &AnalyzedOp) -> Vec<String> {
+    if let Some(ref takes) = op.takes {
+        if ir.shapes.contains_key(takes) {
+            return op.input.iter().map(|f| format!("req.{}", f.name)).collect();
+        }
+        if ContractType::from_dsl(takes).is_some() {
+            if op.input.is_empty() {
+                return Vec::new();
+            }
+            if op.input.len() == 1 && op.input[0].optional {
+                return vec!["Some(req)".to_string()];
+            }
+            return vec!["req".to_string()];
+        }
+        return op.input.iter().map(|f| format!("req.{}", f.name)).collect();
+    }
+    op.input.iter().map(|f| f.name.clone()).collect()
+}
+
+fn direct_param_sig(ir: &ComposeIr, op: &AnalyzedOp, unused: bool) -> String {
     let pfx = if unused { "_" } else { "" };
-    if let Some(ref shape) = op.takes {
-        return format!(", {pfx}req: {}", to_pascal_case(shape));
+    if let Some(ref takes) = op.takes {
+        let ty = if ir.shapes.contains_key(takes) {
+            to_pascal_case(takes)
+        } else if let Some(ct) = ContractType::from_dsl(takes) {
+            ct.rust_type().to_string()
+        } else {
+            to_pascal_case(takes)
+        };
+        return format!(", {pfx}req: {ty}");
     }
     if op.input.is_empty() {
         return String::new();

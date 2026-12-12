@@ -180,6 +180,7 @@ end
             max_binary_kb: Some(4096),
             max_rss_mb: Some(64),
             max_p99_ms: Some(16),
+            ..Default::default()
         })
     );
     assert!(table.types.iter().any(|t| t.name == "ToolMode" && t.kind == "enum"));

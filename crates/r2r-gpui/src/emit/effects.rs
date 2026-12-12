@@ -131,7 +131,7 @@ pub(crate) fn collect_effect_variants(ir: &UiIr) -> Vec<EffectVariant> {
                 fields: op
                     .params
                     .iter()
-                    .map(|p| (p.name.clone(), p.ty.to_binding_ty().rust_type().to_string()))
+                    .map(|p| (p.name.clone(), p.ty.rust_type().to_string()))
                     .collect(),
                 has_then: true,
             });
@@ -304,7 +304,7 @@ fn format_binding_params(params: &[crate::bindings::BindingParam]) -> String {
 pub(crate) fn emit_state_helpers(out: &mut String) {
     out.push_str(
 r#"#[allow(dead_code)]
-fn __r2r_rjust(s: &str, width: usize, pad: &str) -> String {
+pub fn __r2r_rjust(s: &str, width: usize, pad: &str) -> String {
     let cur = s.chars().count();
     if cur >= width || pad.is_empty() { return s.to_string(); }
     let need = width - cur;
@@ -312,6 +312,49 @@ fn __r2r_rjust(s: &str, width: usize, pad: &str) -> String {
     for c in pad.chars().cycle().take(need) { out.push(c); }
     out.push_str(s);
     out
+}
+
+#[allow(dead_code)]
+pub fn __r2r_delete_prefix(s: &str, prefix: &str) -> String {
+    s.strip_prefix(prefix).unwrap_or(s).to_string()
+}
+
+#[allow(dead_code)]
+pub fn __r2r_delete_suffix(s: &str, suffix: &str) -> String {
+    s.strip_suffix(suffix).unwrap_or(s).to_string()
+}
+
+#[allow(dead_code)]
+pub fn __r2r_hex(s: &str) -> i64 {
+    let t = s.trim_start();
+    let (neg, rest) = if let Some(r) = t.strip_prefix('-') { (true, r) }
+        else if let Some(r) = t.strip_prefix('+') { (false, r) }
+        else { (false, t) };
+    let rest = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")).unwrap_or(rest);
+    let mut acc: i64 = 0;
+    for ch in rest.chars() {
+        if ch == '_' { continue; }
+        let Some(d) = ch.to_digit(16) else { break; };
+        acc = acc.wrapping_mul(16).wrapping_add(d as i64);
+    }
+    if neg { acc.wrapping_neg() } else { acc }
+}
+
+#[allow(dead_code)]
+pub fn __r2r_int_to_s(n: i64, base: i64) -> String {
+    match base {
+        16 => if n < 0 { format!("-{:x}", n.unsigned_abs()) } else { format!("{n:x}") },
+        8 => if n < 0 { format!("-{:o}", n.unsigned_abs()) } else { format!("{n:o}") },
+        2 => if n < 0 { format!("-{:b}", n.unsigned_abs()) } else { format!("{n:b}") },
+        _ => n.to_string(),
+    }
+}
+
+#[allow(dead_code)]
+pub fn __r2r_invert_color(c: i64) -> i64 {
+    let (r, g, b) = ((c >> 16) & 255, (c >> 8) & 255, c & 255);
+    let s = 255 - (r.max(g).max(b) + r.min(g).min(b));
+    ((r + s) << 16) | ((g + s) << 8) | (b + s)
 }
 
 #[allow(dead_code)]

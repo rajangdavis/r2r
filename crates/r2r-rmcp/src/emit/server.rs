@@ -1,3 +1,5 @@
+use crate::emit::auth::emit_tool_auth_check;
+use crate::emit::body_regex::{emit_body_regex_statics, emit_regex_compile_tests};
 use crate::emit::elicit::{
     emit_elicit_runtime, emit_http_fetch_runtime, emit_progress_runtime, uses_http_fetch,
     uses_progress,
@@ -5,10 +7,14 @@ use crate::emit::elicit::{
 use crate::emit::handlers::{
     all_field_regex_idents, emit_helpers_and_bindings, params_is_checked,
 };
+use crate::emit::otel::{
+    emit_mcp_otel_helpers, emit_tool_otel_close, emit_tool_otel_open, http_otel_layers,
+};
 use crate::emit::resources::{
     compile_template, emit_resource_fn, emit_resource_handler_methods, emit_template_helpers,
     CompiledTemplate,
 };
+use crate::emit::sql;
 use crate::emit::settings::{
     emit_http_auth_runtime, emit_http_port_fn, emit_settings_runtime, has_settings,
 };
@@ -35,6 +41,7 @@ pub fn emit_main_rs(ir: &McpIr, with_main: bool) -> String {
         .collect();
     let has_templates = !templates.is_empty();
     let has_tasks = ir.uses_tasks();
+    let has_db = ir.has_sql();
     let uses_elicit = ir.uses_elicit();
     let uses_parameters = ir.tools.iter().any(|t| t.params.is_some())
         || ir.prompts.iter().any(|p| p.params.is_some());
@@ -42,10 +49,12 @@ pub fn emit_main_rs(ir: &McpIr, with_main: bool) -> String {
     let uses_ctx = has_tasks
         || has_resources
         || uses_elicit
+        || (ir.has_telemetry() && has_tools)
         || ir.tools.iter().any(|t| t.body.uses_context);
     let uses_cb = ir.tools.iter().any(|t| {
         t.body.fallible
             || t.uses_elicit
+            || (ir.auth.is_some() && !t.auth_guard.is_empty())
             || t.params
                 .as_deref()
                 .and_then(|n| ir.find_params(n))
@@ -107,8 +116,23 @@ pub fn emit_main_rs(ir: &McpIr, with_main: bool) -> String {
         out.push_str("use regex::Regex;\nuse std::sync::LazyLock;\n");
     }
     out.push_str("\nmod schema;\n");
+    if has_db {
+        out.push_str("mod db;\n");
+    }
+    if ir.uses_auth_module() {
+        out.push_str("#[allow(dead_code)]\npub mod auth;\n");
+    }
     if ir.uses_tls_module() {
         out.push_str("mod tls;\n");
+    }
+    if ir.has_telemetry() {
+        out.push_str("#[allow(dead_code)]\npub mod otel;\n");
+    }
+    if ir.uses_commands() {
+        out.push_str("#[allow(dead_code)]\nmod commands;\n#[allow(dead_code, unused_imports)]\nuse commands::CommandOutput as R2rCommandOutput;\n");
+    }
+    if ir.event_stream.is_some() {
+        out.push_str("#[allow(dead_code)]\npub mod events;\n");
     }
     out.push_str("mod types;\n");
     for rf in &ir.rust_files {
@@ -116,10 +140,15 @@ pub fn emit_main_rs(ir: &McpIr, with_main: bool) -> String {
             let _ = writeln!(out, "#[allow(dead_code)]\nmod {};", rf.module_name);
         }
     }
-    if !ir.params.is_empty() || !ir.tagged_enums.is_empty() || !ir.newtypes.is_empty() {
+    if !ir.params.is_empty()
+        || !ir.tagged_enums.is_empty()
+        || !ir.newtypes.is_empty()
+        || !ir.structs.is_empty()
+    {
         out.push_str("#[allow(unused_imports)]\nuse types::*;\n");
     }
     out.push('\n');
+    emit_body_regex_statics(&mut out, ir);
 
     if has_templates {
         emit_template_helpers(&mut out, &templates);
@@ -133,6 +162,10 @@ pub fn emit_main_rs(ir: &McpIr, with_main: bool) -> String {
         "#[allow(dead_code, unused_variables)]",
         "#[allow(dead_code, unused_variables, unused_parens)]",
     ));
+    let module_code = crate::emit::modules::emit_all(ir);
+    if !module_code.is_empty() {
+        out.push_str(&module_code);
+    }
     if has_tasks {
         out.push_str(
             "static TASKS: std::sync::LazyLock<TaskManager> = std::sync::LazyLock::new(TaskManager::new);\n\n",
@@ -141,6 +174,9 @@ pub fn emit_main_rs(ir: &McpIr, with_main: bool) -> String {
     emit_settings_runtime(&mut out, ir);
     emit_http_port_fn(&mut out, ir);
     emit_http_auth_runtime(&mut out, ir);
+    if ir.http_compression() {
+        r2r_tower::emit_axum_gzip_front_fn(&mut out);
+    }
     if uses_elicit {
         emit_elicit_runtime(&mut out);
     }
@@ -150,8 +186,16 @@ pub fn emit_main_rs(ir: &McpIr, with_main: bool) -> String {
     if uses_http_fetch(ir) {
         emit_http_fetch_runtime(&mut out);
     }
+    emit_mcp_otel_helpers(&mut out, ir);
 
-    let _ = writeln!(out, "#[derive(Clone)]\nstruct {srv};\n");
+    if has_db {
+        let _ = writeln!(
+            out,
+            "#[derive(Clone)]\nstruct {srv} {{\n    db: std::sync::Arc<db::DbHandle>,\n}}\n"
+        );
+    } else {
+        let _ = writeln!(out, "#[derive(Clone)]\nstruct {srv};\n");
+    }
     let router_attr = if has_tools { "#[tool_router]" } else { "#[tool_router(allow_empty)]" };
     let _ = writeln!(out, "{router_attr}\nimpl {srv} {{");
     for (i, tool) in ir.tools.iter().enumerate() {
@@ -203,16 +247,8 @@ pub fn emit_main_rs(ir: &McpIr, with_main: bool) -> String {
     emit_run_and_main(&mut out, ir, &srv, with_main);
 
     let field_regexes = all_field_regex_idents(ir);
-    if !field_regexes.is_empty() || !templates.is_empty() {
-        out.push_str("\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn regexes_compile() {\n");
-        for id in &field_regexes {
-            let _ = writeln!(out, "        std::sync::LazyLock::force(&types::{id});");
-        }
-        for (_, ct) in &templates {
-            let _ = writeln!(out, "        std::sync::LazyLock::force(&{});", ct.regex_id);
-        }
-        out.push_str("    }\n}\n");
-    }
+    let template_regexes: Vec<String> = templates.iter().map(|(_, ct)| ct.regex_id.clone()).collect();
+    emit_regex_compile_tests(&mut out, &field_regexes, &template_regexes, &ir.body_regexes);
 
     out
 }
@@ -253,14 +289,22 @@ fn emit_tool_fn(out: &mut String, tool: &ToolSpec, ir: &McpIr) {
     let checked = spec.is_some_and(|p| params_is_checked(p, ir));
     let elicit = tool.uses_elicit;
     let fallible = tool.body.fallible;
-    let is_async = tool.body.uses_async || elicit;
-    let uses_ctx = tool.body.uses_context || elicit;
+    let guarded = ir.auth.is_some() && !tool.auth_guard.is_empty();
+    let body_async = tool.body.uses_async || elicit;
+    let is_async = body_async || ir.has_telemetry();
+    let uses_ctx = tool.body.uses_context || elicit || ir.has_telemetry();
 
     let ret_ty = if elicit {
         "Result<rmcp::model::CallToolResponse, rmcp::ErrorData>".to_string()
     } else if let Some(ref out_ty) = tool.output {
-        if fallible || checked { format!("Result<Json<{out_ty}>, CallToolResult>") } else { format!("Json<{out_ty}>") }
-    } else if fallible || checked {
+        if fallible || checked {
+            format!("Result<Json<{out_ty}>, CallToolResult>")
+        } else if guarded {
+            format!("Result<Json<{out_ty}>, rmcp::ErrorData>")
+        } else {
+            format!("Json<{out_ty}>")
+        }
+    } else if fallible || checked || guarded {
         "Result<CallToolResult, rmcp::ErrorData>".to_string()
     } else {
         "String".to_string()
@@ -281,6 +325,12 @@ fn emit_tool_fn(out: &mut String, tool: &ToolSpec, ir: &McpIr) {
     let verb = if is_async { "async fn" } else { "fn" };
     emit_tool_attr(out, tool);
     let _ = writeln!(out, "    #[allow(unused_variables, unused_parens)]\n    {verb} {}({}) -> {ret_ty} {{", tool.name, sig.join(", "));
+    if ir.has_telemetry() {
+        emit_tool_otel_open(out, &ret_ty);
+    }
+    if guarded {
+        emit_tool_auth_check(out, tool, elicit, fallible || checked);
+    }
 
     if let Some(p) = spec {
         if checked {
@@ -315,23 +365,26 @@ fn emit_tool_fn(out: &mut String, tool: &ToolSpec, ir: &McpIr) {
         out.push_str("        }\n");
     } else if let Some(ref out_ty) = tool.output {
         if fallible {
-            let (open, close) = closure_wrap(is_async);
+            let (open, close) = closure_wrap(body_async);
             let _ = writeln!(out, "        match {open}Result<{out_ty}, String> {{ Ok({code}) {close} {{");
             out.push_str("            Ok(v) => Ok(Json(v)),\n            Err(e) => Err(CallToolResult::error(vec![ContentBlock::text(e)])),\n        }\n");
-        } else if checked {
+        } else if checked || guarded {
             let _ = writeln!(out, "        Ok(Json({code}))");
         } else {
             let _ = writeln!(out, "        Json({code})");
         }
     } else if fallible {
-        let (open, close) = closure_wrap(is_async);
+        let (open, close) = closure_wrap(body_async);
         let _ = writeln!(out, "        Ok(match {open}Result<String, String> {{ Ok({code}) {close} {{");
         out.push_str("            Ok(s) => CallToolResult::success(vec![ContentBlock::text(s)]),\n            Err(e) => CallToolResult::error(vec![ContentBlock::text(e)]),\n        })\n");
-    } else if checked {
+    } else if checked || guarded {
         let _ = writeln!(out, "        let __out: String = {code};");
         out.push_str("        Ok(CallToolResult::success(vec![ContentBlock::text(__out)]))\n");
     } else {
         let _ = writeln!(out, "        {code}");
+    }
+    if ir.has_telemetry() {
+        emit_tool_otel_close(out, tool, ir);
     }
     out.push_str("    }\n");
 }
@@ -390,40 +443,61 @@ fn emit_task_methods(out: &mut String, ir: &McpIr) {
         if let Some(poll) = t.task_poll_ms { let _ = write!(opts, ".with_poll_interval_ms({poll}u64)"); }
         let _ = writeln!(out, "            {} => Some({opts}),", rust_string_literal(&t.name));
     }
-    out.push_str(r#"            _ => None,
-        };
-        if let Some(options) = options {
-            if context.client_capabilities().is_some_and(|caps| caps.supports_tasks()) {
+    let (cap, scope_open, scope_close) = match (ir.uses_auth_module(), ir.has_telemetry()) {
+        (true, true) => (
+            "let __auth_p = auth::current_principal();\n                let __otel_ctx = crate::otel::current_trace_context();",
+            "auth::with_optional_principal(__auth_p, __with_optional_trace(__otel_ctx, async move {",
+            "})).await",
+        ),
+        (true, false) => (
+            "let __auth_p = auth::current_principal();",
+            "auth::with_optional_principal(__auth_p, async move {",
+            "}).await",
+        ),
+        (false, true) => (
+            "let __otel_ctx = crate::otel::current_trace_context();",
+            "__with_optional_trace(__otel_ctx, async move {",
+            "}).await",
+        ),
+        (false, false) => ("", "", ""),
+    };
+    out.push_str(&format!(r#"            _ => None,
+        }};
+        if let Some(options) = options {{
+            if context.client_capabilities().is_some_and(|caps| caps.supports_tasks()) {{
                 let this = self.clone();
-                let task = TASKS.spawn(options, move |_task| {
-                    Box::pin(async move {
+                {cap}
+                let task = TASKS.spawn(options, move |_task| {{
+                    Box::pin(async move {{
+                        {scope_open}
                         let call = rmcp::handler::server::tool::ToolCallContext::new(&this, request, context);
-                        match Self::tool_router().call(call).await {
+                        match Self::tool_router().call(call).await {{
                             Ok(rmcp::model::CallToolResponse::Complete(result)) => Ok(result),
                             Ok(_) => Err(TaskExit::Error(rmcp::ErrorData::internal_error("a task body cannot ask for more input", None))),
                             Err(e) => Err(TaskExit::Error(e)),
-                        }
-                    })
-                });
+                        }}
+                        {scope_close}
+                    }})
+                }});
                 return Ok(rmcp::model::CallToolResponse::Task(rmcp::model::CreateTaskResult::new(task)));
-            }
-        }
+            }}
+        }}
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         Self::tool_router().call(call).await
-    }
+    }}
 
-    async fn get_task(&self, request: rmcp::model::GetTaskParams, _context: RequestContext<RoleServer>) -> Result<rmcp::model::GetTaskResult, rmcp::ErrorData> {
+    async fn get_task(&self, request: rmcp::model::GetTaskParams, _context: RequestContext<RoleServer>) -> Result<rmcp::model::GetTaskResult, rmcp::ErrorData> {{
         Ok(rmcp::model::GetTaskResult::new(TASKS.get_task(&request.task_id)?))
-    }
+    }}
 
-    async fn update_task(&self, request: rmcp::model::UpdateTaskParams, _context: RequestContext<RoleServer>) -> Result<(), rmcp::ErrorData> {
+    async fn update_task(&self, request: rmcp::model::UpdateTaskParams, _context: RequestContext<RoleServer>) -> Result<(), rmcp::ErrorData> {{
         TASKS.update_task(&request.task_id, request.input_responses)
-    }
+    }}
 
-    async fn cancel_task(&self, request: rmcp::model::CancelTaskParams, _context: RequestContext<RoleServer>) -> Result<(), rmcp::ErrorData> {
+    async fn cancel_task(&self, request: rmcp::model::CancelTaskParams, _context: RequestContext<RoleServer>) -> Result<(), rmcp::ErrorData> {{
         TASKS.cancel_task(&request.task_id)
-    }
-"#);
+    }}
+"#));
 }
 
 fn emit_run_and_main(out: &mut String, ir: &McpIr, srv: &str, with_main: bool) {
@@ -431,18 +505,42 @@ fn emit_run_and_main(out: &mut String, ir: &McpIr, srv: &str, with_main: bool) {
     if ir.uses_tls_module() {
         out.push_str("    if let Err(e) = tls::init_crypto_provider() {\n        eprintln!(\"TLS provider init error: {e}\");\n        return std::process::ExitCode::from(2);\n    }\n");
     }
+    if ir.uses_auth_module() {
+        out.push_str("    if let Err(e) = auth::init_auth() {\n        eprintln!(\"Auth init error: {e}\");\n        return std::process::ExitCode::from(2);\n    }\n");
+        if matches!(ir.transport, TransportSpec::Stdio) {
+            out.push_str("    if let Err(e) = auth::init_stdio_principal() {\n        eprintln!(\"Stdio auth error: {e}\");\n        return std::process::ExitCode::from(2);\n    }\n");
+        }
+    }
     if has_settings(ir) {
         out.push_str("    match load_settings() {\n        Ok(loaded) => { let _ = SETTINGS.set(loaded); }\n        Err(message) => { eprintln!(\"{message}\"); return std::process::ExitCode::from(2); }\n    }\n");
     }
     if matches!(ir.transport, TransportSpec::Http { port_setting: Some(_), .. }) {
         out.push_str("    let port = match http_port() {\n        Ok(port) => port,\n        Err(message) => { eprintln!(\"{message}\"); return std::process::ExitCode::from(2); }\n    };\n");
     }
+    if ir.has_sql() {
+        sql::emit_db_startup(out);
+    }
     out.push_str("    let served: anyhow::Result<()> = async {\n");
     match &ir.transport {
         TransportSpec::Stdio => {
-            let _ = writeln!(out, "        let service = {srv}.serve(rmcp::transport::stdio()).await?;\n        service.waiting().await?;");
+            if ir.has_sql() {
+                let _ = writeln!(out, "        let service = {srv} {{ db: __db }}.serve(rmcp::transport::stdio()).await?;\n        service.waiting().await?;");
+            } else {
+                let _ = writeln!(out, "        let service = {srv}.serve(rmcp::transport::stdio()).await?;\n        service.waiting().await?;");
+            }
         }
-        TransportSpec::Http { host, bind, port, port_setting, path, auth_setting, allowed_hosts, .. } => {
+        TransportSpec::Http {
+            host,
+            bind,
+            port,
+            port_setting,
+            path,
+            auth_setting,
+            allowed_hosts,
+            events_route,
+            events_handler,
+            ..
+        } => {
             let raw_bind_host = bind.as_deref().unwrap_or(host.as_str());
             let bind_host = format_bind_host(raw_bind_host);
             let mut cfg = String::from("rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()");
@@ -450,10 +548,47 @@ fn emit_run_and_main(out: &mut String, ir: &McpIr, srv: &str, with_main: bool) {
                 let hosts: Vec<String> = allowed_hosts.iter().map(|h| rust_string_literal(h)).collect();
                 let _ = write!(cfg, ".with_allowed_hosts([{}])", hosts.join(", "));
             }
-            let auth_layer = if auth_setting.is_some() { ".layer(axum::middleware::from_fn(require_bearer))" } else { "" };
+            if ir.http_compression() {
+                cfg.push_str(".with_legacy_session_mode(false).with_json_response(true)");
+            }
+            let auth_layer = if ir.uses_auth_module() {
+                ".layer(axum::middleware::from_fn(auth::require_auth_middleware))"
+            } else if auth_setting.is_some() {
+                ".layer(axum::middleware::from_fn(require_bearer))"
+            } else {
+                ""
+            };
+            let events_route = if let Some(ref es) = ir.event_stream {
+                format!(
+                    ".route({}, axum::routing::get(events::sse_handler))",
+                    rust_string_literal(&es.route)
+                )
+            } else {
+                match (events_route, events_handler) {
+                    (Some(route), Some(handler)) => format!(
+                        ".route({}, axum::routing::get({handler}))",
+                        rust_string_literal(route)
+                    ),
+                    _ => String::new(),
+                }
+            };
+            let oauth_route = if ir.auth.as_ref().and_then(|a| a.oauth2.as_ref()).is_some() {
+                ".route(\"/.well-known/oauth-protected-resource\", axum::routing::get(auth::oauth_protected_resource_metadata))"
+            } else {
+                ""
+            };
+            if ir.has_sql() {
+                out.push_str("        let __db_factory = __db.clone();\n");
+            }
             let _ = writeln!(out, "        let service: rmcp::transport::streamable_http_server::StreamableHttpService<{srv}, rmcp::transport::streamable_http_server::session::local::LocalSessionManager> =");
-            let _ = writeln!(out, "            rmcp::transport::streamable_http_server::StreamableHttpService::new(|| Ok({srv}), Default::default(), {cfg});");
-            let _ = writeln!(out, "        let router = axum::Router::new().nest_service({}, service){auth_layer};", rust_string_literal(path));
+            if ir.has_sql() {
+                let _ = writeln!(out, "            rmcp::transport::streamable_http_server::StreamableHttpService::new(move || Ok({srv} {{ db: __db_factory.clone() }}), Default::default(), {cfg});");
+            } else {
+                let _ = writeln!(out, "            rmcp::transport::streamable_http_server::StreamableHttpService::new(|| Ok({srv}), Default::default(), {cfg});");
+            }
+            let otel_layers = http_otel_layers(ir);
+            let gzip_layer = if ir.http_compression() { ".layer(axum::middleware::from_fn(apply_gzip_front))" } else { "" };
+            let _ = writeln!(out, "        let router = axum::Router::new().nest_service({}, service){events_route}{auth_layer}{oauth_route}{otel_layers}{gzip_layer};", rust_string_literal(path));
             if port_setting.is_some() {
                 let _ = writeln!(
                     out,

@@ -1,5 +1,7 @@
+use crate::fragments::{FragmentKind, LoadedUnits};
+use crate::sql::{ClapBodyExt, SqlSurface, DB_HANDLE_TY};
 use crate::schema::{
-    ArgsStruct, ClapBodyExtension, CliIr, CommandSpec, DefaultValue, ExternSpec, FieldKind,
+    ArgsStruct, CliIr, CommandSpec, DefaultValue, ExternSpec, FieldKind,
     FieldSpec, HelperKwSpec, HelperSpec, LawSpec, NumBound, RegexSpec, RustCrate, ARG_TYPES,
     LIST_TYPES, NUMERIC_TYPES, OWN_CRATES, RESERVED_HELPERS,
 };
@@ -9,15 +11,23 @@ use r2r_core::prism_util::{
     DslCall, ParsedFile,
 };
 use r2r_core::regex_translate::{self, RegexFlags};
-use r2r_core::types::{is_camel, is_rust_kw, is_semver, is_snake, HelperType, ScalarType, Type};
+use r2r_core::types::{
+    is_camel, is_helper_name, is_rust_kw, is_semver, is_snake, HelperType, ScalarType, Type,
+};
 use crate::lang2::Lang2Decls;
-use r2r_core::{BodyCompiler, BodyConfig, Effect, ExternSig, HelperSig, KwParam, LoweredBody};
+use r2r_core::body::struct_methods::MethodCompileCtx;
+use r2r_core::type_defs::{LoweredMethod, ModuleSpec, StructImplSpec};
+use r2r_core::{
+    embedded_file_const, parse_rust_policy_value, BodyCompiler, BodyConfig, Effect,
+    EmbeddedFileSpec, ExternSig, HelperSig, KwParam, LoweredBody, RustEscapePolicy,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 
 const CLI_CALLS: &[&str] = &[
-    "set", "args", "enum", "newtype", "budget", "resource_budget", "command", "helper", "law",
-    "rust_crate", "rust_item", "rust_fn", "use_bindings",
+    "set", "use_dsl", "embed_file", "args", "enum", "newtype", "struct", "budget", "resource_budget",
+    "command", "helper", "law", "database", "schema", "migrations", "table", "record", "query",
+    "execute", "rust_crate", "rust_item", "rust_fn", "use_bindings",
 ];
 const ARGS_CALLS: &[&str] = &["arg", "option", "flag"];
 const VALUE_KW: &[&str] = &[
@@ -41,7 +51,7 @@ const MAX_LAW_PARAMS: usize = 12;
 const DEFAULT_LAW_CASES: u32 = 256;
 
 #[derive(Clone, Copy)]
-enum BodyKind {
+pub(crate) enum BodyKind {
     Helper,
     Command,
     Law,
@@ -54,14 +64,19 @@ pub fn read_profiled(
     source: &str,
     profiler: &mut r2r_core::Profiler,
 ) -> Result<CliIr, CompileError> {
-    let parsed = profiler.time("prism_parse", || ParsedFile::parse(path, source))?;
-    let reader = Reader {
-        path,
-        source,
-        index: &parsed.index,
-    };
+    let mut use_dsls = Vec::new();
+    let app_root = r2r_core::fragments::resolve_project_root(path);
+    let loaded = crate::fragments::load_units(app_root.as_deref(), path, source, &mut use_dsls)?;
+    let parsed_units: Vec<ParsedFile<'_>> = profiler.time("prism_parse", || {
+        loaded
+            .units
+            .iter()
+            .map(|u| ParsedFile::parse(&u.path, &u.source))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    let reader = Reader::for_unit(&parsed_units[0]);
     profiler.time_counted("read_and_lower", || {
-        let res = reader.read_program(parsed.result());
+        let res = reader.read_program(&loaded, &parsed_units, use_dsls);
         let count = match &res {
             Ok(ir) => (ir.commands.len() + ir.helpers.len() + ir.laws.len()) as u64,
             Err(_) => 0,
@@ -76,34 +91,38 @@ pub fn read(path: &str, source: &str) -> Result<CliIr, CompileError> {
     read_profiled(path, source, &mut profiler)
 }
 
-struct PendingHelper<'a> {
-    name: String,
-    line: usize,
-    params: Vec<(String, Type)>,
-    kw: Vec<HelperKwSpec>,
-    returns: Type,
-    block: ruby_prism::BlockNode<'a>,
-    declared_effects: Option<Vec<Effect>>,
+pub(crate) struct PendingHelper<'a> {
+    pub(crate) unit_idx: usize,
+    pub(crate) from_shared: bool,
+    pub(crate) name: String,
+    pub(crate) line: usize,
+    pub(crate) params: Vec<(String, Type)>,
+    pub(crate) kw: Vec<HelperKwSpec>,
+    pub(crate) returns: Type,
+    pub(crate) block: ruby_prism::BlockNode<'a>,
+    pub(crate) declared_effects: Option<Vec<Effect>>,
 }
 
-struct PendingCommand<'a> {
-    name: String,
-    line: usize,
-    args_struct: Option<String>,
-    about: Option<String>,
-    param_names: Vec<String>,
-    param_types: Vec<(String, Type)>,
-    block: ruby_prism::BlockNode<'a>,
-    declared_effects: Option<Vec<Effect>>,
+pub(crate) struct PendingCommand<'a> {
+    pub(crate) unit_idx: usize,
+    pub(crate) name: String,
+    pub(crate) line: usize,
+    pub(crate) args_struct: Option<String>,
+    pub(crate) about: Option<String>,
+    pub(crate) param_names: Vec<String>,
+    pub(crate) param_types: Vec<(String, Type)>,
+    pub(crate) block: ruby_prism::BlockNode<'a>,
+    pub(crate) declared_effects: Option<Vec<Effect>>,
 }
 
-struct PendingLaw<'a> {
-    name: String,
-    line: usize,
-    forall: Option<String>,
-    cases: u32,
-    params: Vec<FieldSpec>,
-    block: ruby_prism::BlockNode<'a>,
+pub(crate) struct PendingLaw<'a> {
+    pub(crate) unit_idx: usize,
+    pub(crate) name: String,
+    pub(crate) line: usize,
+    pub(crate) forall: Option<String>,
+    pub(crate) cases: u32,
+    pub(crate) params: Vec<FieldSpec>,
+    pub(crate) block: ruby_prism::BlockNode<'a>,
 }
 
 struct ParsedKwParam<'a> {
@@ -117,17 +136,24 @@ struct ParsedBlockParams<'a> {
     kw: Vec<ParsedKwParam<'a>>,
 }
 
-struct Reader<'a> {
-    path: &'a str,
-    source: &'a str,
-    index: &'a LineIndex,
+pub(crate) struct Reader<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) source: &'a str,
+    pub(crate) index: &'a LineIndex,
 }
 
 impl<'a> Reader<'a> {
+    fn for_unit(pf: &'a ParsedFile<'a>) -> Self {
+        Self { path: pf.path.as_str(), source: pf.source, index: &pf.index }
+    }
+
     fn read_program(
         &self,
-        result: &'a ruby_prism::ParseResult<'a>,
+        loaded: &LoadedUnits,
+        parsed_units: &'a [ParsedFile<'a>],
+        use_dsls: Vec<String>,
     ) -> Result<CliIr, CompileError> {
+        let result = parsed_units[0].result();
         let Some(program) = result.node().as_program_node() else {
             return Err(self.bad_at_span(
                 self.index.whole_line_span(self.source, 1),
@@ -191,7 +217,7 @@ impl<'a> Reader<'a> {
             Some(n) => Some(self.expect_str(n)?),
             None => None,
         };
-        let cli_block = self.require_decl_block(&cli_call)?;
+        let _cli_block = self.require_decl_block(&cli_call)?;
 
         let source_name = Path::new(self.path)
             .file_name()
@@ -211,70 +237,59 @@ impl<'a> Reader<'a> {
         let mut rust_items: Vec<String> = Vec::new();
         let mut externs: Vec<ExternSpec> = Vec::new();
         let mut regexes: Vec<RegexSpec> = Vec::new();
+        let mut embedded_files: Vec<EmbeddedFileSpec> = Vec::new();
         let mut lang2 = Lang2Decls::default();
 
-        // Pass 1: Read and validate every declaration inside cli do ... end.
-        let children = crate::lang2::cli_children_with_raw(cli_block, self.index, self.path, self.source)?;
-        for (raw_call, child) in children {
+        // Pass 1: Flatten and validate declarations across root and `use_dsl` fragments.
+        let mut entries = Vec::new();
+        let mut module_entries: Vec<(usize, ruby_prism::ModuleNode<'a>)> = Vec::new();
+        crate::fragments::flatten_unit_decls(0, loaded, parsed_units, &mut entries, &mut module_entries)?;
+        for entry in &entries {
+            let ur = Reader::for_unit(&parsed_units[entry.unit_idx]);
+            let child = &entry.dsl;
             match child.name.as_str() {
-                "set" => {
-                    self.read_setting(&child, &mut seen_settings, &mut pure_dsl, &mut fips_strict, &mut pqc_strict)?;
-                }
-                "args" => {
-                    let s = self.read_args(&child, &args_structs, &mut regexes)?;
-                    args_structs.push(s);
-                }
-                "enum" | "newtype" | "budget" | "resource_budget" => {
-                    lang2.read_decl(self.path, self.source, self.index, &raw_call, &args_structs)?;
-                }
+                "set" => ur.read_setting(child, &mut seen_settings, &mut pure_dsl, &mut fips_strict, &mut pqc_strict)?,
+                "embed_file" => embedded_files.push(crate::fragments::load_unit_embed_file(ur.path, ur.source, ur.index, child, r2r_core::fragments::resolve_project_root(self.path).as_deref(), &embedded_files)?),
+                "args" => args_structs.push(ur.read_args(child, &args_structs, &mut regexes)?),
+                "enum" | "newtype" | "struct" | "budget" | "resource_budget" => lang2.read_decl(ur.path, ur.source, entry.unit_idx, ur.index, &entry.raw, &args_structs)?,
                 "helper" => {
-                    let h = self.read_helper_header(child, &pending_helpers, &externs, &lang2)?;
+                    let mut h = ur.read_helper_header(DslCall::from_call(&entry.raw, ur.index, ur.path, ur.source)?, &pending_helpers, &externs, &lang2)?;
+                    h.unit_idx = entry.unit_idx;
+                    h.from_shared = loaded.units[entry.unit_idx].kind == FragmentKind::Shared;
                     pending_helpers.push(h);
                 }
                 "command" => {
-                    let c = self.read_command_header(child, &args_structs, &pending_commands)?;
+                    let mut c = ur.read_command_header(DslCall::from_call(&entry.raw, ur.index, ur.path, ur.source)?, &args_structs, &pending_commands)?;
+                    c.unit_idx = entry.unit_idx;
                     pending_commands.push(c);
                 }
                 "law" => {
-                    let l = self.read_law_header(child, &args_structs, &pending_laws)?;
+                    let mut l = ur.read_law_header(DslCall::from_call(&entry.raw, ur.index, ur.path, ur.source)?, &args_structs, &pending_laws)?;
+                    l.unit_idx = entry.unit_idx;
                     pending_laws.push(l);
                 }
-                "rust_crate" => {
-                    let c = self.read_rust_crate(&child, &crates)?;
-                    crates.push(c);
-                }
+                "rust_crate" => crates.push(ur.read_rust_crate(child, &crates)?),
                 "rust_item" => {
-                    self.check_pos_count(&child, 1, "rust_item(code)")?;
-                    self.check_allowed_kw(&child, &[])?;
-                    self.forbid_block(&child)?;
-                    rust_items.push(self.expect_str(&child.pos[0])?);
+                    ur.check_pos_count(child, 1, "rust_item(code)")?;
+                    ur.check_allowed_kw(child, &[])?;
+                    ur.forbid_block(child)?;
+                    rust_items.push(ur.expect_str(&child.pos[0])?);
                 }
-                "rust_fn" => {
-                    let e = self.read_extern(&child, &externs, &pending_helpers)?;
-                    externs.push(e);
-                }
-                "use_bindings" => {
-                    return Err(self.bad_loc(
-                        &child.loc,
-                        "E-UNSUPPORTED",
-                        "`use_bindings` is not yet supported in r2r-clap",
-                    ));
-                }
-                other => {
-                    return Err(self.bad_suggest(
-                        &child.loc,
-                        "E-READER",
-                        format!(
-                            "unknown DSL call `{other}` (valid in `cli`: {})",
-                            CLI_CALLS.join(", ")
-                        ),
-                        other,
-                        CLI_CALLS.iter().copied(),
-                    ));
-                }
+                "rust_fn" => externs.push(ur.read_extern(child, &externs, &pending_helpers)?),
+                "use_bindings" => return Err(ur.bad_loc(&child.loc, "E-UNSUPPORTED", "`use_bindings` is not yet supported in r2r-clap")),
+                other if crate::sql::is_sql_decl(other) => {}
+                other => return Err(ur.bad_suggest(&child.loc, "E-READER", format!("unknown DSL call `{other}` (valid in `cli`: {})", CLI_CALLS.join(", ")), other, CLI_CALLS.iter().copied())),
             }
         }
 
+        for (unit_idx, node) in &module_entries {
+            let ur = Reader::for_unit(&parsed_units[*unit_idx]);
+            lang2.read_module(ur.path, ur.source, *unit_idx, ur.index, node, &args_structs)?;
+        }
+
+        let sql_surface = crate::sql::parse_sql_surface(self.path, self.source, &cli_name, &version, pure_dsl, &entries, parsed_units)?;
+        let embedded_map: BTreeMap<String, String> = embedded_files.iter().map(|e| (e.as_name.clone(), embedded_file_const(&e.as_name))).collect();
+        let shared_helpers: BTreeSet<String> = pending_helpers.iter().filter(|h| h.from_shared).map(|h| h.name.clone()).collect();
         lang2.validate_against_args(self.path, self.source, self.index, &args_structs)?;
         if pending_commands.is_empty() {
             return Err(self.bad_loc(&cli_call.loc, "E-CLI-NO-COMMAND", "a cli needs at least one `command`"));
@@ -301,6 +316,7 @@ impl<'a> Reader<'a> {
                         .collect(),
                 )
             })
+            .chain(lang2.structs.iter().map(|s| (s.name.clone(), s.fields.clone())))
             .collect();
 
         // Pass 2a: Lower helper bodies with fixed-point fallibility propagation.
@@ -324,6 +340,16 @@ impl<'a> Reader<'a> {
             })
             .collect();
 
+        let wiring = self.wire_all(
+            parsed_units, &struct_fields_map, &lang2,
+            &pending_helpers, &pending_commands, &pending_laws,
+            &mut helper_sigs, &extern_sigs, &embedded_map,
+            sql_surface.as_ref(), &mut regexes,
+        )?;
+        let method_ctx = wiring.ctx;
+        let modules = wiring.modules;
+        let struct_impls = wiring.struct_impls;
+
         let mut helper_bodies: Vec<LoweredBody> = Vec::with_capacity(pending_helpers.len());
         let max_iters = pending_helpers.len() + 2;
         for _ in 0..max_iters {
@@ -334,8 +360,8 @@ impl<'a> Reader<'a> {
                 for k in &h.kw {
                     params.push((k.name.clone(), k.ty.clone()));
                 }
-                let body = self.lower_body_block(
-                    &h.block, params, h.returns.clone(), &helper_sigs, &extern_sigs, &struct_fields_map, &lang2, BodyKind::Helper,
+                let body = Reader::for_unit(&parsed_units[h.unit_idx]).lower_body_block(
+                    &h.block, params, h.returns.clone(), &helper_sigs, &extern_sigs, &struct_fields_map, &lang2, &embedded_map, sql_surface.as_ref(), BodyKind::Helper, &method_ctx,
                 )?;
                 if let Some(sig) = helper_sigs.get_mut(&h.name) {
                     if body.fallible && !sig.fallible {
@@ -365,8 +391,8 @@ impl<'a> Reader<'a> {
         // Pass 2b: Lower command run bodies.
         let mut commands: Vec<CommandSpec> = Vec::with_capacity(pending_commands.len());
         for c in pending_commands {
-            let mut body = self.lower_body_block(
-                &c.block, c.param_types, Type::string(), &helper_sigs, &extern_sigs, &struct_fields_map, &lang2, BodyKind::Command,
+            let mut body = Reader::for_unit(&parsed_units[c.unit_idx]).lower_body_block(
+                &c.block, c.param_types, Type::string(), &helper_sigs, &extern_sigs, &struct_fields_map, &lang2, &embedded_map, sql_surface.as_ref(), BodyKind::Command, &method_ctx,
             )?;
             remap_body_regexes(&mut body, &mut regexes);
             commands.push(CommandSpec {
@@ -379,22 +405,27 @@ impl<'a> Reader<'a> {
         let mut laws: Vec<LawSpec> = Vec::with_capacity(pending_laws.len());
         for l in pending_laws {
             let param_types: Vec<(String, Type)> = l.params.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
-            let mut body = self.lower_body_block(
-                &l.block, param_types, Type::bool(), &helper_sigs, &extern_sigs, &struct_fields_map, &lang2, BodyKind::Law,
+            let mut body = Reader::for_unit(&parsed_units[l.unit_idx]).lower_body_block(
+                &l.block, param_types, Type::bool(), &helper_sigs, &extern_sigs, &struct_fields_map, &lang2, &embedded_map, sql_surface.as_ref(), BodyKind::Law, &method_ctx,
             )?;
             remap_body_regexes(&mut body, &mut regexes);
             laws.push(LawSpec { name: l.name, line: l.line, forall: l.forall, cases: l.cases, params: l.params, body });
         }
 
-        // Pass 3: Reachability, unused-helper refusal, checked_ops & regex runtime splitting.
-        let (checked_ops, law_checked_ops) =
-            self.compute_reachability(&args_structs, &commands, &mut helpers, &laws, &mut regexes)?;
+        // Pass 3: Reachability, unused-helper refusal, checked_ops & stdlib runtime splitting.
+        let (checked_ops, law_checked_ops, stdlib_runtime, law_stdlib_runtime, uses_sqlite_runtime) =
+            self.compute_reachability(&args_structs, &commands, &mut helpers, &laws, &mut regexes, &shared_helpers, &modules, &struct_impls)?;
+        helpers.retain(|h| h.used_in_runtime || h.used_in_laws);
 
         Ok(CliIr {
             source: source_name, name: cli_name, version, about, pure_dsl, fips_strict, pqc_strict,
             args: args_structs, commands, helpers, laws, crates, rust_items, externs,
             checked_ops, law_checked_ops, regexes,
-            tagged_enums: lang2.tagged_enums, newtypes: lang2.newtypes, resource_budget: lang2.resource_budget,
+            tagged_enums: lang2.tagged_enums, newtypes: lang2.newtypes, structs: lang2.structs,
+            modules, struct_impls,
+            resource_budget: lang2.resource_budget,
+            embedded_files, use_dsls, stdlib_runtime, law_stdlib_runtime, uses_sqlite_runtime,
+            sql: sql_surface.map(|s| s.ir),
         })
     }
 
@@ -1011,7 +1042,7 @@ impl<'a> Reader<'a> {
         self.check_pos_count(&call, 1, "helper(name, args:, returns:, [kw:], [effects:])")?;
         self.check_allowed_kw(&call, &["args", "returns", "kw", "effects"])?;
         let declared_effects = crate::lang2::parse_optional_effects(self.path, self.source, &call)?;
-        let name = self.expect_snake(&call.pos[0])?;
+        let name = self.expect_helper_name(&call.pos[0])?;
         let args_node = self.require_kw(&call, "args")?;
         let ret_node = self.require_kw(&call, "returns")?;
         let line = self.loc_line(&call.loc);
@@ -1192,7 +1223,7 @@ impl<'a> Reader<'a> {
             .map(|((pname, _), ty)| (pname, ty))
             .collect();
 
-        Ok(PendingHelper { name, line, params, kw: kw_specs, returns, block, declared_effects })
+        Ok(PendingHelper { unit_idx: 0, from_shared: false, name, line, params, kw: kw_specs, returns, block, declared_effects })
     }
 
     fn parse_helper_kw_default(
@@ -1463,7 +1494,7 @@ impl<'a> Reader<'a> {
             }
         }
 
-        Ok(PendingCommand { name, line, args_struct, about, param_names, param_types, block: run_block, declared_effects })
+        Ok(PendingCommand { unit_idx: 0, name, line, args_struct, about, param_names, param_types, block: run_block, declared_effects })
     }
 
     fn read_law_header(
@@ -1589,6 +1620,7 @@ impl<'a> Reader<'a> {
         };
 
         Ok(PendingLaw {
+            unit_idx: 0,
             name,
             line,
             forall,
@@ -1738,17 +1770,17 @@ impl<'a> Reader<'a> {
                         "duplicate `set :rust` declaration",
                     ));
                 }
-                match val.as_str() {
-                    "none" => *pure_dsl = true,
-                    other => {
+                match parse_rust_policy_value(&val) {
+                    Some(p) => *pure_dsl = matches!(p, RustEscapePolicy::None),
+                    None => {
                         return Err(self.bad_suggest(
                             &call.pos[1].location(),
                             "E-CLI-SET",
                             format!(
-                                "unsupported value `:{other}` for `set :rust` (only `:none` is supported)"
+                                "unsupported value `:{val}` for `set :rust` (supported: :none, :allow)"
                             ),
-                            other,
-                            ["none"],
+                            &val,
+                            ["none", "allow"],
                         ));
                     }
                 }
@@ -1815,16 +1847,19 @@ impl<'a> Reader<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn lower_body_block(
+    pub(crate) fn lower_body_block(
         &self,
         block: &ruby_prism::BlockNode<'a>,
-        params: Vec<(String, Type)>,
+        mut params: Vec<(String, Type)>,
         expected_return: Type,
         helpers: &BTreeMap<String, HelperSig>,
         externs: &BTreeMap<String, ExternSig>,
         structs: &BTreeMap<String, Vec<(String, Type)>>,
         lang2: &Lang2Decls,
+        embedded_files: &BTreeMap<String, String>,
+        sql: Option<&SqlSurface>,
         kind: BodyKind,
+        ctx: &MethodCompileCtx,
     ) -> Result<LoweredBody, CompileError> {
         let Some(body_node) = block.body() else {
             return Err(self.bad_loc(&block.location(), "E-BODY", "empty body"));
@@ -1832,7 +1867,10 @@ impl<'a> Reader<'a> {
         let Some(stmts) = body_node.as_statements_node() else {
             return Err(self.bad_loc(&body_node.location(), "E-BODY", "expected statements in body"));
         };
-        let ext = ClapBodyExtension;
+        if matches!(kind, BodyKind::Command) && sql.is_some() && !params.iter().any(|(n, _)| n == "db") {
+            params.push(("db".to_string(), Type::Opaque(DB_HANDLE_TY.to_string())));
+        }
+        let ext = ClapBodyExt::new(sql, matches!(kind, BodyKind::Command));
         let cfg = BodyConfig::new(self.path, self.source, &ext)
             .with_params(params)
             .with_expected_return(expected_return)
@@ -1840,13 +1878,22 @@ impl<'a> Reader<'a> {
             .with_externs(externs.clone())
             .with_structs(structs.clone())
             .with_tagged_enums(lang2.tagged_enum_map())
-            .with_newtypes(lang2.newtype_map());
+            .with_newtypes(lang2.newtype_map())
+            .with_embedded_files(embedded_files.clone())
+            .with_method_ctx(ctx.clone())
+            .with_wrap_return_ok(matches!(kind, BodyKind::Command | BodyKind::Law));
         let mut compiler = BodyCompiler::new(cfg);
-        compiler
+        let mut body = compiler
             .compile_statements(&stmts)
-            .map_err(|err| reword_body_error(err, kind))
+            .map_err(|err| reword_body_error(err, kind))?;
+        let db_eff = ext.recorded_effects();
+        if !db_eff.is_pure() {
+            body.inferred_effects = body.inferred_effects.union(db_eff);
+        }
+        Ok(body)
     }
 
+    #[allow(clippy::type_complexity)]
     fn compute_reachability(
         &self,
         args_structs: &[ArgsStruct],
@@ -1854,7 +1901,10 @@ impl<'a> Reader<'a> {
         helpers: &mut [HelperSpec],
         laws: &[LawSpec],
         regexes: &mut [RegexSpec],
-    ) -> Result<(BTreeSet<String>, BTreeSet<String>), CompileError> {
+        shared_helpers: &BTreeSet<String>,
+        modules: &[ModuleSpec],
+        struct_impls: &[StructImplSpec],
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>, BTreeSet<String>, BTreeSet<String>, bool), CompileError> {
         let helper_map: HashMap<&str, &HelperSpec> =
             helpers.iter().map(|h| (h.name.as_str(), h)).collect();
 
@@ -1881,13 +1931,26 @@ impl<'a> Reader<'a> {
             seen
         };
 
-        let runtime_helpers = closure(commands.iter().map(|c| &c.body.used_helpers).collect());
+        let method_bodies: Vec<&LoweredMethod> = modules
+            .iter()
+            .flat_map(|m| m.methods.iter())
+            .chain(struct_impls.iter().flat_map(|s| s.methods.iter()))
+            .collect();
+        let command_helpers: BTreeSet<String> = commands
+            .iter()
+            .flat_map(|c| c.body.used_helpers.iter().cloned())
+            .collect();
+        let method_helpers: BTreeSet<String> = method_bodies
+            .iter()
+            .flat_map(|m| m.used_helpers.iter().cloned())
+            .collect();
+        let runtime_helpers = closure(vec![&command_helpers, &method_helpers]);
         let law_helpers = closure(laws.iter().map(|l| &l.body.used_helpers).collect());
 
         for h in helpers.iter_mut() {
             h.used_in_runtime = runtime_helpers.contains(&h.name);
             h.used_in_laws = law_helpers.contains(&h.name);
-            if !h.used_in_runtime && !h.used_in_laws {
+            if !h.used_in_runtime && !h.used_in_laws && !shared_helpers.contains(&h.name) {
                 return Err(self.bad_at_span(
                     self.index.whole_line_span(self.source, h.line),
                     "E-CLI-UNUSED-HELPER",
@@ -1928,6 +1991,12 @@ impl<'a> Reader<'a> {
                 live_regex_ids.insert(rid.clone());
             }
         }
+        for m in &method_bodies {
+            checked_ops.extend(m.checked_ops.iter().cloned());
+            for (rid, _) in &m.regexes {
+                live_regex_ids.insert(rid.clone());
+            }
+        }
 
         let mut law_checked_ops = BTreeSet::new();
         for l in laws {
@@ -1948,11 +2017,39 @@ impl<'a> Reader<'a> {
             }
         }
 
+        let mut stdlib_runtime = BTreeSet::new();
+        let mut law_stdlib_runtime = BTreeSet::new();
+        let mut uses_sqlite_runtime = false;
+        for c in commands {
+            stdlib_runtime.extend(c.body.stdlib_runtime.iter().cloned());
+            uses_sqlite_runtime |= c.body.uses_sqlite_runtime;
+        }
+        for h in helpers.iter().filter(|h| h.used_in_runtime) {
+            stdlib_runtime.extend(h.body.stdlib_runtime.iter().cloned());
+            uses_sqlite_runtime |= h.body.uses_sqlite_runtime;
+        }
+        for m in &method_bodies {
+            stdlib_runtime.extend(m.stdlib_runtime.iter().cloned());
+            uses_sqlite_runtime |= m.uses_sqlite_runtime;
+        }
+        for l in laws {
+            for tag in &l.body.stdlib_runtime {
+                if !stdlib_runtime.contains(tag) { law_stdlib_runtime.insert(tag.clone()); }
+            }
+            uses_sqlite_runtime |= l.body.uses_sqlite_runtime;
+        }
+        for h in helpers.iter().filter(|h| !h.used_in_runtime && h.used_in_laws) {
+            for tag in &h.body.stdlib_runtime {
+                if !stdlib_runtime.contains(tag) { law_stdlib_runtime.insert(tag.clone()); }
+            }
+            uses_sqlite_runtime |= h.body.uses_sqlite_runtime;
+        }
+
         for r in regexes.iter_mut() {
             r.runtime = live_regex_ids.contains(&r.id);
         }
 
-        Ok((checked_ops, law_checked_ops))
+        Ok((checked_ops, law_checked_ops, stdlib_runtime, law_stdlib_runtime, uses_sqlite_runtime))
     }
 
     fn find_args<'b>(
@@ -2266,6 +2363,31 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
+    fn expect_helper_name(&self, node: &ruby_prism::Node<'a>) -> Result<String, CompileError> {
+        let Some(s) = as_symbol(node) else {
+            return Err(self.bad_loc(
+                &node.location(),
+                "E-READER",
+                "expected a symbol literal",
+            ));
+        };
+        if !is_helper_name(&s) {
+            return Err(self.bad_loc(
+                &node.location(),
+                "E-READER",
+                format!("`:{s}` must be snake_case, optionally ending in `?`"),
+            ));
+        }
+        if is_rust_kw(&s) {
+            return Err(self.bad_loc(
+                &node.location(),
+                "E-READER",
+                format!("`:{s}` is a Rust keyword"),
+            ));
+        }
+        Ok(s)
+    }
+
     fn expect_camel(&self, node: &ruby_prism::Node<'a>) -> Result<String, CompileError> {
         let Some(s) = as_symbol(node) else {
             return Err(self.bad_loc(
@@ -2447,7 +2569,7 @@ fn is_crate_version(s: &str) -> bool {
         .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn intern_regex(regexes: &mut Vec<RegexSpec>, pattern: String, runtime: bool) -> String {
+pub(crate) fn intern_regex(regexes: &mut Vec<RegexSpec>, pattern: String, runtime: bool) -> String {
     if let Some(existing) = regexes.iter_mut().find(|r| r.pattern == pattern) {
         if runtime {
             existing.runtime = true;
@@ -2480,7 +2602,7 @@ fn remap_body_regexes(body: &mut LoweredBody, global: &mut Vec<RegexSpec>) {
 }
 
 /// Single-pass identifier-boundary replacement (avoids cascading collisions like RE_1 -> RE_2 -> RE_3).
-fn replace_ident_tokens(code: &str, mapping: &HashMap<String, String>) -> String {
+pub(crate) fn replace_ident_tokens(code: &str, mapping: &HashMap<String, String>) -> String {
     let bytes = code.as_bytes();
     let mut out = String::with_capacity(code.len());
     let mut i = 0;

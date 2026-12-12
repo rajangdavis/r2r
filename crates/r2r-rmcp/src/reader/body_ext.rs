@@ -1,5 +1,6 @@
-use crate::ir::{BindingSpec, EnvSpec, ExternFnSpec, LoweredSnippet};
+use crate::ir::{BindingSpec, CommandSpec, EnvSpec, ExternFnSpec, LoweredSnippet};
 use crate::reader::body_lower::compile_mcp_body;
+use crate::reader::commands::{lower_command_call_ext, lower_command_output_method, COMMAND_OUTPUT_TY};
 use r2r_core::body::{BodyCompiler, BodyConfig, ExternSig, HelperSig};
 use r2r_core::diagnostic::CompileError;
 use r2r_core::domain::{BodyExtCtx, BodyExtension, ExtCall};
@@ -11,11 +12,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// MCP-specific `BodyExtension` plugged into `r2r_core::BodyCompiler`.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct RmcpBodyExt;
+pub struct RmcpBodyExt<'a> {
+    pub commands: &'a [CommandSpec],
+    pub has_event_stream: bool,
+}
 
-impl BodyExtension for RmcpBodyExt {
+impl BodyExtension for RmcpBodyExt<'_> {
     fn handles_stmt(&self, name: &str) -> bool {
-        matches!(name, "notify" | "progress" | "log" | "write_file")
+        matches!(name, "notify" | "progress" | "log" | "write_file" | "emit_event")
     }
 
     fn handles_bare_call(&self, name: &str) -> bool {
@@ -41,7 +45,14 @@ impl BodyExtension for RmcpBodyExt {
                 | "write_file"
                 | "result"
                 | "cancelled?"
+                | "command"
+                | "emit_event"
+                | "latest_event_seq"
         )
+    }
+
+    fn handles_receiver_call(&self, name: &str) -> bool {
+        matches!(name, "status" | "stdout" | "stderr" | "ok?" | "truncated?")
     }
 
     fn lower_stmt(
@@ -67,6 +78,33 @@ impl BodyExtension for RmcpBodyExt {
                 }
                 Ok(Some(format!(
                     "std::fs::write(&{}, &{}).map_err(|e| e.to_string())?;",
+                    call.args[0].0, call.args[1].0
+                )))
+            }
+            "emit_event" => {
+                if !self.has_event_stream {
+                    return Err(ctx.bad(
+                        call.byte_start,
+                        call.byte_end,
+                        "`emit_event` requires an `event_stream` declaration on this MCP server",
+                    ));
+                }
+                if call.args.len() != 2 || !call.kw.is_empty() {
+                    return Err(ctx.bad(
+                        call.byte_start,
+                        call.byte_end,
+                        "`emit_event` expects 2 positional string arguments (kind, payload)",
+                    ));
+                }
+                if call.args[0].1 != Type::string() || call.args[1].1 != Type::string() {
+                    return Err(ctx.bad(
+                        call.byte_start,
+                        call.byte_end,
+                        "`emit_event` expects string arguments (kind, payload)",
+                    ));
+                }
+                Ok(Some(format!(
+                    "let _ = events::emit_raw((&*({})).to_string(), (&*({})).to_string());",
                     call.args[0].0, call.args[1].0
                 )))
             }
@@ -134,8 +172,76 @@ impl BodyExtension for RmcpBodyExt {
                     Type::string(),
                 )))
             }
+            "command" => Ok(Some(lower_command_call_ext(self.commands, ctx, call)?)),
+            "emit_event" => {
+                if !self.has_event_stream {
+                    return Err(ctx.bad(
+                        call.byte_start,
+                        call.byte_end,
+                        "`emit_event` requires an `event_stream` declaration on this MCP server",
+                    ));
+                }
+                if call.args.len() != 2 || !call.kw.is_empty() {
+                    return Err(ctx.bad(
+                        call.byte_start,
+                        call.byte_end,
+                        "`emit_event` expects 2 positional string arguments (kind, payload)",
+                    ));
+                }
+                if call.args[0].1 != Type::string() || call.args[1].1 != Type::string() {
+                    return Err(ctx.bad(
+                        call.byte_start,
+                        call.byte_end,
+                        "`emit_event` expects string arguments (kind, payload)",
+                    ));
+                }
+                Ok(Some((
+                    format!(
+                        "(events::emit_raw((&*({})).to_string(), (&*({})).to_string()) as i64)",
+                        call.args[0].0, call.args[1].0
+                    ),
+                    Type::i64(),
+                )))
+            }
+            "latest_event_seq" => {
+                if !self.has_event_stream {
+                    return Err(ctx.bad(
+                        call.byte_start,
+                        call.byte_end,
+                        "`latest_event_seq` requires an `event_stream` declaration on this MCP server",
+                    ));
+                }
+                if !call.args.is_empty() || !call.kw.is_empty() {
+                    return Err(ctx.bad(
+                        call.byte_start,
+                        call.byte_end,
+                        "`latest_event_seq` takes no arguments",
+                    ));
+                }
+                Ok(Some(("(events::latest_seq() as i64)".to_string(), Type::i64())))
+            }
             _ => Ok(None),
         }
+    }
+
+    fn lower_receiver_call(
+        &self,
+        ctx: &mut BodyExtCtx<'_>,
+        recv_code: &str,
+        recv_ty: &Type,
+        call: &ExtCall<'_>,
+    ) -> Result<Option<(String, Type)>, CompileError> {
+        if !matches!(recv_ty, Type::Opaque(n) if n == COMMAND_OUTPUT_TY) {
+            return Ok(None);
+        }
+        if !call.args.is_empty() || !call.kw.is_empty() {
+            return Err(ctx.bad(
+                call.byte_start,
+                call.byte_end,
+                format!("`{}.{}` takes no arguments", COMMAND_OUTPUT_TY, call.name),
+            ));
+        }
+        Ok(lower_command_output_method(recv_code, call.name))
     }
 }
 
@@ -152,6 +258,25 @@ pub struct LowerCtx<'a> {
     pub newtypes: &'a BTreeMap<String, NewtypeSpec>,
     pub bindings: &'a BTreeSet<String>,
     pub binding_specs: &'a BTreeMap<String, BindingSpec>,
+    pub sql_queries: &'a BTreeMap<String, r2r_sql::QuerySpec>,
+    pub sql_executes: &'a BTreeMap<String, r2r_sql::ExecuteSpec>,
+    /// True inside tool/resource/prompt bodies where `&self.db` is available.
+    pub db_access: bool,
+    /// Shared collector for body regex literals interned while lowering.
+    pub body_regexes: &'a std::cell::RefCell<Vec<(String, String)>>,
+    /// Compile-time embedded file symbols (`as_name -> EMBEDDED_<SYM>`).
+    pub embedded_files: &'a BTreeMap<String, String>,
+    /// Shared collector for pure-`.rbst` stdlib runtime helper tags.
+    pub stdlib_runtime: &'a std::cell::RefCell<BTreeSet<String>>,
+    pub checked_ops: &'a std::cell::RefCell<BTreeSet<String>>,
+    /// Set to `true` when any lowered body invokes `Sqlite.*` runtime helpers.
+    pub uses_sqlite_runtime: &'a std::cell::Cell<bool>,
+    /// Declared zero-trust commands available in this MCP server.
+    pub commands: &'a [CommandSpec],
+    /// True when `event_stream` is declared on this MCP server.
+    pub has_event_stream: bool,
+    /// Module/struct-method dispatch context threaded into core body lowering.
+    pub method_ctx: &'a r2r_core::body::struct_methods::MethodCompileCtx,
 }
 
 /// Lower one MCP `do |...| ... end` block into a `LoweredSnippet`.
@@ -162,33 +287,51 @@ pub fn lower_mcp_block(
     expected_return: Option<Type>,
 ) -> Result<LoweredSnippet, CompileError> {
     let snippet_src = String::from_utf8_lossy(block.location().as_slice());
-    if needs_mcp_lowerer(&snippet_src, ctx) {
+    if crate::reader::packs::block_has_pack_annotations(block) || needs_mcp_lowerer(&snippet_src, ctx) {
         return compile_mcp_body(ctx, block, params, expected_return);
     }
 
-    let ext = RmcpBodyExt;
+    let ext = RmcpBodyExt { commands: ctx.commands, has_event_stream: ctx.has_event_stream };
     let mut config = BodyConfig::new(ctx.path, ctx.source, &ext)
         .with_params(params)
         .with_helpers(ctx.helpers.clone())
         .with_externs(ctx.externs.clone())
         .with_structs(ctx.structs.clone())
         .with_tagged_enums(ctx.tagged_enums.clone())
-        .with_newtypes(ctx.newtypes.clone());
+        .with_newtypes(ctx.newtypes.clone())
+        .with_embedded_files(ctx.embedded_files.clone())
+        .with_method_ctx(ctx.method_ctx.clone());
     if let Some(ret) = expected_return {
         config = config.with_expected_return(ret);
     }
     let mut compiler = BodyCompiler::new(config);
     let lowered = compiler.compile_block(block)?;
+    if !lowered.stdlib_runtime.is_empty() {
+        ctx.stdlib_runtime.borrow_mut().extend(lowered.stdlib_runtime);
+    }
+    if !lowered.checked_ops.is_empty() {
+        ctx.checked_ops.borrow_mut().extend(lowered.checked_ops);
+    }
+    if lowered.uses_sqlite_runtime {
+        ctx.uses_sqlite_runtime.set(true);
+    }
 
-    let mut effects = Vec::new();
+    let mut effects = r2r_core::mask_to_effects(lowered.inferred_effects);
     if snippet_src.contains("http_get(")
         || snippet_src.contains("http_post(")
         || snippet_src.contains("fetch(")
     {
         effects.push(Effect::Net);
     }
-    if snippet_src.contains("read_file(") || snippet_src.contains("write_file(") {
+    if snippet_src.contains("read_file(")
+        || snippet_src.contains("write_file(")
+        || snippet_src.contains("emit_event")
+        || snippet_src.contains("latest_event_seq")
+    {
         effects.push(Effect::Io);
+    }
+    if contains_bare_command_call(&snippet_src) {
+        effects.push(Effect::Proc);
     }
     if lowered.fallible {
         effects.push(Effect::Fallible);
@@ -200,8 +343,18 @@ pub fn lower_mcp_block(
         effects.push(Effect::Extern);
     }
 
+    let mut rust_code = lowered.code;
+    if !lowered.regexes.is_empty() {
+        let mut map = Vec::with_capacity(lowered.regexes.len());
+        for (old, pat) in &lowered.regexes {
+            let new = intern_body_regex(ctx.body_regexes, pat.clone());
+            map.push((old.clone(), new));
+        }
+        rust_code = rewrite_regex_refs(&rust_code, &map);
+    }
+
     Ok(LoweredSnippet {
-        rust_code: lowered.code,
+        rust_code,
         return_ty: lowered.ty,
         fallible: lowered.fallible,
         uses_async: lowered.uses_async,
@@ -216,6 +369,10 @@ pub fn lower_mcp_block(
 }
 
 fn needs_mcp_lowerer(snippet: &str, ctx: &LowerCtx<'_>) -> bool {
+    let sql_enabled = !ctx.sql_queries.is_empty() || !ctx.sql_executes.is_empty();
+    if sql_enabled && (snippet.contains("db.") || snippet.contains("json(")) {
+        return true;
+    }
     if snippet.contains("rust(:")
         || snippet.contains("setting(:")
         || snippet.contains("env(:")
@@ -235,6 +392,12 @@ fn needs_mcp_lowerer(snippet: &str, ctx: &LowerCtx<'_>) -> bool {
         || snippet.contains("protocol_version")
         || snippet.contains("request_id")
         || snippet.contains("progress_token")
+        || snippet.contains("delete_prefix")
+        || snippet.contains("delete_suffix")
+        || snippet.contains("gsub(/")
+        || snippet.contains("sub(/")
+        || snippet.contains("replace(/")
+        || contains_bare_command_call(snippet)
     {
         return true;
     }
@@ -313,9 +476,12 @@ pub fn unwrap_body_block<'a>(
 ) -> Option<ruby_prism::BlockNode<'a>> {
     let body = block.body()?;
     let stmts = body.as_statements_node()?;
-    let mut iter = stmts.body().iter();
-    let first = iter.next()?;
-    if iter.next().is_some() {
+    let mut non_meta = stmts
+        .body()
+        .iter()
+        .filter(|n| !crate::reader::packs::is_pack_annotation_node(n));
+    let first = non_meta.next()?;
+    if non_meta.next().is_some() {
         return None;
     }
     let call = first.as_call_node()?;
@@ -384,4 +550,66 @@ pub fn unwrap_parens<'a>(mut node: ruby_prism::Node<'a>) -> ruby_prism::Node<'a>
         node = first;
     }
     node
+}
+
+/// Intern one Rust-translated regex pattern, returning its deterministic static name.
+pub fn intern_body_regex(
+    regs: &std::cell::RefCell<Vec<(String, String)>>,
+    translated: String,
+) -> String {
+    let mut regs = regs.borrow_mut();
+    if let Some((name, _)) = regs.iter().find(|(_, p)| p == &translated) {
+        return name.clone();
+    }
+    let name = format!("__RE_BODY_{}", regs.len());
+    regs.push((name.clone(), translated));
+    name
+}
+
+/// Rewrite `RE_N` static references emitted by the core body compiler to their
+/// interned `__RE_BODY_N` names. Only whole `RE_<digits>` tokens are touched.
+fn contains_bare_command_call(snippet: &str) -> bool {
+    for needle in ["command(", "command :"] {
+        let mut offset = 0;
+        while let Some(pos) = snippet[offset..].find(needle) {
+            let idx = offset + pos;
+            let boundary = idx == 0 || {
+                let prev = snippet.as_bytes()[idx - 1];
+                !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'.' || prev == b':')
+            };
+            if boundary {
+                return true;
+            }
+            offset = idx + needle.len();
+        }
+    }
+    false
+}
+
+pub(crate) fn rewrite_regex_refs(code: &str, map: &[(String, String)]) -> String {
+    if map.is_empty() {
+        return code.to_string();
+    }
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if at_boundary && code[i..].starts_with("RE_") {
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let token = &code[i..j];
+            if let Some((_, new)) = map.iter().find(|(old, _)| old.as_str() == token) {
+                out.push_str(new);
+                i = j;
+                continue;
+            }
+        }
+        let ch = code[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }

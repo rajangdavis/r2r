@@ -29,6 +29,27 @@ pub fn build_reflection(ir: &ZeroCoreIr) -> ReflectionTable {
         });
     }
 
+    for bf in &ir.bitflags {
+        let fields = bf
+            .flags
+            .iter()
+            .map(|fl| ReflectField {
+                name: fl.name.clone(),
+                kind: "flag".to_string(),
+                dsl_type: "u64".to_string(),
+                rust_type: "u64".to_string(),
+                optional: false,
+                constraints: ConstraintSummary::default(),
+            })
+            .collect();
+        types.push(ReflectType {
+            name: bf.name.clone(),
+            kind: "bitflags".to_string(),
+            line: bf.span.line,
+            fields,
+        });
+    }
+
     for st in &ir.states {
         let fields = st
             .fields

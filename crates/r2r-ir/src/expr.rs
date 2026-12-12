@@ -10,10 +10,14 @@ use crate::types::{ArithMode, IrType};
 pub enum IrLit {
     Unit,
     Bool(bool),
-    I32(i32),
-    I64(i64),
+    U8(u8),
+    U16(u16),
     U32(u32),
     U64(u64),
+    Usize(usize),
+    I32(i32),
+    I64(i64),
+    F32(f32),
     F64(f64),
     Str(String),
     Bytes(Vec<u8>),
@@ -96,6 +100,31 @@ pub enum IrExpr {
         else_expr: Box<IrExpr>,
     },
     Try(Box<IrExpr>),
+    Cast {
+        expr: Box<IrExpr>,
+        ty: IrType,
+    },
+    MethodCall {
+        receiver: Box<IrExpr>,
+        method: String,
+        args: Vec<IrExpr>,
+    },
+    OptionLit(Option<Box<IrExpr>>),
+    ArrayRepeat {
+        value: Box<IrExpr>,
+        len: usize,
+    },
+    Fold {
+        start: Box<IrExpr>,
+        end: Box<IrExpr>,
+        inclusive: bool,
+        max_iters: u64,
+        init: Box<IrExpr>,
+        acc_var: String,
+        item_var: String,
+        body: Vec<IrStmt>,
+    },
+    Block(Vec<IrStmt>),
 }
 
 /// Pattern in a [`MatchArm`].
@@ -129,6 +158,16 @@ pub enum IrStmt {
     },
     Assign {
         target: String,
+        value: IrExpr,
+    },
+    AssignField {
+        target: String,
+        field: String,
+        value: IrExpr,
+    },
+    AssignIndex {
+        target: String,
+        index: IrExpr,
         value: IrExpr,
     },
     If {

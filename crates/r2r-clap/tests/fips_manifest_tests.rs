@@ -279,7 +279,7 @@ fn set_refusals_emit_e_cli_set() {
     let bad_cases = [
         ("unknown key", "set :unknown, :val"),
         ("invalid fips value", "set :fips, :loose"),
-        ("invalid rust value", "set :rust, :allow"),
+        ("invalid rust value", "set :rust, :bogus"),
         ("too few args", "set :fips"),
         ("too many args", "set :fips, :strict, :extra"),
         ("non-symbol key", r#"set "fips", :strict"#),

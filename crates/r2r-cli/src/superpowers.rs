@@ -1,5 +1,9 @@
+#[path = "verify_anneal.rs"]
+mod verify_anneal;
+
 use crate::runtime::{default_registry, default_suite, read_source_file};
 use r2r_core::{BuildManifest, CompilePolicy, EvolutionReport, ReflectionTable};
+use verify_anneal::{build_pcc_ledger, parse_anneal_profile, resolve_anneal_result};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -20,11 +24,25 @@ struct VerifyJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pcc_ledger: Option<r2r_core::PccLedger>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     kani_harnesses: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kani_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kani_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anneal_profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anneal_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anneal_roots: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anneal_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anneal_receipt: Option<r2r_core::anneal_emit::ReceiptV3>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anneal_bundle: Option<r2r_core::anneal_emit::AnnealBundle>,
 }
 
 #[derive(Serialize)]
@@ -40,6 +58,8 @@ fn is_excluded_verify_path(rel: &str) -> bool {
         || rel.starts_with("target/")
         || rel == "sandbox"
         || rel.starts_with("sandbox/")
+        || rel == "anneal"
+        || rel.starts_with("anneal/")
 }
 
 fn collect_emitted_files(
@@ -173,13 +193,30 @@ fn resolve_kani_source(
     Ok((kani_src, harness_count, note))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_verify(
     target: &str,
     receipt: bool,
     html: bool,
     kani: bool,
+    anneal: bool,
+    strict: bool,
+    anneal_profile: &str,
+    diff: bool,
+    seed: &str,
+    cases: &str,
     format: &str,
 ) -> Result<String, String> {
+    if strict && !anneal {
+        return Err("--strict currently requires --anneal (fail-closed)".to_string());
+    }
+    if !anneal_profile.is_empty() && !anneal {
+        return Err("--anneal-profile requires --anneal (fail-closed)".to_string());
+    }
+    let profile_choice = parse_anneal_profile(anneal_profile)?;
+    if diff {
+        return crate::tier0::run_verify_diff(target, seed, cases, format);
+    }
     let (manifest, reflection, actual_files, out_dir) = load_verify_target(target)?;
     let mismatches = match manifest.verify_artifacts(&actual_files) {
         Ok(()) => Vec::new(),
@@ -206,9 +243,16 @@ pub fn run_verify(
                 mismatches,
                 receipt_mode,
                 receipt: None,
+                pcc_ledger: None,
                 kani_harnesses: None,
                 kani_source: None,
                 kani_note: None,
+                anneal_profile: None,
+                anneal_status: None,
+                anneal_roots: None,
+                anneal_note: None,
+                anneal_receipt: None,
+                anneal_bundle: None,
             };
             let json = serde_json::to_string_pretty(&payload)
                 .map_err(|e| format!("failed to serialize verify JSON: {e}"))?;
@@ -221,18 +265,41 @@ pub fn run_verify(
         ));
     }
 
-    let receipt_text = match receipt_mode {
-        "html" => Some(manifest.format_receipt_html()),
-        "text" => Some(manifest.format_receipt()),
-        _ => None,
-    };
-
     let (kani_source, kani_harnesses, kani_note) = if kani {
         let (src, count, note) =
             resolve_kani_source(&manifest, reflection.as_ref(), out_dir.as_deref())?;
         (Some(src), Some(count), Some(note))
     } else {
         (None, None, None)
+    };
+
+    let anneal_outcome = if anneal {
+        Some(resolve_anneal_result(target, &manifest, out_dir.as_deref(), strict, profile_choice)?)
+    } else {
+        None
+    };
+    let pcc_ledger = (kani || anneal).then(|| {
+        build_pcc_ledger(reflection.as_ref(), kani_source.as_deref(), anneal_outcome.as_ref())
+    });
+    if strict {
+        if let Some(ledger) = &pcc_ledger {
+            if ledger.has_unverified_anneal_failure() || !ledger.is_anneal_verified() {
+                return Err(
+                    "--anneal --strict FAILED (fail-closed): PCC ledger reports unverified or tainted Anneal proof"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    let manifest = match &pcc_ledger {
+        Some(ledger) => manifest.with_pcc_ledger(ledger.clone()),
+        None => manifest,
+    };
+
+    let receipt_text = match receipt_mode {
+        "html" => Some(manifest.format_receipt_html()),
+        "text" => Some(manifest.format_receipt()),
+        _ => None,
     };
 
     if format == "json" {
@@ -246,31 +313,38 @@ pub fn run_verify(
             mismatches: Vec::new(),
             receipt_mode,
             receipt: receipt_text,
+            pcc_ledger,
             kani_harnesses,
             kani_source,
             kani_note,
+            anneal_profile: anneal_outcome.as_ref().map(|a| a.profile.to_string()),
+            anneal_status: anneal_outcome.as_ref().map(|a| a.status.to_string()),
+            anneal_roots: anneal_outcome.as_ref().map(|a| a.roots.clone()),
+            anneal_note: anneal_outcome.as_ref().map(|a| a.note.clone()),
+            anneal_receipt: anneal_outcome.as_ref().and_then(|a| a.receipt.clone()),
+            anneal_bundle: anneal_outcome.as_ref().map(|a| a.bundle.clone()),
         };
         return serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("failed to serialize verify JSON: {e}"));
     }
 
-    if html && !kani {
-        return Ok(receipt_text.unwrap_or_default().trim_end().to_string());
-    }
-    if receipt && !html && !kani {
+    if html || receipt {
         return Ok(receipt_text.unwrap_or_default().trim_end().to_string());
     }
 
     let mut out = String::new();
-    if let Some(r) = receipt_text {
-        out.push_str(r.trim_end());
-    }
     if let (Some(note), Some(src)) = (kani_note, kani_source) {
         if !out.is_empty() {
             out.push_str("\n\n");
         }
         let _ = writeln!(out, "{note}");
         out.push_str(src.trim_end());
+    }
+    if let Some(outcome) = &anneal_outcome {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let _ = writeln!(out, "{}", outcome.note);
     }
     if out.is_empty() {
         let _ = writeln!(out, "verified: {} ({})", manifest.unit_name, manifest.compiler);

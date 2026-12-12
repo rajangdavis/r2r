@@ -1,7 +1,7 @@
 use crate::body::{
     body_err_code, parse_f64_node, parse_i128_node, strip_outer_parens, Lowerer, BINARY_OPS,
 };
-use crate::body_ext::{format_cast_code, CAST_METHODS};
+use crate::body_ext::{format_cast_code, BITFLAGS_BINARY_METHODS, CAST_METHODS};
 use crate::ir::{to_pascal_case, ZeroType};
 use r2r_core::prism_util::as_bool;
 use r2r_core::CompileError;
@@ -172,6 +172,9 @@ impl<'a> Lowerer<'a> {
         if let Some(unless_node) = node.as_unless_node() {
             return self.lower_unless_expr(&unless_node, env);
         }
+        if let Some(case_node) = node.as_case_node() {
+            return self.lower_case_expr(&case_node, env);
+        }
         if let Some(call) = node.as_call_node() {
             return self.lower_call(&call, env);
         }
@@ -225,6 +228,9 @@ impl<'a> Lowerer<'a> {
                 "TAU" => Ok(ExprOut::plain("core::f64::consts::TAU".to_string(), true)),
                 _ => Err(self.err(&cp.location(), format!("unknown `Math::{variant_raw}` constant"))),
             };
+        }
+        if let Some(res) = self.lower_bitflags_const_path(cp, &enum_name, &variant_raw) {
+            return res;
         }
         let variant_pascal = to_pascal_case(&variant_raw);
         let Some(en) = self.ctx.ir.enums.iter().find(|e| e.name == enum_name) else {
@@ -319,6 +325,13 @@ impl<'a> Lowerer<'a> {
             if cname == "Math" {
                 return self.lower_math_call(call, &name, &args, env);
             }
+            if cname == "Crypto" {
+                return self.lower_crypto_call(call, &name, &args, env);
+            }
+            if name == "from_bits" && args.len() == 1 && self.ctx.ir.bitflags.iter().any(|b| b.name == cname) {
+                let bits = self.lower_expr(&args[0], env)?;
+                return Ok(ExprOut::plain(format!("{cname}::from_bits({})", strip_outer_parens(&bits.code)), true));
+            }
             if name == "new" && args.is_empty() && self.ctx.ir.states.iter().any(|s| s.name == cname) {
                 return Ok(ExprOut::state(format!("{cname}::new()"), cname, true));
             }
@@ -332,6 +345,7 @@ impl<'a> Lowerer<'a> {
                 "-@" => return Ok(ExprOut::plain(format!("(-{})", recv.wrap()), true)),
                 "+@" => return Ok(recv),
                 "len" => return Ok(ExprOut::plain(format!("{}.len()", recv.wrap()), true)),
+                "bits" => return Ok(ExprOut::plain(format!("{}.bits()", recv.wrap()), true)),
                 _ => {}
             }
             if let Some((_, target, needs_float)) = CAST_METHODS.iter().find(|(m, _, _)| *m == name) {
@@ -412,6 +426,10 @@ impl<'a> Lowerer<'a> {
         if args.len() == 1 && BINARY_ARITH_INT_METHODS.contains(&name.as_str()) {
             let rhs = self.lower_expr(&args[0], env)?;
             return Ok(ExprOut::plain(format!("{}.{name}({})", recv.wrap(), rhs.code), true));
+        }
+        if args.len() == 1 && BITFLAGS_BINARY_METHODS.contains(&name.as_str()) {
+            let rhs = self.lower_expr(&args[0], env)?;
+            return Ok(ExprOut::plain(format!("{}.{name}({})", recv.wrap(), strip_outer_parens(&rhs.code)), true));
         }
         if args.len() == 1 && CHECKED_INT_METHODS.contains(&name.as_str()) {
             let rhs = self.lower_expr(&args[0], env)?;

@@ -22,18 +22,7 @@ fn diag_at_start(path: &str, code: &str, msg: impl Into<String>) -> Diagnostic {
 
 /// Validate a binding identifier (`use_bindings :name`) against traversal characters.
 pub fn validate_binding_name(diag_path: &str, name: &str) -> Result<(), CompileError> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(CompileError::from_diagnostic(diag_at_start(
-            diag_path,
-            "E-RMCP-BINDING",
-            format!("invalid binding name `{name}`; expected ASCII identifier"),
-        )));
-    }
-    Ok(())
+    r2r_core::bindings::validate_binding_name(diag_path, name, "E-RMCP-BINDING")
 }
 
 /// Load and parse `<app_root>/bindings/<name>.rb` natively via Prism.

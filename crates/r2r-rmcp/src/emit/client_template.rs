@@ -65,7 +65,11 @@ const SERVER: &str = __NAME__;
 const BIN: &str = __BIN__;
 const ADDR_VAR: &str = __ADDR_VAR__;
 const HTTP_PATH: &str = __HTTP_PATH__;
-__DEFAULT_ADDR____AUTH_VAR__const SESSION_HEADER: &str = "Mcp-Session-Id";
+const PART_NAME: &str = __PART_NAME__;
+/// Opt-in Server-Sent Events route advertised by the server, if any.
+pub const EVENTS_ROUTE: Option<&str> = __EVENTS_ROUTE__;
+__DEFAULT_ADDR____AUTH_VAR____SSE_AUTH__
+const SESSION_HEADER: &str = "Mcp-Session-Id";
 const EVENT_STREAM: &str = "text/event-stream";
 const JSON: &str = "application/json";
 const MAX_JSON: usize = 16 * 1024 * 1024;
@@ -96,10 +100,39 @@ async fn http_send(request: Request<Full<Bytes>>) -> Result<http::Response<Incom
 }
 
 async fn body_of(response: http::Response<Incoming>, max: usize) -> Result<Vec<u8>, HttpError> {
-    match Limited::new(response.into_body(), max).collect().await {
-        Ok(body) => Ok(body.to_bytes().to_vec()),
-        Err(_) => Err(StreamableHttpError::ResponseBodyTooLarge { max_size: max }),
+    let is_gzip = response
+        .headers()
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value.split(',').any(|token| {
+                let token = token.trim();
+                token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip")
+            })
+        })
+        .unwrap_or(false);
+    let raw = match Limited::new(response.into_body(), max).collect().await {
+        Ok(body) => body.to_bytes().to_vec(),
+        Err(_) => return Err(StreamableHttpError::ResponseBodyTooLarge { max_size: max }),
+    };
+    if is_gzip {
+        decode_gzip_bounded(&raw, max)
+    } else {
+        Ok(raw)
     }
+}
+
+fn decode_gzip_bounded(raw: &[u8], max: usize) -> Result<Vec<u8>, HttpError> {
+    use std::io::Read;
+    let mut decoder = flate2::read::GzDecoder::new(raw).take((max as u64).saturating_add(1));
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).map_err(|error| {
+        StreamableHttpError::UnexpectedServerResponse(format!("bad gzip response: {error}").into())
+    })?;
+    if out.len() > max {
+        return Err(StreamableHttpError::ResponseBodyTooLarge { max_size: max });
+    }
+    Ok(out)
 }
 
 // Named apart from tool functions to avoid collisions with tools named `request`.
@@ -142,6 +175,7 @@ impl StreamableHttpClient for TcpHttpClient {
         let req = http_request(Method::POST, &uri, auth_header, custom_headers, session_id.as_deref())
             .header(http::header::CONTENT_TYPE, JSON)
             .header(http::header::ACCEPT, format!("{EVENT_STREAM}, {JSON}"))
+            .header(http::header::ACCEPT_ENCODING, "gzip")
             .body(Full::new(Bytes::from(json)))
             .map_err(io_error)?;
         let response = http_send(req).await?;
@@ -257,25 +291,71 @@ impl StreamableHttpClient for TcpHttpClient {
     }
 }
 
-// Execute one MCP tool call and return the joined text response.
-async fn call(
-    tool: &'static str,
-    args: serde_json::Map<String, serde_json::Value>,
-) -> Result<String, String> {
-    let addr = addr();
-    if TcpStream::connect(addr).await.is_err() {
-        return Err(format!(
+type ServedClient = Arc<rmcp::service::RunningService<rmcp::RoleClient, ()>>;
+
+struct SessionSlot {
+    gen: u64,
+    client: Option<ServedClient>,
+}
+
+static SESSION: std::sync::OnceLock<tokio::sync::Mutex<SessionSlot>> = std::sync::OnceLock::new();
+
+fn session_slot() -> &'static tokio::sync::Mutex<SessionSlot> {
+    SESSION.get_or_init(|| tokio::sync::Mutex::new(SessionSlot { gen: 0, client: None }))
+}
+
+fn connect_failure(error: &str, addr: &str) -> String {
+    let lowered = error.to_ascii_lowercase();
+    let unreachable = [
+        "connection refused",
+        "connect error",
+        "tcp connect",
+        "unreachable",
+        "timed out",
+        "name or service not known",
+        "os error 111",
+    ]
+    .iter()
+    .any(|needle| lowered.contains(needle));
+    if unreachable {
+        format!(
             "the {SERVER} server at {addr} is not reachable; start it with `{BIN} serve` or set {ADDR_VAR} to its host:port"
-        ));
+        )
+    } else {
+        error.to_string()
     }
+}
+
+async fn connect_session() -> Result<ServedClient, String> {
+    let addr = addr();
 __CLIENT_CONFIG__
     let transport = StreamableHttpClientTransport::with_client(TcpHttpClient, config);
-    let client = ().serve(transport).await.map_err(|e| e.to_string())?;
-    let result = client
-        .call_tool(CallToolRequestParams::new(tool).with_arguments(args))
-        .await;
-    let _ = client.cancel().await;
-    let result = result.map_err(|e| e.to_string())?;
+    ().serve(transport)
+        .await
+        .map(Arc::new)
+        .map_err(|error| connect_failure(&error.to_string(), addr))
+}
+
+async fn cached_session() -> Result<(u64, ServedClient), String> {
+    let mut slot = session_slot().lock().await;
+    if let Some(client) = slot.client.clone() {
+        return Ok((slot.gen, client));
+    }
+    let client = connect_session().await?;
+    slot.gen += 1;
+    slot.client = Some(client.clone());
+    Ok((slot.gen, client))
+}
+
+async fn invalidate_session(generation: u64) {
+    let mut slot = session_slot().lock().await;
+    if slot.gen == generation {
+        slot.client = None;
+        slot.gen += 1;
+    }
+}
+
+fn finish_call(result: rmcp::model::CallToolResult) -> Result<String, String> {
     let text = result
         .content
         .iter()
@@ -287,6 +367,166 @@ __CLIENT_CONFIG__
         Err(text)
     } else {
         Ok(text)
+    }
+}
+
+fn expired_or_dead(error: &str) -> (bool, bool) {
+    let lowered = error.to_ascii_lowercase();
+    let expired = lowered.contains("session expired")
+        || lowered.contains("sessionexpired")
+        || lowered.contains("http 404");
+    let dead = expired
+        || [
+            "transport closed",
+            "transport channel closed",
+            "transport send",
+            "connection reset",
+            "connection closed",
+            "connection aborted",
+            "incomplete message",
+            "broken pipe",
+            "unexpected eof",
+            "unexpected end of stream",
+            "channel closed",
+            "error sending request",
+        ]
+        .iter()
+        .any(|needle| lowered.contains(needle));
+    (expired, dead)
+}
+
+// Execute one MCP tool call against the resident session and return its text reply.
+async fn call(
+    tool: &'static str,
+    args: serde_json::Map<String, serde_json::Value>,
+    read_only: bool,
+) -> Result<String, String> {
+    let (generation, client) = cached_session().await?;
+    let first = client
+        .call_tool(CallToolRequestParams::new(tool).with_arguments(args.clone()))
+        .await;
+    let error = match first {
+        Ok(result) => return finish_call(result),
+        Err(error) => error.to_string(),
+    };
+    let (expired, dead) = expired_or_dead(&error);
+    if !dead {
+        return Err(error);
+    }
+    invalidate_session(generation).await;
+    if !expired && !read_only {
+        // Mid-flight transport failure on a mutating call: the server may have
+        // executed it, so surface the error instead of risking double execution.
+        return Err(error);
+    }
+    let (_, client) = cached_session().await?;
+    let retried = client
+        .call_tool(CallToolRequestParams::new(tool).with_arguments(args))
+        .await
+        .map_err(|e| e.to_string())?;
+    finish_call(retried)
+}
+
+fn next_backoff(backoff: std::time::Duration, max: std::time::Duration) -> std::time::Duration {
+    let doubled = backoff.saturating_mul(2);
+    if doubled > max { max } else { doubled }
+}
+
+/// Subscribe to the server's Server-Sent Events route, reconnecting with
+/// `?since=` / `Last-Event-ID` resume support. Frame tuples are
+/// `(source_part, event_kind, data)`.
+pub async fn subscribe_events(tx: tokio::sync::mpsc::UnboundedSender<(String, String, String)>) {
+    let Some(route) = EVENTS_ROUTE else { return; };
+    let mut last_seq: u64 = 0;
+    let mut backoff = std::time::Duration::from_millis(250);
+    const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+    loop {
+        if tx.is_closed() { return; }
+        let token = match sse_auth_token() {
+            Ok(token) => token,
+            Err(reason) => {
+                if tx.send((PART_NAME.to_string(), "sse.error".to_string(), reason)).is_err() { return; }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        let uri_path = if last_seq > 0 { format!("{route}?since={last_seq}") } else { route.to_string() };
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri(format!("http://{}{}", addr(), uri_path))
+            .header(http::header::HOST, addr())
+            .header(http::header::ACCEPT, EVENT_STREAM)
+            .header(http::header::CACHE_CONTROL, "no-cache");
+        if last_seq > 0 {
+            builder = builder.header("Last-Event-ID", last_seq.to_string());
+        }
+        if let Some(token) = token.as_deref() {
+            builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let req = match builder.body(Full::new(Bytes::new())) {
+            Ok(req) => req,
+            Err(error) => {
+                let _ = tx.send((PART_NAME.to_string(), "sse.reconnecting".to_string(), error.to_string()));
+                tokio::time::sleep(backoff).await;
+                backoff = next_backoff(backoff, MAX_BACKOFF);
+                continue;
+            }
+        };
+        let response = match http_send(req).await {
+            Ok(response) => response,
+            Err(error) => {
+                if tx.send((PART_NAME.to_string(), "sse.reconnecting".to_string(), error.to_string())).is_err() { return; }
+                tokio::time::sleep(backoff).await;
+                backoff = next_backoff(backoff, MAX_BACKOFF);
+                continue;
+            }
+        };
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+            let _ = tx.send((PART_NAME.to_string(), "sse.unsupported".to_string(), format!("HTTP {}", status.as_u16())));
+            return;
+        }
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            if tx.send((PART_NAME.to_string(), "sse.auth_error".to_string(), format!("HTTP {}", status.as_u16()))).is_err() { return; }
+            tokio::time::sleep(backoff).await;
+            backoff = next_backoff(backoff, MAX_BACKOFF);
+            continue;
+        }
+        if !status.is_success() {
+            if tx.send((PART_NAME.to_string(), "sse.reconnecting".to_string(), format!("HTTP {}", status.as_u16()))).is_err() { return; }
+            tokio::time::sleep(backoff).await;
+            backoff = next_backoff(backoff, MAX_BACKOFF);
+            continue;
+        }
+        backoff = std::time::Duration::from_millis(250);
+        if tx.send((PART_NAME.to_string(), "sse.connected".to_string(), String::new())).is_err() { return; }
+        let mut stream = SseStream::from_bytes_stream(response.into_body().into_data_stream()).boxed();
+        let reason = loop {
+            match stream.next().await {
+                Some(Ok(sse)) => {
+                    if let Some(id) = sse.id.as_deref() {
+                        if let Ok(seq) = id.parse::<u64>() {
+                            last_seq = seq;
+                        }
+                    }
+                    let event = sse.event.unwrap_or_default();
+                    let data = sse.data.unwrap_or_default();
+                    if event.is_empty() && data.is_empty() {
+                        continue;
+                    }
+                    let kind = if event.is_empty() { "message".to_string() } else { event };
+                    if tx.send((PART_NAME.to_string(), kind, data)).is_err() {
+                        return;
+                    }
+                }
+                Some(Err(error)) => break format!("stream error: {error}"),
+                None => break "stream ended".to_string(),
+            }
+        };
+        if tx.is_closed() { return; }
+        if tx.send((PART_NAME.to_string(), "sse.reconnecting".to_string(), reason)).is_err() { return; }
+        tokio::time::sleep(backoff).await;
+        backoff = next_backoff(backoff, MAX_BACKOFF);
     }
 }
 "##;

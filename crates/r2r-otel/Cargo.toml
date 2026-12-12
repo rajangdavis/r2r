@@ -1,0 +1,17 @@
+[package]
+name = "r2r-otel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+serde = ["dep:serde", "dep:serde_json"]
+dsl = ["dep:r2r-core", "dep:ruby-prism", "serde"]
+
+[dependencies]
+r2r-core = { path = "../r2r-core", optional = true }
+r2r-zero = { path = "../r2r-zero" }
+ruby-prism = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }

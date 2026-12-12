@@ -1,7 +1,9 @@
 use crate::ir::{
-    is_valid_crate_name, is_valid_ident, ComposeIr, ConnectSpec, OutputSpec, PartKind, PartSpec,
+    is_valid_crate_name, is_valid_ident, normalize_dsl, ComposeIr, ConnectSpec, OutputSpec,
+    PartKind, PartSpec,
     ResolveAction, ResolveSpec, TakesCheck, Transport,
 };
+use crate::laws::parse_law;
 use crate::reader_shapes::{
     diag_at_line, diag_err, loc_line, parse_compose_prism, parse_contract_ops, parse_effects_node,
     parse_shape_call, parse_shapes_file, resolve_relative,
@@ -15,6 +17,10 @@ use std::collections::{BTreeMap, HashSet};
 
 /// Parse a compose :name do ... end source string into ComposeIr.
 pub fn read(path: &str, source: &str) -> Result<ComposeIr, CompileError> {
+    // Prism has no `..=` range operator; normalize numeric `..=` outside strings and
+    // comments to `.. ` (same byte length) so `range: 0..=63` parses as inclusive `..`.
+    let normalized = normalize_inclusive_ranges(source);
+    let source = normalized.as_str();
     let (parsed, index) = parse_compose_prism(path, source)?;
     let top = top_level_calls(&parsed, &index, path, source)?;
     if top.len() != 1 || top[0].name != "compose" {
@@ -37,10 +43,24 @@ pub fn read(path: &str, source: &str) -> Result<ComposeIr, CompileError> {
     let mut parts = Vec::new();
     let mut part_names = HashSet::new();
     let mut shapes = BTreeMap::new();
+    let mut packs = Vec::new();
+    let mut packs_workspace = false;
+    let mut laws = Vec::new();
     let mut output: Option<OutputSpec> = None;
+    let mut pure_dsl = false;
+    let mut rust_set_seen = false;
 
     for child in block_children(block, &index, path, source)? {
         match child.name.as_str() {
+            "set" => {
+                let value = parse_set_call(path, source, &child)?;
+                if rust_set_seen {
+                    return Err(diag_err(path, source, &child.loc, "E-COMPOSE-SET", "duplicate set :rust; the pure-DSL escape policy may be declared at most once"));
+                }
+                let policy = r2r_core::parse_rust_policy_value(&value).ok_or_else(|| diag_err(path, source, &child.pos[1].location(), "E-COMPOSE-SET", format!("invalid set :rust value ':{value}'; expected :none or :allow")))?;
+                pure_dsl = matches!(policy, r2r_core::RustEscapePolicy::None);
+                rust_set_seen = true;
+            }
             "part" => {
                 let part = parse_part_call(path, source, &index, &child, &part_names)?;
                 part_names.insert(part.name.clone());
@@ -54,6 +74,9 @@ pub fn read(path: &str, source: &str) -> Result<ComposeIr, CompileError> {
                 shapes.insert(shape.name.clone(), shape);
             }
             "shapes" => parse_shapes_file(path, source, &child, &mut shapes)?,
+            "pack" => packs.push(crate::packs::parse_compose_pack(path, source, &index, &child)?),
+            "law" => laws.push(parse_law(path, source, &index, &child)?),
+            "packs_workspace" => packs_workspace = crate::packs::parse_packs_workspace(path, source, &child)?,
             "output" => {
                 if output.is_some() {
                     return Err(diag_err(path, source, &child.loc, "E-COMPOSE-DUPLICATE-OUTPUT", "duplicate output block; compose accepts only one output :binary block"));
@@ -61,7 +84,7 @@ pub fn read(path: &str, source: &str) -> Result<ComposeIr, CompileError> {
                 output = Some(parse_output_call(path, source, &index, &child)?);
             }
             other => {
-                return Err(diag_err(path, source, &child.loc, "E-COMPOSE-UNKNOWN-STATEMENT", format!("unknown statement '{other}' inside compose; expected part, shape, shapes, or output")));
+                return Err(diag_err(path, source, &child.loc, "E-COMPOSE-UNKNOWN-STATEMENT", format!("unknown statement '{other}' inside compose; expected set, part, shape, shapes, pack, packs_workspace, or output")));
             }
         }
     }
@@ -76,9 +99,29 @@ pub fn read(path: &str, source: &str) -> Result<ComposeIr, CompileError> {
         source: source.to_string(),
         parts,
         shapes,
+        packs,
+        packs_workspace,
+        laws,
+        pure_dsl,
         output,
         line: loc_line(&index, source, &root.loc),
     })
+}
+
+fn parse_set_call(path: &str, source: &str, call: &DslCall<'_>) -> Result<String, CompileError> {
+    if !call.kw.is_empty() || call.block.is_some() || call.pos.len() != 2 {
+        return Err(diag_err(path, source, &call.loc, "E-COMPOSE-SET", "expected set :key, :value (e.g. set :rust, :none)"));
+    }
+    let Some(key) = as_symbol_or_string(&call.pos[0]) else {
+        return Err(diag_err(path, source, &call.pos[0].location(), "E-COMPOSE-SET", "set key must be a symbol such as :rust"));
+    };
+    if key != "rust" {
+        return Err(diag_err(path, source, &call.pos[0].location(), "E-COMPOSE-SET", format!("unknown compose setting ':{key}'; only :rust is supported")));
+    }
+    let Some(value) = as_symbol_or_string(&call.pos[1]) else {
+        return Err(diag_err(path, source, &call.pos[1].location(), "E-COMPOSE-SET", "set :rust value must be :none or :allow"));
+    };
+    Ok(value)
 }
 
 fn parse_part_call(
@@ -120,13 +163,14 @@ fn parse_part_call(
         return Err(diag_err(path, source, &call.loc, "E-COMPOSE-PART-FILE-AND-BLOCK", format!("part '{name}' cannot specify both a file path and an inline contract block")));
     }
 
-    let (mut dsl, mut crate_name, mut external, mut command_node) = (None, None, false, None);
+    let (mut dsl, mut crate_name, mut external, mut command_node, mut optional) = (None, None, false, None, false);
     for (k, kloc, v) in &call.kw {
         match k.as_str() {
             "dsl" => dsl = Some(as_symbol_or_string(v).ok_or_else(|| diag_err(path, source, &v.location(), "E-COMPOSE-PART-USAGE", "dsl: must be a symbol or string"))?),
             "crate" => crate_name = Some(as_symbol_or_string(v).ok_or_else(|| diag_err(path, source, &v.location(), "E-COMPOSE-PART-USAGE", "crate: must be a symbol or string"))?),
             "external" => external = as_bool(v).ok_or_else(|| diag_err(path, source, &v.location(), "E-COMPOSE-PART-USAGE", "external: must be true or false"))?,
             "command" => command_node = Some(v),
+            "optional" => optional = as_bool(v).ok_or_else(|| diag_err(path, source, &v.location(), "E-COMPOSE-PART-USAGE", "optional: must be true or false"))?,
             _ => return Err(diag_err(path, source, kloc, "E-COMPOSE-PART-USAGE", format!("unknown part option '{k}:'"))),
         }
     }
@@ -144,7 +188,7 @@ fn parse_part_call(
             return Err(diag_err(path, source, &call.loc, "E-COMPOSE-PART-COMMAND-USAGE", format!("part '{name}' cannot combine command: with an inline contract block")));
         }
         let ops = parse_contract_ops(path, source, index, block, &name)?;
-        return Ok(PartSpec { name, kind: PartKind::Contract { operations: ops }, line });
+        return Ok(PartSpec { name, kind: PartKind::Contract { operations: ops }, optional, line });
     }
 
     if let Some(cmd_node) = command_node {
@@ -152,16 +196,17 @@ fn parse_part_call(
             return Err(diag_err(path, source, &call.loc, "E-COMPOSE-PART-COMMAND-USAGE", format!(r#"program part '{name}' requires external: true, command: "..." without dsl: or file"#)));
         }
         let command = parse_command_value(path, source, cmd_node)?;
-        return Ok(PartSpec { name, kind: PartKind::Program { command }, line });
+        return Ok(PartSpec { name, kind: PartKind::Program { command }, optional, line });
     }
 
     if external {
         return Err(diag_err(path, source, &call.loc, "E-COMPOSE-PART-EMPTY", format!("external part '{name}' must provide a contract block or command:")));
     }
 
-    let Some(dsl_val) = dsl else {
+    let Some(dsl_raw) = dsl else {
         return Err(diag_err(path, source, &call.loc, "E-COMPOSE-PART-NEEDS-DSL", format!("part '{name}' must specify dsl: :domain (or external: true)")));
     };
+    let dsl_val = normalize_dsl(&dsl_raw).to_string();
 
     if dsl_val == "ui" {
         match crate_name.as_deref() {
@@ -185,6 +230,7 @@ fn parse_part_call(
     Ok(PartSpec {
         name,
         kind: PartKind::DomainFile { file, resolved_path, dsl: dsl_val, crate_name },
+        optional,
         line,
     })
 }
@@ -218,6 +264,7 @@ fn parse_output_call(path: &str, source: &str, index: &LineIndex, call: &DslCall
     };
 
     let mut serves: Option<Vec<String>> = None;
+    let mut serve_aliases: BTreeMap<String, String> = BTreeMap::new();
     let mut entry: Option<String> = None;
     let mut connects = Vec::new();
 
@@ -227,8 +274,24 @@ fn parse_output_call(path: &str, source: &str, index: &LineIndex, call: &DslCall
                 if serves.is_some() {
                     return Err(diag_err(path, source, &child.loc, "E-COMPOSE-DUPLICATE-SERVE", "duplicate serve statement inside output"));
                 }
-                if child.pos.is_empty() || !child.kw.is_empty() || child.block.is_some() {
-                    return Err(diag_err(path, source, &child.loc, "E-COMPOSE-NAMES-EXPECTED", "expected serve :part1 [, :part2 ...]"));
+                if child.pos.is_empty() || child.block.is_some() {
+                    return Err(diag_err(path, source, &child.loc, "E-COMPOSE-NAMES-EXPECTED", "expected serve :part1 [, :part2 ...], as: :alias"));
+                }
+                let mut alias: Option<String> = None;
+                for (k, kloc, v) in &child.kw {
+                    if k != "as" {
+                        return Err(diag_err(path, source, kloc, "E-COMPOSE-NAMES-EXPECTED", format!("unknown serve option '{k}:'")));
+                    }
+                    if alias.is_some() || child.pos.len() != 1 {
+                        return Err(diag_err(path, source, kloc, "E-COMPOSE-SERVE-ALIAS", "serve alias requires exactly one served part and a single as: keyword"));
+                    }
+                    let Some(name) = as_symbol_or_string(v) else {
+                        return Err(diag_err(path, source, &v.location(), "E-COMPOSE-SERVE-ALIAS", "serve alias must be a symbol or string"));
+                    };
+                    if name == "serve" || !is_valid_ident(&name) {
+                        return Err(diag_err(path, source, &v.location(), "E-COMPOSE-SERVE-ALIAS", format!("invalid serve alias '{name}'; must match [a-z][a-z0-9_]* and not be 'serve'")));
+                    }
+                    alias = Some(name);
                 }
                 let (mut list, mut seen) = (Vec::new(), HashSet::new());
                 for arg in &child.pos {
@@ -239,6 +302,11 @@ fn parse_output_call(path: &str, source: &str, index: &LineIndex, call: &DslCall
                         return Err(diag_err(path, source, &arg.location(), "E-COMPOSE-SERVE-TWICE", format!("part '{p}' listed more than once in serve")));
                     }
                     list.push(p);
+                }
+                if let Some(alias) = alias {
+                    if serve_aliases.insert(alias.clone(), list[0].clone()).is_some() {
+                        return Err(diag_err(path, source, &child.loc, "E-COMPOSE-SERVE-ALIAS", format!("duplicate serve alias '{alias}'")));
+                    }
                 }
                 serves = Some(list);
             }
@@ -254,7 +322,7 @@ fn parse_output_call(path: &str, source: &str, index: &LineIndex, call: &DslCall
                 };
                 entry = Some(e);
             }
-            "connect" => connects.push(parse_connect_call(path, source, index, &child)?),
+            "connect" | "link" => connects.push(parse_connect_call(path, source, index, &child)?),
             other => return Err(diag_err(path, source, &child.loc, "E-COMPOSE-UNKNOWN-STATEMENT", format!("unknown statement '{other}' inside output; expected serve, entry, or connect"))),
         }
     }
@@ -262,6 +330,7 @@ fn parse_output_call(path: &str, source: &str, index: &LineIndex, call: &DslCall
     Ok(OutputSpec {
         kind,
         serves: serves.unwrap_or_default(),
+        serve_aliases,
         entry,
         connects,
         line: loc_line(index, source, &call.loc),
@@ -398,4 +467,53 @@ fn parse_takes_call(path: &str, source: &str, index: &LineIndex, call: &DslCall<
         return Err(diag_err(path, source, &call.loc, "E-COMPOSE-TAKES-USAGE", format!("operation '{op}' must specify at least one of takes:, gives:, or effects:")));
     }
     Ok(TakesCheck { op, takes, gives, effects, line: loc_line(index, source, &call.loc) })
+}
+
+/// Replace numeric `..=` range operators with `.. ` (preserving byte offsets) while
+/// leaving string literals and `#` comments untouched.
+fn normalize_inclusive_ranges(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(bytes[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            out.push(b);
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                out.push(c);
+                i += 1;
+                if c == b'\\' && i < bytes.len() {
+                    out.push(bytes[i]);
+                    i += 1;
+                } else if c == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        if i + 2 < bytes.len()
+            && bytes[i] == b'.'
+            && bytes[i + 1] == b'.'
+            && bytes[i + 2] == b'='
+            && out.last().is_some_and(|p| p.is_ascii_digit())
+            && bytes.get(i + 3).is_some_and(|n| n.is_ascii_digit() || *n == b'-' || *n == b' ')
+        {
+            out.extend_from_slice(b".. ");
+            i += 3;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| source.to_string())
 }

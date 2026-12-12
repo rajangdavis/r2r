@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod analyzer;
 pub mod cron;
 pub mod emit;
@@ -5,13 +7,16 @@ pub mod iana_zones;
 pub mod ir;
 pub mod reader;
 pub mod reflect;
+pub mod sim;
 pub mod strtime;
+pub mod tzif;
 
 pub use analyzer::analyze;
 pub use emit::files as emit_files;
 pub use ir::TemporalIr;
 pub use reader::read;
 pub use reflect::build_reflection;
+pub use sim::run_jiff_dst_sim;
 
 use r2r_core::{CompileError, Domain, Profiler, ReflectionTable};
 use std::collections::BTreeMap;

@@ -13,7 +13,7 @@ pub const DOMAIN_ORDER: &[&str] = &[
     "web", "ai", "terminal", "gpu", "audio", "video", "core", "compose",
 ];
 
-/// All thirteen known r2r domain compilers.
+/// All fourteen known r2r domain compilers.
 pub const ENTRIES: &[DomainCatalogEntry] = &[
     DomainCatalogEntry {
         gem: "axum_dsl",
@@ -119,6 +119,13 @@ pub const ENTRIES: &[DomainCatalogEntry] = &[
         dir: "crates/r2r-nsh",
         native: true,
     },
+    DomainCatalogEntry {
+        gem: "r2r-slm",
+        domain: "ai",
+        roots: &["slm"],
+        dir: "crates/r2r-slm",
+        native: true,
+    },
 ];
 
 /// Native multi-domain composition catalog entry (`compose :name do ... end`).
@@ -129,11 +136,70 @@ pub const COMPOSE_ENTRY: DomainCatalogEntry = DomainCatalogEntry {
     dir: "crates/r2r-compose",
     native: true,
 };
+/// Standalone composable HTTP transport entry (`http "name" do ... end`).
+pub const HYPER_ENTRY: DomainCatalogEntry = DomainCatalogEntry {
+    gem: "r2r-hyper",
+    domain: "web",
+    roots: &["http"],
+    dir: "crates/r2r-hyper",
+    native: true,
+};
+
+/// Standalone composable Tower middleware entry (`middleware "name" do ... end`).
+pub const TOWER_ENTRY: DomainCatalogEntry = DomainCatalogEntry {
+    gem: "r2r-tower",
+    domain: "web",
+    roots: &["middleware"],
+    dir: "crates/r2r-tower",
+    native: true,
+};
+
+/// Standalone composable HTML views entry (`views "name" do ... end`).
+pub const HTML_ENTRY: DomainCatalogEntry = DomainCatalogEntry {
+    gem: "r2r-html",
+    domain: "web",
+    roots: &["views"],
+    dir: "crates/r2r-html",
+    native: true,
+};
+
+/// Standalone composable SQL queries entry (`sql "name" do ... end`).
+pub const SQL_ENTRY: DomainCatalogEntry = DomainCatalogEntry {
+    gem: "r2r-sql",
+    domain: "web",
+    roots: &["sql"],
+    dir: "crates/r2r-sql",
+    native: true,
+};
+
+/// Standalone composable background jobs entry (`jobs "name" do ... end`).
+pub const JOBS_ENTRY: DomainCatalogEntry = DomainCatalogEntry {
+    gem: "r2r-jobs",
+    domain: "web",
+    roots: &["jobs"],
+    dir: "crates/r2r-jobs",
+    native: true,
+};
 
 /// Find a catalog entry by compiler crate/gem name, domain name, or any of its root keywords.
 pub fn find_entry_by_name(query: &str) -> Option<&'static DomainCatalogEntry> {
     if matches!(query, "compose" | "r2r-compose" | "compose_dsl") {
         return Some(&COMPOSE_ENTRY);
+    }
+    if matches!(query, "hyper" | "r2r-hyper" | "hyper_dsl" | "http") {
+        return Some(&HYPER_ENTRY);
+    }
+    if matches!(query, "tower" | "r2r-tower" | "tower_dsl" | "middleware") {
+        return Some(&TOWER_ENTRY);
+    }
+    if matches!(query, "html" | "r2r-html" | "html_dsl" | "views") {
+        return Some(&HTML_ENTRY);
+    }
+    if matches!(query, "sql" | "r2r-sql" | "sql_dsl") {
+        return Some(&SQL_ENTRY);
+    }
+    if matches!(query, "jobs" | "r2r-jobs" | "jobs_dsl") {
+        return Some(&JOBS_ENTRY);
     }
     let q = match query {
         "axum" | "r2r-axum" => "axum_dsl",
@@ -149,6 +215,7 @@ pub fn find_entry_by_name(query: &str) -> Option<&'static DomainCatalogEntry> {
         "audio" | "r2r-audio" | "audio_dsl" => "r2r-audio",
         "dsp" | "r2r-dsp" | "dsp_dsl" => "r2r-dsp",
         "nsh" | "r2r-nsh" | "nsh_dsl" => "r2r-nsh",
+        "slm" | "r2r-slm" | "slm_dsl" | "model_dsl" => "r2r-slm",
         other => other,
     };
     ENTRIES
@@ -169,6 +236,63 @@ pub fn find_entry_by_root(root: &str) -> Option<&'static DomainCatalogEntry> {
 /// Return an idiomatic starter `.rbst` template for `gem` and `name`.
 pub fn starter_template(gem: &str, name: &str) -> String {
     match gem {
+        "server" => format!(
+            "# frozen_string_literal: true\n\n\
+server \"{name}\", version: \"0.1.0\" do\n\
+  set :rust, :none\n\
+  set :port, 8080\n\n\
+  get \"/\", description: \"Health check\" do\n\
+    text(\"hello from {name}\")\n\
+  end\n\
+end\n"
+        ),
+        "r2r-hyper" | "hyper" | "hyper_dsl" | "http" => format!(
+            "# frozen_string_literal: true\n\n\
+http \"{name}\", version: \"0.1.0\" do\n\
+  set :rust, :none\n\
+  set :bind, \"127.0.0.1\"\n\
+  set :port, 8080\n\
+end\n"
+        ),
+        "r2r-tower" | "tower" | "tower_dsl" | "middleware" => format!(
+            "# frozen_string_literal: true\n\n\
+middleware \"{name}\", version: \"0.1.0\" do\n\
+  set :rust, :none\n\
+  use_layer :trace\n\
+  use_layer :timeout, secs: 30\n\
+  use_layer :csrf\n\
+end\n"
+        ),
+        "r2r-html" | "html" | "html_dsl" | "views" => format!(
+            "# frozen_string_literal: true\n\n\
+views \"{name}\", version: \"0.1.0\" do\n\
+  set :rust, :none\n\
+  layout :main, template: \"<html><body>{{{{ yield }}}}</body></html>\"\n\
+  view :hello, layout: :main, locals: [:name], template: \"<h1>Hello {{{{ name }}}}</h1>\"\n\
+end\n"
+        ),
+        "r2r-sql" | "sql" | "sql_dsl" => format!(
+            "# frozen_string_literal: true\n\n\
+sql \"{name}\", version: \"0.1.0\" do\n\
+  set :rust, :none\n\
+  database :sqlite, path: \"{name}.sqlite3\", env: \"DATABASE_PATH\"\n\
+  record :Item do\n\
+    field :id, :i64\n\
+    field :name, :string\n\
+  end\n\
+  query :list_items, args: {{ limit: :i64 }}, returns: list(:Item), sql: \"SELECT id, name FROM items LIMIT :limit\"\n\
+end\n"
+        ),
+        "r2r-jobs" | "jobs" | "jobs_dsl" => format!(
+            "# frozen_string_literal: true\n\n\
+jobs \"{name}\", version: \"0.1.0\" do\n\
+  set :rust, :none\n\
+  set :backend, :sqlite\n\
+  job :SampleJob, queue: :default, retries: 3, effects: %i[io db_write] do\n\
+    arg :item_id, :i64\n\
+  end\n\
+end\n"
+        ),
         "axum_dsl" => format!(
             "# frozen_string_literal: true\n\n\
 application \"{name}\", version: \"0.1.0\" do\n\
@@ -365,6 +489,26 @@ dsp \"{name}\", version: \"0.1.0\" do\n\
   chain [:input, :sat, :filt, :wet, :output]\n\n\
   law :no_nan_output\n\
   law :bypass_identity\n\
+end\n"
+        ),
+        "r2r-slm" | "slm" | "slm_dsl" | "model_dsl" => format!(
+            "# frozen_string_literal: true\n\n\
+slm :{name}, version: \"0.1.0\" do\n\
+  target chip: :cpu_scalar, sram_budget: 8.mb, dram_budget: 6.gb\n\
+  arch dim: 64, layers: 2, vocab: 128, max_seq: 32, quant: :q8_0_f16, tie_embeddings: true do\n\
+    attention heads: 4, kv_heads: 2, head_dim: 16, qk_norm: true, rope_theta: 10000.0\n\
+    ffn :swiglu, hidden: 128\n\
+  end\n\
+  engram_table :facts do\n\
+    backing :direct_io, alignment: 4096, ram_budget: 0\n\
+    ngram_hashes 4\n\
+    entries 1024\n\
+    dim 64\n\
+    prefetch_ahead 2\n\
+    pin_schema_fp true\n\
+  end\n\
+  decoding grammar: :gbnf, vocab_mask: true\n\
+  law :dram_fits_budget\n\
 end\n"
         ),
         "r2r-midir" | "midir" | "midir_dsl" | "midi" => format!(

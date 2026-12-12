@@ -555,8 +555,8 @@ fn review_regression_fixes_borrow_elsif_opt_and_numeric_lit() {
             .with_expected_return(Type::string()),
     )
     .unwrap();
-    assert!(chomp_res.code.contains("let __owned ="));
-    assert!(chomp_res.code.contains("let __s: &str = &*__owned;"));
+    assert!(chomp_res.code.contains("let __r = &("));
+    assert!(chomp_res.code.contains("AsRef::<str>::as_ref(__r)"));
 
     let case_res = BodyCompiler::compile_source(
         BodyConfig::new(

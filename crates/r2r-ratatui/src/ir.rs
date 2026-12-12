@@ -246,6 +246,17 @@ pub struct LawSpec {
     pub expr: String,
 }
 
+/// One `on_event` subscription: a connected provider event stream feeding a State action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventSubSpec {
+    /// `None` = subscribe to every connected provider with `has_events == true`
+    /// (its action receives `source`, `kind`, `data`); `Some(provider)` = that one
+    /// connected provider (its action receives `kind`, `data`).
+    pub provider: Option<String>,
+    /// Target action name on `State`.
+    pub action: String,
+}
+
 /// Complete lowered IR for a single tui compilation unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TuiIr {
@@ -274,6 +285,8 @@ pub struct TuiIr {
     pub connected: Vec<crate::connected::ConnectedModule>,
     #[serde(default)]
     pub used_effects: Vec<crate::connected::UsedEffect>,
+    #[serde(default)]
+    pub event_subs: Vec<EventSubSpec>,
 }
 
 impl TuiIr {

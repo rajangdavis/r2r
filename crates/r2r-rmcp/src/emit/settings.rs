@@ -275,6 +275,9 @@ pub fn emit_http_port_fn(out: &mut String, ir: &McpIr) {
 
 /// Emit constant-time Bearer token middleware when transport :http specifies auth_setting.
 pub fn emit_http_auth_runtime(out: &mut String, ir: &McpIr) {
+    if ir.auth.is_some() {
+        return;
+    }
     let TransportSpec::Http {
         auth_setting: Some(ref field),
         ..

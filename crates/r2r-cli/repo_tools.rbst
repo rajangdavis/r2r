@@ -1,0 +1,761 @@
+# typed: true
+# Zero-Ruby repository hygiene and release packaging CLI compiled by r2r-clap.
+
+cli "r2r-repo", version: "0.1.1", about: "Zero-Ruby r2r repository hygiene and release packaging CLI" do
+  set :rust, :none
+
+  args :RenderPackagesArgs do
+    option :version, :string, optional: true, help: "Release SemVer (e.g. 0.1.1 or v0.1.1; optional when --verify-cli-version is used alone)"
+    option :checksums, :string, optional: true, help: "Path to SHA256SUMS file"
+    option :source_sha256, :string, optional: true, help: "64-hex SHA-256 of GitHub tag source tarball"
+    option :out, :string, optional: true, help: "Output directory for rendered packages"
+    flag :check, help: "Dry-run validation without writing files"
+    flag :verify_cli_version, help: "Fail unless Cargo.toml, cli.rbst, and main.rs match --version"
+    option :repo_root, :string, optional: true, help: "Repository root for --verify-cli-version and default templates"
+    option :templates_dir, :string, optional: true, help: "Directory containing packaging templates (default: <repo-root>/packaging)"
+  end
+
+  args :CheckLocArgs do
+    option :root, :string, optional: true, help: "Monorepo root containing crates/ (default: .)"
+    option :ruby_dir, :string, optional: true, help: "Optional directory containing body.rb and body/*.rb"
+    flag :strict_soft, help: "Treat 601-700 LOC soft-split warnings as errors"
+  end
+
+  args :CheckScrubArgs do
+    option :root, :string, optional: true, help: "Tree to scan (default: .)"
+    option :extra, :string_list, help: "Additional trees to scan (repeatable)"
+  end
+
+  args :AssembleCheckArgs do
+    option :dest, :string, optional: true, help: "Repository root directory to verify (default: .)"
+    flag :check, help: "Verify required pure-Rust repo files and run public-scrub scan"
+    flag :no_scrub, help: "Skip public-scrub check (default: scrub ON)"
+  end
+
+  helper :valid_semver?, args: %i[string], returns: :bool do |raw|
+    s = raw.strip.delete_prefix("v")
+    return false if s.empty? || s.include?(" ") || s.include?("\t")
+    dash = s.index("-")
+    core = dash.nil? ? s : (s[0, dash] || "")
+    pre = dash.nil? ? "" : (s[dash + 1, s.length] || "")
+    return false if !dash.nil? && pre.empty?
+    parts = core.split(".")
+    return false unless parts.length == 3
+    core_ok = parts.all? do |p|
+      !p.empty? && p.chars.all? { |c| "0123456789".include?(c) }
+    end
+    return false unless core_ok
+    return true if pre.empty?
+    pre.chars.all? { |c| "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-".include?(c) }
+  end
+
+  helper :normalize_semver, args: %i[string], returns: :string do |raw|
+    trimmed = raw.strip
+    raise "missing --version" if trimmed.empty?
+    ver = trimmed.delete_prefix("v")
+    raise "invalid SemVer version \"#{raw}\" (expected X.Y.Z or X.Y.Z-prerelease)" unless valid_semver?(ver)
+    ver
+  end
+
+  helper :aur_pkgver, args: %i[string], returns: :string do |ver|
+    ver.tr("-", ".")
+  end
+
+  helper :valid_sha256?, args: %i[string], returns: :bool do |raw|
+    t = raw.strip
+    t.length == 64 && t.chars.all? { |c| "0123456789abcdefABCDEF".include?(c) }
+  end
+
+  helper :validate_sha256, args: %i[string string], returns: :string do |value, label|
+    trimmed = value.strip
+    raise "missing SHA-256 checksum for #{label}" if trimmed.empty?
+    raise "refusing SKIP checksum for #{label}" if trimmed.downcase == "skip"
+    raise "invalid SHA-256 checksum for #{label}: \"#{trimmed}\" (expected 64 hex characters)" unless valid_sha256?(trimmed)
+    trimmed.downcase
+  end
+
+  helper :find_unexpanded_placeholder, args: %i[string], returns: :"string?" do |text|
+    idx = text.index("{{")
+    return nil if idx.nil?
+    rest = text[idx, text.length] || ""
+    close_idx = rest.index("}}")
+    return nil if close_idx.nil?
+    rest[0, close_idx + 2]
+  end
+
+  helper :first_quoted_string, args: %i[string], returns: :"string?" do |line|
+    q1 = line.index("\"")
+    return nil if q1.nil?
+    rest = line[q1 + 1, line.length] || ""
+    q2 = rest.index("\"")
+    return nil if q2.nil?
+    rest[0, q2]
+  end
+
+  helper :extract_toml_section_version, args: %i[string string], returns: :"string?" do |src, header|
+    in_section = false
+    src.lines.each do |line|
+      t = line.strip
+      if t.start_with?("[")
+        in_section = (t == header)
+        next
+      end
+      next unless in_section
+      if t.start_with?("version") && !t.start_with?("version.") && t.include?("=")
+        return first_quoted_string(t)
+      end
+    end
+    nil
+  end
+
+  helper :uses_workspace_version?, args: %i[string], returns: :bool do |src|
+    in_pkg = false
+    src.lines.each do |line|
+      t = line.strip
+      if t.start_with?("[")
+        in_pkg = (t == "[package]")
+        next
+      end
+      next unless in_pkg
+      if t.start_with?("version.workspace") && t.include?("=") && t.include?("true")
+        return true
+      end
+    end
+    false
+  end
+
+  helper :extract_cli_rbst_version, args: %i[string], returns: :"string?" do |src|
+    src.lines.each do |line|
+      t = line.strip
+      if t.start_with?("cli ") && t.include?("\"r2r\"") && t.include?("version:")
+        pos = t.index("version:")
+        next if pos.nil?
+        return first_quoted_string(t[pos, t.length] || "")
+      end
+    end
+    nil
+  end
+
+  helper :extract_main_rs_version, args: %i[string], returns: :"string?" do |src|
+    src.lines.each do |line|
+      t = line.strip
+      if t.include?("#[command(") && t.include?("name = \"r2r\"") && t.include?("version =")
+        pos = t.index("version")
+        next if pos.nil?
+        return first_quoted_string(t[pos, t.length] || "")
+      end
+    end
+    nil
+  end
+
+  helper :generated_r2r_file?, args: %i[string], returns: :bool do |text|
+    first = text.lines.first || ""
+    first.start_with?("// Generated by r2r-")
+  end
+
+  helper :excluded_assemble_file?, args: %i[string], returns: :bool do |base|
+    base == ".DS_Store" || base == "IDEAS.md" || base == "TODO.md" ||
+      base.end_with?(".gem") || base.end_with?(".swp") || base.end_with?(".tmp")
+  end
+
+  helper :scrub_candidate?, args: %i[string], returns: :bool do |rel_path|
+    base = Path.file_name(rel_path) || rel_path
+    ext = Path.extension(base) || ""
+    ext_down = ext.downcase
+    return true if %w[md markdown txt yml yaml toml tmpl gemspec rb rbst].include?(ext_down)
+    return true if %w[Makefile Dockerfile LICENSE].include?(base)
+    return true if base.start_with?("README") || base.start_with?("Dockerfile")
+    return true if rel_path.start_with?("docs/") || rel_path.start_with?("doc/") || rel_path.include?("/docs/") || rel_path.include?("/doc/")
+    !rel_path.include?("/")
+  end
+
+  helper :forbidden_scrub_tokens, args: %i[], returns: :string_list do
+    [
+      ["raj", "daemon"].join("-"),
+      ["exec", "mcp", "server"].join("-"),
+      ["openmidi", "mcp"].join("_"),
+      ["in", "this", "monorepo"].join(" "),
+      ["raj", "gpui"].join("_"),
+      ["macrocosm", "gpui"].join("_"),
+      ["raj", "tui"].join("-"),
+      ["raj", "cockpit"].join("-"),
+      ["rr", "ails"].join(""),
+      ["RR", "ecord"].join(""),
+      ["RR", "AILS_MASTER_KEY"].join(""),
+    ]
+  end
+
+  helper :forbidden_public_terms, args: %i[], returns: :string_list do
+    [
+      ["raj", "daemon"].join("-"),
+      ["exec", "mcp", "server"].join("-"),
+      ["openmidi", "mcp"].join("_"),
+      ["in", "this", "monorepo"].join(" "),
+      ["raj", "gpui"].join("_"),
+      ["macrocosm", "gpui"].join("_"),
+      ["raj", "tui"].join("-"),
+      ["raj", "cockpit"].join("-"),
+      ["r", "rails"].join(""),
+    ]
+  end
+
+  module RepoPackager
+    extend self
+
+    #: (String) -> String
+    def read_cli_toml_version!(repo_root)
+      root = Fs.canonicalize(repo_root).ok || repo_root
+      cli_toml = Path.join(Path.join(Path.join(root, "crates"), "r2r-cli"), "Cargo.toml")
+      ws_toml = Path.join(root, "Cargo.toml")
+      raise "missing CLI version source: #{cli_toml}" unless Fs.is_file?(cli_toml)
+
+      toml_src = Fs.read!(cli_toml)
+      toml_ver = extract_toml_section_version(toml_src, "[package]")
+      if toml_ver.nil? && uses_workspace_version?(toml_src)
+        raise "missing workspace Cargo.toml: #{ws_toml}" unless Fs.is_file?(ws_toml)
+        toml_ver = extract_toml_section_version(Fs.read!(ws_toml), "[workspace.package]")
+      end
+      raise "could not parse version in #{cli_toml}" if toml_ver.nil?
+      toml_ver || ""
+    end
+
+    #: (String, String) -> String
+    def verify_cli_version!(repo_root, expected_version)
+      ver = normalize_semver(expected_version)
+      root = Fs.canonicalize(repo_root).ok || repo_root
+      cli_toml = Path.join(Path.join(Path.join(root, "crates"), "r2r-cli"), "Cargo.toml")
+      ws_toml = Path.join(root, "Cargo.toml")
+      cli_rbst = Path.join(Path.join(Path.join(root, "crates"), "r2r-cli"), "cli.rbst")
+      main_rs = Path.join(Path.join(Path.join(Path.join(root, "crates"), "r2r-cli"), "src"), "main.rs")
+
+      [cli_toml, cli_rbst, main_rs].each do |p|
+        raise "missing CLI version source: #{p}" unless Fs.is_file?(p)
+      end
+
+      toml_src = Fs.read!(cli_toml)
+      toml_ver = extract_toml_section_version(toml_src, "[package]")
+      if toml_ver.nil? && uses_workspace_version?(toml_src)
+        raise "missing workspace Cargo.toml: #{ws_toml}" unless Fs.is_file?(ws_toml)
+        toml_ver = extract_toml_section_version(Fs.read!(ws_toml), "[workspace.package]")
+      end
+      raise "could not parse version in #{cli_toml}" if toml_ver.nil?
+
+      rbst_ver = extract_cli_rbst_version(Fs.read!(cli_rbst))
+      raise "could not parse cli version in #{cli_rbst}" if rbst_ver.nil?
+
+      main_ver = extract_main_rs_version(Fs.read!(main_rs))
+      raise "could not parse clap version in #{main_rs}" if main_ver.nil?
+
+      tv = toml_ver || ""
+      rv = rbst_ver || ""
+      mv = main_ver || ""
+      mismatches = []
+      mismatches << "crates/r2r-cli/Cargo.toml=#{tv}" if tv != ver
+      mismatches << "crates/r2r-cli/cli.rbst=#{rv}" if rv != ver
+      mismatches << "crates/r2r-cli/src/main.rs=#{mv}" if mv != ver
+      raise "CLI version drift (expected #{ver}): #{mismatches.join(', ')}" unless mismatches.empty?
+      ver
+    end
+
+    #: (String) -> Hash[String, String]
+    def load_checksums(path)
+      raise "missing --checksums path" if path.strip.empty?
+      raise "checksums file not found: #{path}" unless Fs.is_file?(path)
+      sums = Hash.new(:string)
+      raw = Fs.read!(path)
+      raw.lines.each_with_index do |line, idx|
+        stripped = line.strip
+        next if stripped.empty? || stripped.start_with?("#")
+        parts = stripped.split
+        if parts.length < 2
+          raise "#{path}:#{idx + 1}: malformed checksum line (expected '<sha256>  <filename>')"
+        end
+        digest = parts[0] || ""
+        rest = stripped.delete_prefix(digest).strip.delete_prefix("*")
+        raise "#{path}:#{idx + 1}: malformed checksum line (missing filename)" if rest.empty?
+        filename = Path.file_name(rest) || rest
+        sums[filename] = validate_sha256(digest, filename)
+      end
+      sums
+    end
+
+    #: (String, Hash[String, String], String?) -> Hash[String, String]
+    def build_variables(ver, checksums, source_sha_opt)
+      a_linux_x64 = "r2r-v#{ver}-x86_64-unknown-linux-gnu.tar.gz"
+      a_linux_arm = "r2r-v#{ver}-aarch64-unknown-linux-gnu.tar.gz"
+      a_darwin_arm = "r2r-v#{ver}-aarch64-apple-darwin.tar.gz"
+      a_darwin_x64 = "r2r-v#{ver}-x86_64-apple-darwin.tar.gz"
+
+      linux_x64 = validate_sha256(checksums.fetch(a_linux_x64, ""), a_linux_x64)
+      linux_arm = validate_sha256(checksums.fetch(a_linux_arm, ""), a_linux_arm)
+      darwin_arm = validate_sha256(checksums.fetch(a_darwin_arm, ""), a_darwin_arm)
+      darwin_x64 = validate_sha256(checksums.fetch(a_darwin_x64, ""), a_darwin_x64)
+
+      cand1 = "r2r-v#{ver}-source.tar.gz"
+      cand2 = "r2r-#{ver}.tar.gz"
+      source_sha = if !source_sha_opt.nil?
+        validate_sha256(source_sha_opt || "", "--source-sha256")
+      elsif checksums.key?(cand1)
+        validate_sha256(checksums.fetch(cand1, ""), cand1)
+      elsif checksums.key?(cand2)
+        validate_sha256(checksums.fetch(cand2, ""), cand2)
+      else
+        raise "missing source tarball checksum (pass --source-sha256 or include #{cand1} / #{cand2} in SHA256SUMS)"
+      end
+
+      {
+        "VERSION" => ver,
+        "PKGVER" => aur_pkgver(ver),
+        "SHA256_LINUX_X86_64" => linux_x64,
+        "SHA256_LINUX_AARCH64" => linux_arm,
+        "SHA256_LINUX_ARM64" => linux_arm,
+        "SHA256_DARWIN_ARM64" => darwin_arm,
+        "SHA256_DARWIN_X86_64" => darwin_x64,
+        "SHA256_SOURCE" => source_sha,
+      }
+    end
+
+    #: (String, Hash[String, String], String) -> String
+    def expand_template(content, vars, label)
+      out = content
+      vars.each do |k, v|
+        out = out.gsub("{{#{k}}}", v)
+      end
+      leftover = find_unexpanded_placeholder(out)
+      raise "unexpanded placeholder(s) in #{label}: #{leftover || ''}" unless leftover.nil?
+      out
+    end
+
+    #: (Hash[String, String]) -> String
+    def build_srcinfo_bin(vars)
+      ver = vars.fetch("VERSION", "")
+      pkgver = vars.fetch("PKGVER", "")
+      repo_url = "https://github.com/rajangdavis/r2r"
+      [
+        "pkgbase = r2r-bin",
+        "\tpkgdesc = Ruby* (.rbst) to standalone --locked Rust compiler toolchain (prebuilt binary)",
+        "\tpkgver = #{pkgver}",
+        "\tpkgrel = 1",
+        "\turl = #{repo_url}",
+        "\tarch = x86_64",
+        "\tarch = aarch64",
+        "\tlicense = AGPL-3.0-only",
+        "\tdepends = glibc",
+        "\tdepends = gcc-libs",
+        "\toptdepends = rust: compile emitted crates with cargo (r2r build)",
+        "\toptdepends = cargo-auditable: auditable release builds",
+        "\tprovides = r2r",
+        "\tconflicts = r2r",
+        "\tsource_x86_64 = r2r-bin-#{ver}-x86_64.tar.gz::#{repo_url}/releases/download/v#{ver}/r2r-v#{ver}-x86_64-unknown-linux-gnu.tar.gz",
+        "\tsha256sums_x86_64 = #{vars.fetch('SHA256_LINUX_X86_64', '')}",
+        "\tsource_aarch64 = r2r-bin-#{ver}-aarch64.tar.gz::#{repo_url}/releases/download/v#{ver}/r2r-v#{ver}-aarch64-unknown-linux-gnu.tar.gz",
+        "\tsha256sums_aarch64 = #{vars.fetch('SHA256_LINUX_AARCH64', '')}",
+        "",
+        "pkgname = r2r-bin",
+        "",
+      ].join("\n")
+    end
+
+    #: (Hash[String, String]) -> String
+    def build_srcinfo_src(vars)
+      ver = vars.fetch("VERSION", "")
+      pkgver = vars.fetch("PKGVER", "")
+      repo_url = "https://github.com/rajangdavis/r2r"
+      [
+        "pkgbase = r2r",
+        "\tpkgdesc = Ruby* (.rbst) to standalone --locked Rust compiler toolchain",
+        "\tpkgver = #{pkgver}",
+        "\tpkgrel = 1",
+        "\turl = #{repo_url}",
+        "\tarch = x86_64",
+        "\tarch = aarch64",
+        "\tlicense = AGPL-3.0-only",
+        "\tmakedepends = cargo",
+        "\tdepends = glibc",
+        "\tdepends = gcc-libs",
+        "\toptdepends = rust: compile emitted crates with cargo (r2r build)",
+        "\toptdepends = cargo-auditable: auditable release builds",
+        "\tconflicts = r2r-bin",
+        "\toptions = !lto",
+        "\tsource = r2r-#{ver}.tar.gz::#{repo_url}/archive/refs/tags/v#{ver}.tar.gz",
+        "\tsha256sums = #{vars.fetch('SHA256_SOURCE', '')}",
+        "",
+        "pkgname = r2r",
+        "",
+      ].join("\n")
+    end
+
+    #: (String?, String?, String?, String?, bool, bool, String?, String?) -> String
+    def run(version, checksums, source_sha256, out_dir, check, verify_cli_version, repo_root, templates_dir)
+      root = repo_root || "."
+      raw_ver = (version || "").strip
+      sums_empty = checksums.nil? || (checksums || "").strip.empty?
+      if raw_ver.empty? && verify_cli_version && sums_empty
+        expected = read_cli_toml_version!(root)
+        verified = verify_cli_version!(root, expected)
+        return "render_packages: CLI version #{verified} verified"
+      end
+
+      ver = normalize_semver(raw_ver)
+      if verify_cli_version
+        verified = verify_cli_version!(root, ver)
+        if checksums.nil?
+          return "render_packages: CLI version #{verified} verified"
+        end
+      end
+
+      raise "render_packages: --checksums is required" if checksums.nil?
+      raise "render_packages: --out is required unless --check is set" if !check && out_dir.nil?
+
+      tdir = templates_dir || Path.join(root, "packaging")
+      sums = load_checksums(checksums || "")
+      vars = build_variables(ver, sums, source_sha256)
+
+      tmpl_pairs = {
+        "aur/r2r-bin/PKGBUILD.tmpl" => "aur/r2r-bin/PKGBUILD",
+        "aur/r2r/PKGBUILD.tmpl" => "aur/r2r/PKGBUILD",
+        "homebrew/r2r.rb.tmpl" => "homebrew/Formula/r2r.rb",
+      }
+
+      outputs = Hash.new(:string)
+      tmpl_pairs.each do |tmpl_rel, out_rel|
+        tmpl_path = Path.join(tdir, tmpl_rel)
+        raise "missing template: #{tmpl_path}" unless Fs.is_file?(tmpl_path)
+        outputs[out_rel] = expand_template(Fs.read!(tmpl_path), vars, tmpl_rel)
+      end
+      outputs["aur/r2r-bin/.SRCINFO"] = build_srcinfo_bin(vars)
+      outputs["aur/r2r/.SRCINFO"] = build_srcinfo_src(vars)
+
+      outputs.each do |rel, body|
+        leftover = find_unexpanded_placeholder(body)
+        raise "unexpanded placeholder(s) in #{rel}: #{leftover || ''}" unless leftover.nil?
+      end
+
+      return "render_packages: check OK for v#{ver} (#{outputs.length} files validated)" if check
+
+      dest_root = out_dir || ""
+      raise "missing required --out directory" if dest_root.strip.empty?
+      outputs.each do |rel, body|
+        dest = Path.join(dest_root, rel)
+        parent = Path.parent(dest) || dest_root
+        Fs.mkdir_p!(parent)
+        Fs.write!(dest, body)
+      end
+      "render_packages: rendered #{outputs.length} files for v#{ver} into #{dest_root}"
+    end
+  end
+
+  module RepoHygiene
+    extend self
+
+    #: () -> Hash[String, Integer]
+    def grandfathered_ceilings
+      {
+        "crates/r2r-clap/src/emit.rs" => 730,
+        "crates/r2r-clap/src/reader.rs" => 2715,
+        "crates/r2r-cli/src/runtime.rs" => 1110,
+        "crates/r2r-core/src/invariants.rs" => 1035,
+        "crates/r2r-glsl/src/analyzer/builtins.rs" => 882,
+        "crates/r2r-glsl/src/analyzer/const_eval.rs" => 723,
+        "crates/r2r-glsl/src/analyzer/expr.rs" => 743,
+        "crates/r2r-glsl/src/analyzer/stmts.rs" => 964,
+        "crates/r2r-glsl/src/reader.rs" => 2355,
+        "crates/r2r-jiff/src/analyzer.rs" => 1120,
+        "crates/r2r-jiff/src/emit.rs" => 2171,
+        "crates/r2r-jiff/src/reader.rs" => 1739,
+        "crates/r2r-ratatui/src/analyzer.rs" => 746,
+        "crates/r2r-ratatui/src/emit.rs" => 1154,
+        "crates/r2r-ratatui/src/expr.rs" => 2540,
+        "crates/r2r-ratatui/src/reader.rs" => 1475,
+        "crates/r2r-ratatui/src/view_compiler.rs" => 1788,
+      }
+    end
+
+    #: (String, String?) -> String?
+    def resolve_ruby_dir(root, ruby_dir_opt)
+      if !ruby_dir_opt.nil?
+        rd = ruby_dir_opt || ""
+        return rd if Fs.is_dir?(rd)
+      end
+      assembled = Path.join(Path.join(Path.join(Path.join(root, "kernel"), "r2r-core"), "lib"), "r2r_core")
+      return assembled if Fs.is_dir?(assembled)
+      sibling = Path.join(Path.join(Path.join(Path.join(root, ".."), "r2r-core"), "lib"), "r2r_core")
+      return sibling if Fs.is_dir?(sibling)
+      nil
+    end
+
+    #: (String?, String?, bool) -> String
+    def check_loc(root_opt, ruby_dir_opt, strict_soft)
+      raw_root = root_opt || "."
+      root = Fs.canonicalize(raw_root).ok || raw_root
+      ceilings = grandfathered_ceilings
+      soft_limit = 600
+      hard_limit = 700
+
+      abs_paths = []
+      rel_paths = []
+      ratchets = []
+
+      crates_dir = Path.join(root, "crates")
+      if Fs.is_dir?(crates_dir)
+        walked = Fs.walk_files!(crates_dir, 50_000, 100_000_000, %w[.git target])
+        walked.each do |sub|
+          parts = sub.split("/")
+          next unless parts.length >= 3 && (parts[1] || "") == "src" && sub.end_with?(".rs")
+          abs_paths << Path.join(crates_dir, sub)
+          rel_paths << "crates/#{sub}"
+          ratchets << true
+        end
+      end
+
+      rb_dir_opt = resolve_ruby_dir(root, ruby_dir_opt)
+      if !rb_dir_opt.nil?
+        rb_dir = rb_dir_opt || ""
+        body_main = Path.join(rb_dir, "body.rb")
+        if Fs.is_file?(body_main)
+          abs_paths << body_main
+          rel_paths << "r2r-core/lib/r2r_core/body.rb"
+          ratchets << false
+        end
+        body_sub = Path.join(rb_dir, "body")
+        if Fs.is_dir?(body_sub)
+          rb_walked = Fs.walk_files!(body_sub, 10_000, 50_000_000, %w[.git target])
+          rb_walked.each do |sub|
+            next unless sub.end_with?(".rb")
+            abs_paths << Path.join(body_sub, sub)
+            rel_paths << "r2r-core/lib/r2r_core/body/#{sub}"
+            ratchets << false
+          end
+        end
+      end
+
+      skipped_generated = 0
+      warnings = 0
+      violations = 0
+      notes = 0
+      checked = 0
+
+      abs_paths.each_with_index do |abs, i|
+        text = Fs.read!(abs)
+        if generated_r2r_file?(text)
+          skipped_generated += 1
+          next
+        end
+        checked += 1
+        rel = rel_paths[i] || ""
+        allow_ratchet = ratchets[i] || false
+        loc = text.lines.length
+        ceiling = allow_ratchet ? ceilings.fetch(rel, -1) : -1
+
+        if ceiling >= 0
+          if loc > ceiling
+            Io.eprintln("FAIL [ratchet-exceeded]: #{rel} (#{loc} LOC > frozen ceiling #{ceiling})")
+            violations += 1
+          elsif loc <= hard_limit
+            Io.puts("NOTE [ratchet-ready]: #{rel} (#{loc} LOC <= #{hard_limit}) — remove from GRANDFATHERED_CEILINGS")
+            notes += 1
+          end
+        elsif loc > hard_limit
+          Io.eprintln("FAIL [hard-limit #{hard_limit}]: #{rel} (#{loc} LOC > #{hard_limit})")
+          violations += 1
+        elsif loc > soft_limit
+          msg = "WARN [soft-split #{soft_limit}-#{hard_limit}]: #{rel} (#{loc} LOC) — consider splitting before crossing #{hard_limit} LOC"
+          if strict_soft
+            Io.eprintln(msg)
+            violations += 1
+          else
+            Io.puts(msg)
+            warnings += 1
+          end
+        end
+      end
+
+      if violations > 0
+        raise "check_loc: FAILED (#{violations} violation(s) across #{checked} files)"
+      end
+      "check_loc: OK (#{checked} files checked, #{skipped_generated} generated skipped, #{warnings} soft warning(s), #{notes} ratchet note(s))"
+    end
+
+    #: (String?, Array[String]) -> String
+    def check_scrub(root_opt, extra)
+      raw_root = root_opt || "."
+      root = Fs.canonicalize(raw_root).ok || raw_root
+      bases = [root]
+      extra.each do |d|
+        canon = Fs.canonicalize(d).ok || d
+        bases << canon unless bases.include?(canon)
+      end
+
+      skip_dirs = %w[.git target build vendor node_modules tmp log coverage]
+      tokens = forbidden_scrub_tokens
+      jobs_test = "crates/r2r-jobs/tests/jobs_tests.rs"
+      legacy_tok = ["rr", "ails"].join("")
+
+      scanned = 0
+      hits = 0
+      hit_files = []
+
+      bases.each_with_index do |base, bi|
+        next unless Fs.is_dir?(base)
+        base_name = Path.file_name(base) || base
+        files = Fs.walk_files!(base, 100_000, 500_000_000, skip_dirs)
+        files.each do |sub|
+          rel = bi == 0 ? sub : "#{base_name}/#{sub}"
+          next if rel == "Cargo.lock" || rel.end_with?("/Cargo.lock")
+          next if rel == "crates/r2r-cli/repo_tools.rbst" || rel == "crates/r2r-cli/src/repo_tools_main.rs"
+          next if rel == "crates/r2r-cli/tests/repo_hygiene_tests.rs"
+          abs = Path.join(base, sub)
+          text_opt = Fs.read(abs).ok
+          next if text_opt.nil?
+          text = text_opt || ""
+          next if text.include?("\0")
+          scanned += 1
+          text.lines.each_with_index do |line, li|
+            tokens.each do |tok|
+              next unless line.include?(tok)
+              next if rel == jobs_test && tok == legacy_tok
+              Io.eprintln("#{rel}:#{li + 1}: #{tok}")
+              hits += 1
+              hit_files << rel unless hit_files.include?(rel)
+            end
+          end
+        end
+      end
+
+      if hits > 0
+        raise "check_scrub: FAILED (#{hits} hit(s) in #{hit_files.length} file(s))"
+      end
+      "check_scrub: OK (#{scanned} files scanned, 0 hits)"
+    end
+
+    #: (String?, bool, bool) -> String
+    def assemble_check(dest_opt, check, no_scrub)
+      raw_dest = dest_opt || "."
+      dest = Fs.canonicalize(raw_dest).ok || raw_dest
+
+      required = %w[
+        Cargo.toml
+        Cargo.lock
+        LICENSE
+        README.md
+        Makefile
+        Dockerfile
+        Dockerfile.fips
+        .gitignore
+        .github/workflows/ci.yml
+        .github/workflows/release.yml
+        packaging/homebrew/r2r.rb.tmpl
+        crates/r2r-cli/Cargo.toml
+        crates/r2r-cli/repo_tools.rbst
+      ]
+
+      missing = []
+      required.each do |rel|
+        full = Path.join(dest, rel)
+        missing << rel unless Fs.is_file?(full)
+      end
+      unless missing.empty?
+        missing.each { |rel| Io.eprintln("assemble_check: missing required file: #{rel}") }
+        raise "assemble_check: missing #{missing.length} required file(s): #{missing.join(', ')}"
+      end
+
+      mode = check ? "dry-run check" : "repo hygiene check"
+      Io.puts("assemble_check: #{mode} (dest=#{dest})")
+
+      if !no_scrub
+        skip_dirs = %w[.git .hg .svn .ruby-lsp target target-mutants build dist tmp vendor node_modules]
+        terms = forbidden_public_terms
+        hits = 0
+
+        %w[crates packaging .github test].each do |rel_dir|
+          dir = Path.join(dest, rel_dir)
+          next unless Fs.is_dir?(dir)
+          files = Fs.walk_files!(dir, 100_000, 500_000_000, skip_dirs)
+          files.each do |sub|
+            base = Path.file_name(sub) || sub
+            next if excluded_assemble_file?(base)
+            next unless scrub_candidate?(sub)
+            text_opt = Fs.read(Path.join(dir, sub)).ok
+            next if text_opt.nil?
+            text = text_opt || ""
+            next if text.include?("\0")
+            text.lines.each_with_index do |line, li|
+              down = line.downcase
+              terms.each do |term|
+                if down.include?(term.downcase)
+                  Io.eprintln("#{rel_dir}/#{sub}:#{li + 1}: forbidden public term #{term}")
+                  hits += 1
+                end
+              end
+            end
+          end
+        end
+
+        %w[Cargo.toml README.md Dockerfile Dockerfile.fips Makefile LICENSE .gitignore].each do |rel_file|
+          full = Path.join(dest, rel_file)
+          next unless Fs.is_file?(full)
+          text_opt = Fs.read(full).ok
+          next if text_opt.nil?
+          text = text_opt || ""
+          next if text.include?("\0")
+          text.lines.each_with_index do |line, li|
+            down = line.downcase
+            terms.each do |term|
+              if down.include?(term.downcase)
+                Io.eprintln("#{rel_file}:#{li + 1}: forbidden public term #{term}")
+                hits += 1
+              end
+            end
+          end
+        end
+
+        raise "assemble_check: public-scrub check FAILED (#{hits} hit(s))" if hits > 0
+      end
+
+      "assemble_check: check OK"
+    end
+  end
+
+  command :render_packages, args: :RenderPackagesArgs, about: "Render AUR PKGBUILD/.SRCINFO and Homebrew Formula from SHA256SUMS" do
+    run do |version, checksums, source_sha256, out, check, verify_cli_version, repo_root, templates_dir|
+      RepoPackager.run(version, checksums, source_sha256, out, check, verify_cli_version, repo_root, templates_dir)
+    end
+  end
+
+  command :check_loc, args: :CheckLocArgs, about: "Enforce 600-700 LOC soft-split and frozen ratchet ceilings" do
+    run do |root, ruby_dir, strict_soft|
+      RepoHygiene.check_loc(root, ruby_dir, strict_soft)
+    end
+  end
+
+  command :check_scrub, args: :CheckScrubArgs, about: "Scan the public tree for forbidden internal or legacy tokens" do
+    run do |root, extra|
+      RepoHygiene.check_scrub(root, extra)
+    end
+  end
+
+  command :assemble_check, args: :AssembleCheckArgs, about: "Verify required repository files and run public-scrub gate" do
+    run do |dest, check, no_scrub|
+      RepoHygiene.assemble_check(dest, check, no_scrub)
+    end
+  end
+
+  law :semver_validation do
+    valid_semver?("0.1.1") && valid_semver?("v0.1.0-rc.1") &&
+      !valid_semver?("") && !valid_semver?("0.1") && !valid_semver?("0.1.0-")
+  end
+
+  law :aur_pkgver_replaces_dashes do
+    aur_pkgver("0.1.0-rc.1") == "0.1.0.rc.1" && aur_pkgver("0.1.1") == "0.1.1"
+  end
+
+  law :sha256_hex_validation do
+    hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    valid_sha256?(hex) && valid_sha256?(hex.upcase) && !valid_sha256?("SKIP") && !valid_sha256?("deadbeef")
+  end
+
+  law :template_placeholder_rejection do
+    find_unexpanded_placeholder("version = \"0.1.1\"\n").nil? &&
+      find_unexpanded_placeholder("sha256 = \"{{SHA256_MISSING}}\"") == "{{SHA256_MISSING}}"
+  end
+end

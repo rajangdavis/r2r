@@ -1,4 +1,6 @@
 use crate::ir::SqlIr;
+use crate::model::{model_table, table_to_record_fields, ModelQueryKind};
+use r2r_core::reflect::Effect;
 use r2r_core::reflect::{
     ConstraintSummary, ReflectEntrypoint, ReflectField, ReflectType, ReflectionTable,
     REFLECTION_SCHEMA_VERSION,
@@ -27,6 +29,49 @@ pub fn build_reflection(ir: &SqlIr) -> ReflectionTable {
             name: rec.name.clone(),
             kind: "record".to_string(),
             line: rec.line,
+            fields,
+        });
+    }
+
+    for m in &ir.models {
+        let fields = model_table(m, ir.schema.as_ref())
+            .map(table_to_record_fields)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| ReflectField {
+                name: f.name.clone(),
+                kind: "column".to_string(),
+                dsl_type: f.dsl_type(),
+                rust_type: f.rust_type(),
+                optional: f.optional,
+                constraints: ConstraintSummary::default(),
+            })
+            .collect();
+        types.push(ReflectType {
+            name: m.name.clone(),
+            kind: "model".to_string(),
+            line: m.line,
+            fields,
+        });
+    }
+
+    for ser in &ir.serializers {
+        let fields = ser
+            .attributes
+            .iter()
+            .map(|a| ReflectField {
+                name: a.clone(),
+                kind: "attribute".to_string(),
+                dsl_type: "attr".to_string(),
+                rust_type: "attr".to_string(),
+                optional: false,
+                constraints: ConstraintSummary::default(),
+            })
+            .collect();
+        types.push(ReflectType {
+            name: ser.name.clone(),
+            kind: "serializer".to_string(),
+            line: ser.line,
             fields,
         });
     }
@@ -122,7 +167,7 @@ pub fn build_reflection(ir: &SqlIr) -> ReflectionTable {
             effects: q.effects.clone(),
             declared_effects: q.declared_effects.clone(),
             fallible: true,
-            uses_async: false,
+            uses_async: ir.database.is_some(),
         });
     }
 
@@ -141,7 +186,22 @@ pub fn build_reflection(ir: &SqlIr) -> ReflectionTable {
             effects: ex.effects.clone(),
             declared_effects: ex.declared_effects.clone(),
             fallible: true,
-            uses_async: false,
+            uses_async: ir.database.is_some(),
+        });
+    }
+
+    for mq in &ir.model_queries {
+        let is_write = matches!(mq.kind, ModelQueryKind::UpsertAll { .. });
+        entrypoints.push(ReflectEntrypoint {
+            name: mq.fn_name.clone(),
+            kind: "model_query".to_string(),
+            line: mq.line,
+            input_type: None,
+            return_type: mq.model.clone(),
+            effects: vec![if is_write { Effect::DbWrite } else { Effect::DbRead }],
+            declared_effects: None,
+            fallible: true,
+            uses_async: ir.database.is_some(),
         });
     }
 

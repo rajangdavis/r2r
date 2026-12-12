@@ -1,5 +1,6 @@
+use crate::ir_auth::{McpAuthSpec, ToolAuthGuard};
 use r2r_core::reflect::{Effect, ResourceBudget};
-use r2r_core::type_defs::{NewtypeSpec, TaggedEnumSpec};
+use r2r_core::type_defs::{ModuleSpec, NewtypeSpec, StructImplSpec, StructSpec, TaggedEnumSpec};
 use r2r_core::types::Type;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -44,6 +45,15 @@ pub enum TransportSpec {
         auth_setting: Option<String>,
         allowed_hosts: Vec<String>,
         tls_profile: TlsProfile,
+        /// Optional auth-gated Server-Sent Events route (e.g. `"/events"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        events_route: Option<String>,
+        /// Rust handler path for `events_route` (e.g. `"sse_mod::events"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        events_handler: Option<String>,
+        /// Opt-in HTTP response gzip compression (`compression: :gzip`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        compression: bool,
     },
 }
 
@@ -51,6 +61,14 @@ impl Default for TransportSpec {
     fn default() -> Self {
         TransportSpec::Stdio
     }
+}
+
+/// Declarative auth-gated Server-Sent Events stream (`event_stream "/events", ring: 1024, keepalive_secs: 15`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventStreamSpec {
+    pub route: String,
+    pub ring: usize,
+    pub keepalive_secs: u64,
 }
 
 /// Validation constraints on a single `params` / `output` / `record` field.
@@ -152,6 +170,10 @@ pub struct ToolSpec {
     pub task_poll_ms: Option<u64>,
     #[serde(default)]
     pub uses_elicit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<String>,
+    #[serde(default, skip_serializing_if = "ToolAuthGuard::is_empty")]
+    pub auth_guard: ToolAuthGuard,
     pub declared_effects: Option<Vec<Effect>>,
     pub effects: Vec<Effect>,
     pub body: LoweredSnippet,
@@ -291,6 +313,27 @@ pub struct BindingSpec {
     pub fns: Vec<BindingFnSpec>,
 }
 
+/// Declarative zero-trust external command specification (`command :name do ... end`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandSpec {
+    pub name: String,
+    pub bin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_env: Option<String>,
+    pub env_clear: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_env: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed_env: Vec<(String, String)>,
+    pub max_stdout_bytes: u64,
+    pub max_stderr_bytes: u64,
+    pub default_timeout_secs: u64,
+    pub max_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<usize>,
+    pub line: usize,
+}
+
 /// Verification law or property test declared via `law :name, ...`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LawSpec {
@@ -315,6 +358,12 @@ pub struct McpIr {
     pub params: Vec<ParamsSpec>,
     pub tagged_enums: Vec<TaggedEnumSpec>,
     pub newtypes: Vec<NewtypeSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structs: Vec<StructSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules: Vec<ModuleSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub struct_impls: Vec<StructImplSpec>,
     pub tools: Vec<ToolSpec>,
     pub resources: Vec<ResourceSpec>,
     pub prompts: Vec<PromptSpec>,
@@ -330,10 +379,75 @@ pub struct McpIr {
     pub use_dsls: Vec<String>,
     pub laws: Vec<LawSpec>,
     pub resource_budget: Option<ResourceBudget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<McpAuthSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<r2r_otel::dsl::OtelConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packs: Vec<r2r_core::packs::PackManifest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pack_symbols: Vec<r2r_core::packs::PackSymbol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pack_accesses: Vec<r2r_core::packs::PackAccess>,
+    /// Declarative SQL surface (database, schema, record, query, execute).
+    #[serde(default = "empty_sql_ir", skip_serializing_if = "sql_ir_is_empty")]
+    pub sql: r2r_sql::SqlIr,
+    /// Regex literals interned from tool/resource/prompt bodies, in deterministic order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_regexes: Vec<(String, String)>,
+    /// Compile-time `embed_file "path", as: :sym` assets.
+    #[serde(skip)]
+    pub embedded_files: Vec<r2r_core::EmbeddedFileSpec>,
+    /// Deterministic set of pure-`.rbst` stdlib runtime helper tags requested by lowered bodies.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub stdlib_runtime: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub checked_ops: BTreeSet<String>,
+    /// True when any lowered body invokes `Sqlite.*` runtime helpers.
+    #[serde(default)]
+    pub uses_sqlite_runtime: bool,
+    /// Declarative zero-trust external commands (`command :name do ... end`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<CommandSpec>,
+    /// Optional declarative Server-Sent Events stream (`event_stream "/events", ...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_stream: Option<EventStreamSpec>,
     pub options: SetOptions,
 }
 
+/// Default empty SQL IR used when an MCP server declares no database surface.
+fn empty_sql_ir() -> r2r_sql::SqlIr {
+    r2r_sql::SqlIr::empty(String::new(), String::new(), String::new())
+}
+
+fn sql_ir_is_empty(sql: &r2r_sql::SqlIr) -> bool {
+    sql.database.is_none()
+        && sql.schema.is_none()
+        && sql.schema_path.is_none()
+        && sql.migrations.is_none()
+        && sql.records.is_empty()
+        && sql.queries.is_empty()
+        && sql.executes.is_empty()
+        && sql.tagged_enums.is_empty()
+        && sql.newtypes.is_empty()
+}
+
 impl McpIr {
+    /// Returns true when this MCP server declares a database and emits src/db.rs.
+    pub fn has_sql(&self) -> bool {
+        self.sql.database.is_some()
+    }
+
+    /// Returns `true` when this MCP server emits a dedicated `src/auth.rs` module.
+    pub fn uses_auth_module(&self) -> bool {
+        self.auth.is_some()
+    }
+
+    /// Returns `true` when `telemetry :otel, ...` is enabled on this MCP server.
+    pub fn has_telemetry(&self) -> bool {
+        self.telemetry.is_some()
+    }
+
     /// Returns `true` when this MCP server emits a dedicated `src/tls.rs` module.
     pub fn uses_tls_module(&self) -> bool {
         matches!(
@@ -348,6 +462,11 @@ impl McpIr {
             TransportSpec::Http { tls_profile, .. } => tls_profile,
             TransportSpec::Stdio => TlsProfile::None,
         }
+    }
+
+    /// Returns `true` when HTTP transport enables gzip response compression.
+    pub fn http_compression(&self) -> bool {
+        matches!(self.transport, TransportSpec::Http { compression: true, .. })
     }
 
     pub fn find_params(&self, name: &str) -> Option<&ParamsSpec> {
@@ -372,5 +491,32 @@ impl McpIr {
 
     pub fn uses_tasks(&self) -> bool {
         self.tools.iter().any(|t| t.task)
+    }
+
+    /// Returns `true` when this MCP server declares at least one `command :name`.
+    pub fn uses_commands(&self) -> bool {
+        !self.commands.is_empty()
+    }
+
+    /// Lookup a declared `command :name` by name.
+    pub fn find_command(&self, name: &str) -> Option<&CommandSpec> {
+        self.commands.iter().find(|c| c.name == name)
+    }
+
+    /// Returns `true` when a declarative `event_stream` is configured.
+    pub fn has_event_stream(&self) -> bool {
+        self.event_stream.is_some()
+    }
+
+    /// Returns the effective SSE events route, preferring declarative `event_stream`
+    /// over legacy `transport :http, events_route: ...`.
+    pub fn effective_events_route(&self) -> Option<&str> {
+        if let Some(ref es) = self.event_stream {
+            return Some(es.route.as_str());
+        }
+        match &self.transport {
+            TransportSpec::Http { events_route, .. } => events_route.as_deref(),
+            TransportSpec::Stdio => None,
+        }
     }
 }

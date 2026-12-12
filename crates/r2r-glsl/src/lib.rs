@@ -1,10 +1,13 @@
 pub mod analyzer;
+pub mod compute_eval;
 pub mod emit_glsl;
 pub mod emit_manifest;
+pub mod emit_msl;
 pub mod emit_sksl;
 pub mod emit_wgsl;
 pub mod ir;
 pub mod reader;
+mod reader_compute;
 pub mod reflect;
 pub mod types;
 
@@ -12,9 +15,9 @@ pub use analyzer::analyze;
 pub use emit_manifest::emit_files;
 pub use emit_sksl::emit_sksl;
 pub use ir::{
-    AssignOp, BinOp, CallKind, ConstSpec, Expr, ExprKind, FieldSpec, FnSpec, LiteralVal,
-    ParamSpec, ShaderIr, Stmt, StructSpec, UnaryOp, UniformRange, UniformSpec, UniformValue,
-    VarKind, VaryingSpec,
+    AssignOp, BinOp, CallKind, ComputeSpec, ConstSpec, Expr, ExprKind, FieldSpec, FnSpec,
+    LiteralVal, ParamSpec, ShaderIr, Stmt, StorageAccess, StorageSpec, StructSpec, UnaryOp,
+    UniformRange, UniformSpec, UniformValue, VarKind, VaryingSpec, WorkgroupSpec,
 };
 pub use reader::{read_raw, RawShader};
 pub use reflect::build_reflection;

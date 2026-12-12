@@ -402,7 +402,9 @@ dependencies = [
  "r2r-core",
  "r2r-html",
  "r2r-hyper",
+ "r2r-ir",
  "r2r-jobs",
+ "r2r-otel",
  "r2r-sql",
  "r2r-tower",
  "ruby-prism",
@@ -415,6 +417,7 @@ name = "r2r-clap"
 version = "0.1.0"
 dependencies = [
  "r2r-core",
+ "r2r-sql",
  "ruby-prism",
  "serde",
  "serde_json",
@@ -422,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "proptest",
@@ -437,12 +440,14 @@ dependencies = [
  "r2r-gpui",
  "r2r-html",
  "r2r-hyper",
+ "r2r-ir",
  "r2r-jiff",
  "r2r-jobs",
  "r2r-midir",
  "r2r-nsh",
  "r2r-ratatui",
  "r2r-rmcp",
+ "r2r-slm",
  "r2r-sql",
  "r2r-tower",
  "r2r-zero-dsl",
@@ -455,6 +460,7 @@ name = "r2r-compose"
 version = "0.1.0"
 dependencies = [
  "r2r-core",
+ "r2r-ir",
  "ruby-prism",
  "serde",
  "serde_json",
@@ -464,6 +470,7 @@ dependencies = [
 name = "r2r-core"
 version = "0.1.0"
 dependencies = [
+ "r2r-laws",
  "r2r-zero",
  "ruby-prism",
  "serde",
@@ -516,6 +523,7 @@ name = "r2r-html"
 version = "0.1.0"
 dependencies = [
  "r2r-core",
+ "r2r-ir",
  "ruby-prism",
  "serde",
  "serde_json",
@@ -544,6 +552,7 @@ name = "r2r-jiff"
 version = "0.1.0"
 dependencies = [
  "r2r-core",
+ "r2r-ir",
  "ruby-prism",
  "serde",
  "serde_json",
@@ -555,6 +564,15 @@ version = "0.1.0"
 dependencies = [
  "r2r-core",
  "ruby-prism",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "r2r-laws"
+version = "0.1.0"
+dependencies = [
+ "r2r-zero",
  "serde",
  "serde_json",
 ]
@@ -580,6 +598,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "r2r-otel"
+version = "0.1.0"
+dependencies = [
+ "r2r-core",
+ "r2r-zero",
+ "ruby-prism",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "r2r-ratatui"
 version = "0.1.0"
 dependencies = [
@@ -594,6 +623,21 @@ name = "r2r-rmcp"
 version = "0.1.0"
 dependencies = [
  "r2r-core",
+ "r2r-ir",
+ "r2r-otel",
+ "r2r-sql",
+ "r2r-tower",
+ "ruby-prism",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "r2r-slm"
+version = "0.1.0"
+dependencies = [
+ "r2r-core",
+ "r2r-glsl",
  "ruby-prism",
  "serde",
  "serde_json",
@@ -614,6 +658,7 @@ name = "r2r-tower"
 version = "0.1.0"
 dependencies = [
  "r2r-core",
+ "r2r-otel",
  "ruby-prism",
  "serde",
  "serde_json",
@@ -628,6 +673,7 @@ name = "r2r-zero-dsl"
 version = "0.1.0"
 dependencies = [
  "r2r-core",
+ "r2r-ir",
  "ruby-prism",
  "serde",
  "serde_json",

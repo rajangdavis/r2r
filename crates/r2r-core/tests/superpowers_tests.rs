@@ -206,7 +206,7 @@ fn sandbox_generates_least_privilege_systemd_and_valid_oci_seccomp() {
     }
     assert!(full.summary.contains("extern_warning"));
 
-    let budget = ResourceBudget { max_binary_kb: Some(4096), max_rss_mb: Some(32), max_p99_ms: Some(10) };
+    let budget = ResourceBudget { max_binary_kb: Some(4096), max_rss_mb: Some(32), max_p99_ms: Some(10), ..Default::default() };
     let mut files = BTreeMap::new();
     files.insert("src/main.rs".to_string(), "fn main() {}\n".to_string());
     let unit = CompiledUnit {
@@ -214,6 +214,9 @@ fn sandbox_generates_least_privilege_systemd_and_valid_oci_seccomp() {
         files,
         binary_files: BTreeMap::new(),
         profile: Profiler::new("vault.rbst", 32).finish("r2r-clap", 1, 1),
+        ir_sha256: None,
+        ir_sha384: None,
+        provenance: None,
     };
     let manifest = BuildManifest::from_unit(&unit, &CompilePolicy::default(), &[]);
     let from_manifest = generate_sandbox_for_manifest(&manifest);
@@ -291,7 +294,7 @@ fn type_def_reader_parses_newtype_effects_and_budget() {
     assert_eq!(parse_newtype_call("bad_nt.rbst", bad_nt, &bc).unwrap_err().diagnostics[0].code.as_deref(), Some("E-TYPEDEF"));
 
     for (src, expected) in [
-        ("f effects: %i[pure io net crypto]", vec![Effect::Pure, Effect::Io, Effect::Net, Effect::Crypto]),
+        ("f effects: %i[pure io net crypto proc]", vec![Effect::Pure, Effect::Io, Effect::Net, Effect::Crypto, Effect::Proc]),
         ("f effects: [:pure, :io]", vec![Effect::Pure, Effect::Io]),
         ("f effects: :pure", vec![Effect::Pure]),
     ] {
@@ -311,7 +314,7 @@ fn type_def_reader_parses_newtype_effects_and_budget() {
     let bud_p = ParsedFile::parse("b.rbst", b_src).unwrap();
     let bud_c = bud_p.result().node().as_program_node().unwrap().statements().body().iter().next().unwrap().as_call_node().unwrap();
     let bud = parse_resource_budget_call("b.rbst", b_src, &bud_c).unwrap();
-    assert_eq!(bud, ResourceBudget { max_binary_kb: Some(4096), max_rss_mb: Some(32), max_p99_ms: Some(10) });
+    assert_eq!(bud, ResourceBudget { max_binary_kb: Some(4096), max_rss_mb: Some(32), max_p99_ms: Some(10), ..Default::default() });
 
     for bad_b in ["budget max_rss_mb: 0", "budget max_cpu: 5", "budget"] {
         let p = ParsedFile::parse("bb.rbst", bad_b).unwrap();
@@ -329,7 +332,7 @@ fn resource_budget_serde_compat_and_receipt_html_truthfulness() {
     let decoded_legacy: ReflectionTable = serde_json::from_str(&json_none).unwrap();
     assert_eq!(decoded_legacy.resource_budget, None);
 
-    let budget = ResourceBudget { max_binary_kb: Some(2048), max_rss_mb: Some(16), max_p99_ms: Some(5) };
+    let budget = ResourceBudget { max_binary_kb: Some(2048), max_rss_mb: Some(16), max_p99_ms: Some(5), ..Default::default() };
     let with_budget = sample_table(true, Some(budget.clone()));
     assert_ne!(with_budget.schema_fp, base.schema_fp);
     assert!(with_budget.format_text().contains("budget: max_binary_kb=2048, max_rss_mb=16, max_p99_ms=5"));
@@ -343,6 +346,9 @@ fn resource_budget_serde_compat_and_receipt_html_truthfulness() {
         files: files.clone(),
         binary_files: BTreeMap::new(),
         profile: Profiler::new("vault.rbst", 32).finish("r2r-clap", 1, 1),
+        ir_sha256: None,
+        ir_sha384: None,
+        provenance: None,
     };
     let verified = BuildManifest::from_unit(
         &verified_unit,
@@ -366,6 +372,9 @@ fn resource_budget_serde_compat_and_receipt_html_truthfulness() {
         files,
         binary_files: BTreeMap::new(),
         profile: Profiler::new("vault.rbst", 32).finish("r2r-clap", 1, 1),
+        ir_sha256: None,
+        ir_sha384: None,
+        provenance: None,
     };
     let unverified = BuildManifest::from_unit(&unverified_unit, &CompilePolicy::default(), &[]);
     let unv_html = unverified.format_receipt_html();
@@ -385,6 +394,9 @@ fn century_longevity_multi_digest_vectors_and_wasi_capabilities() {
         files: files.clone(),
         binary_files: BTreeMap::new(),
         profile: Profiler::new("demo.rbst", 4).finish("r2r-clap", 2, 3),
+        ir_sha256: None,
+        ir_sha384: None,
+        provenance: None,
     };
     let manifest = BuildManifest::from_unit(&unit, &CompilePolicy::default(), &["EffectPolicyPass"]);
     let abc = manifest.artifacts.iter().find(|a| a.path == "src/abc.txt").unwrap();

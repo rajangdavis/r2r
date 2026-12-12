@@ -1,6 +1,9 @@
 use crate::schema::{ArgsStruct, CliIr, FieldKind, FieldSpec, LawSpec, NumBound};
 use r2r_core::body::rust_string_literal;
 
+use r2r_core::emit_util::strip_outer_parens;
+pub use r2r_core::emit_util::{format_f64_bare, format_f64_lit};
+
 pub const SEED_ENV: &str = "CLAP_DSL_SEED";
 pub const MAX_LIST: usize = 8;
 pub const MAX_STRING: usize = 32;
@@ -19,21 +22,6 @@ pub fn snake_case(name: &str) -> String {
         prev = Some(ch);
     }
     out
-}
-
-/// Format an `f64` as a valid Rust float token without suffix (ensuring `.0` on whole numbers).
-pub fn format_f64_bare(v: f64) -> String {
-    let s = v.to_string();
-    if s.contains('.') || s.contains('e') || s.contains('E') {
-        s
-    } else {
-        format!("{s}.0")
-    }
-}
-
-/// Format an `f64` as an explicit `f64` Rust literal (e.g. `0.0f64`, `1.5f64`).
-pub fn format_f64_lit(v: f64) -> String {
-    format!("{}f64", format_f64_bare(v))
 }
 
 /// Escape text for inclusion inside a Rust `format!` / `panic!` string literal.
@@ -71,46 +59,6 @@ pub fn needs_proptest(ir: &CliIr) -> bool {
 /// Whether `#[cfg(test)] mod laws` should be emitted at all.
 pub fn has_laws_mod(ir: &CliIr) -> bool {
     !ir.laws.is_empty() || ir.args.iter().any(|a| !a.fields.is_empty()) || !ir.regexes.is_empty()
-}
-
-/// Strip one balanced outer `(...)` pair around an expression when present (avoids `Ok((...))` `unused_parens`).
-fn strip_outer_parens(s: &str) -> &str {
-    let t = s.trim();
-    if !t.starts_with('(') || !t.ends_with(')') {
-        return t;
-    }
-    let bytes = t.as_bytes();
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut escape = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_str {
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return if i + 1 == bytes.len() {
-                        &t[1..bytes.len() - 1]
-                    } else {
-                        t
-                    };
-                }
-            }
-            _ => {}
-        }
-    }
-    t
 }
 
 /// Format a lowered Rust expression (single- or multi-line) with indentation, optionally wrapped in `Ok(...)`.

@@ -10,9 +10,10 @@ pub const RMCP_VERSION: &str = "3.10.0";
 /// Returns true when the generated crate needs the regex dependency (either for
 /// params pattern constraints or RFC 6570 resource template URI matching).
 pub fn needs_regex(ir: &McpIr) -> bool {
-    ir.params
-        .iter()
-        .any(|p| p.fields.iter().any(|f| f.constraints.pattern.is_some()))
+    !ir.body_regexes.is_empty()
+        || ir.params
+            .iter()
+            .any(|p| p.fields.iter().any(|f| f.constraints.pattern.is_some()))
         || ir.resources.iter().any(|r| r.is_template)
 }
 
@@ -36,6 +37,7 @@ pub fn collect_deps(ir: &McpIr) -> BTreeMap<String, String> {
             rmcp_feats.join(", ")
         ),
     );
+    deps.insert("rmcp-macros".to_string(), r#""=3.12.0""#.to_string());
     deps.insert(
         "serde".to_string(),
         r#"{ version = "1", features = ["derive"] }"#.to_string(),
@@ -55,8 +57,20 @@ pub fn collect_deps(ir: &McpIr) -> BTreeMap<String, String> {
                 .to_string(),
         );
     }
+    if ir.http_compression() {
+        deps.insert("flate2".to_string(), r#""1.1""#.to_string());
+    }
+    if ir.event_stream.is_some() {
+        deps.insert("futures".to_string(), r#""0.3""#.to_string());
+    }
     if needs_regex(ir) {
         deps.insert("regex".to_string(), r#""1""#.to_string());
+    }
+    if ir.auth.is_some() || ir.has_telemetry() {
+        deps.insert("ring".to_string(), r#""0.17""#.to_string());
+    }
+    if ir.auth.is_some() {
+        deps.insert("base64".to_string(), r#""0.22""#.to_string());
     }
 
     // D10 opt-in TLS dependencies — strictly zero banned FIPS/PQC crates.
@@ -94,10 +108,21 @@ pub fn collect_deps(ir: &McpIr) -> BTreeMap<String, String> {
         }
     }
 
+    if ir.sql.database.is_some() {
+        for (name, spec) in r2r_sql::cargo_sql_deps(&ir.sql) {
+            deps.insert(name.to_string(), spec.to_string());
+        }
+    }
+
     for c in &ir.crates {
         let base_file = crate_origin_file(ir, c);
         deps.entry(c.name.clone())
             .or_insert_with(|| format_crate_spec(c, base_file));
+    }
+    if ir.uses_sqlite_runtime {
+        deps.entry("rusqlite".to_string()).or_insert_with(|| {
+            r#"{ version = "0.42", features = ["bundled"] }"#.to_string()
+        });
     }
     deps
 }
@@ -203,7 +228,7 @@ pub fn emit_cargo_toml(ir: &McpIr) -> String {
 /// Emit a pinned Cargo.lock when every dependency is covered by the embedded vetted lockfile
 /// and no path or unvetted TLS crate breaks offline vetting.
 pub fn emit_cargo_lock(ir: &McpIr) -> Option<String> {
-    if ir.tls_profile().is_enabled() {
+    if ir.tls_profile().is_enabled() || ir.uses_sqlite_runtime {
         return None;
     }
     if ir.crates.iter().any(|c| c.path.is_some()) {

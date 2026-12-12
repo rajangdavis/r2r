@@ -1,86 +1,14 @@
 use crate::expr::{ExprCompiler, ExprVal};
 use crate::ir::Ty;
+pub use r2r_core::connected::{
+    merge_used_effects, ConnectedOp, ConnectedParam, ConnectedTy, UsedEffect,
+};
 use r2r_core::diagnostic::CompileError;
 use r2r_core::prism_util::as_symbol;
 use r2r_core::types::camel_to_snake;
+pub use r2r_core::types::snake_to_camel;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Supported parameter types for connected MCP operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConnectedTy {
-    String,
-    I32,
-    I64,
-    F64,
-    Bool,
-    StringList,
-    I64List,
-    F64List,
-}
-
-impl ConnectedTy {
-    pub fn from_dsl(name: &str) -> Option<Self> {
-        match name {
-            "string" => Some(Self::String),
-            "i32" => Some(Self::I32),
-            "i64" => Some(Self::I64),
-            "f64" => Some(Self::F64),
-            "bool" => Some(Self::Bool),
-            "string_list" => Some(Self::StringList),
-            "i64_list" => Some(Self::I64List),
-            "f64_list" => Some(Self::F64List),
-            _ => None,
-        }
-    }
-
-    pub fn rust_type(self) -> &'static str {
-        match self {
-            Self::String => "String",
-            Self::I32 => "i32",
-            Self::I64 => "i64",
-            Self::F64 => "f64",
-            Self::Bool => "bool",
-            Self::StringList => "Vec<String>",
-            Self::I64List => "Vec<i64>",
-            Self::F64List => "Vec<f64>",
-        }
-    }
-
-    pub fn dsl_name(self) -> &'static str {
-        match self {
-            Self::String => "string",
-            Self::I32 => "i32",
-            Self::I64 => "i64",
-            Self::F64 => "f64",
-            Self::Bool => "bool",
-            Self::StringList => "string_list",
-            Self::I64List => "i64_list",
-            Self::F64List => "f64_list",
-        }
-    }
-}
-
-/// One typed parameter of a connected MCP operation.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ConnectedParam {
-    pub name: String,
-    pub ty: ConnectedTy,
-    pub optional: bool,
-}
-
-/// One callable operation exposed by a connected MCP module.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ConnectedOp {
-    /// Effective exposed operation name after compose resolve.
-    pub name: String,
-    /// Underlying provider Rust client function name.
-    pub operation: String,
-    pub params: Vec<ConnectedParam>,
-    /// Composed Rust client module name (e.g. "backend_client").
-    pub client_mod: String,
-}
 
 /// One connected MCP provider module exposed inside a TUI app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,55 +21,22 @@ pub struct ConnectedModule {
     pub client_mod: String,
     /// Exposed operations keyed by effective DSL operation name.
     pub ops: BTreeMap<String, ConnectedOp>,
+    /// True when the connector advertises an SSE `events_route:` stream.
+    #[serde(default)]
+    pub has_events: bool,
 }
 
 impl ConnectedModule {
     pub fn prefix(&self) -> String {
-        camel_to_snake(&self.module_name)
+        r2r_core::connected::prefix(&self.module_name)
     }
 
     pub fn variant_name(&self, op: &ConnectedOp) -> String {
-        snake_to_camel(&format!("{}_{}", self.prefix(), op.name))
+        r2r_core::connected::variant_name(&self.module_name, op)
     }
 
     pub fn then_enum_name(&self, op: &ConnectedOp) -> String {
-        format!("{}Then", self.variant_name(op))
-    }
-}
-
-/// Lowered record of a connected MCP operation actually invoked by the app.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UsedEffect {
-    pub provider: String,
-    pub module_name: String,
-    pub op: ConnectedOp,
-    pub variant_name: String,
-    pub then_enum_name: String,
-    pub takers: BTreeSet<String>,
-}
-
-/// Convert snake_case to PascalCase.
-pub fn snake_to_camel(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for part in s.split('_') {
-        let mut chars = part.chars();
-        if let Some(first) = chars.next() {
-            out.push(first.to_ascii_uppercase());
-            out.push_str(chars.as_str());
-        }
-    }
-    out
-}
-
-/// Merge newly discovered effect usages and callback takers into the aggregate map.
-pub fn merge_used_effects(
-    dst: &mut BTreeMap<(String, String), UsedEffect>,
-    src: BTreeMap<(String, String), UsedEffect>,
-) {
-    for (k, mut ue) in src {
-        dst.entry(k)
-            .and_modify(|existing| existing.takers.append(&mut ue.takers))
-            .or_insert(ue);
+        r2r_core::connected::then_enum_name(&self.module_name, op)
     }
 }
 

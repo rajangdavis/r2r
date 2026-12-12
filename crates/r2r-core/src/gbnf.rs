@@ -13,6 +13,7 @@ const KNOWN_ROOT_KEYWORDS: &[&str] = &[
     "temporal",
     "schedule",
     "shader",
+    "slm",
 ];
 
 /// Escapes a literal string for safe inclusion inside a GBNF double-quoted terminal.

@@ -1,4 +1,4 @@
-use crate::ir::JobsIr;
+use crate::ir::{JobsBackend, JobsIr};
 use r2r_core::reflect::{
     ConstraintSummary, ReflectEntrypoint, ReflectField, ReflectType, ReflectionTable,
     REFLECTION_SCHEMA_VERSION,
@@ -56,6 +56,39 @@ pub fn build_reflection(ir: &JobsIr) -> ReflectionTable {
             uses_async: false,
         });
     }
+
+    for cron in &ir.crons {
+        let effects = if ir.backend != JobsBackend::Memory {
+            vec![r2r_core::reflect::Effect::Io, r2r_core::reflect::Effect::DbWrite]
+        } else {
+            vec![r2r_core::reflect::Effect::Io]
+        };
+        entrypoints.push(ReflectEntrypoint {
+            name: cron.name.clone(),
+            kind: "cron".to_string(),
+            line: cron.line,
+            input_type: Some(format!("JobArgs{}", cron.job)),
+            return_type: format!("schedule({}) -> {}", cron.schedule, cron.job),
+            effects,
+            declared_effects: None,
+            fallible: true,
+            uses_async: true,
+        });
+    }
+
+    types.push(ReflectType {
+        name: "MailTransportConfig".to_string(),
+        kind: "mail_transport".to_string(),
+        line: 1,
+        fields: vec![ReflectField {
+            name: "transport".to_string(),
+            kind: "config".to_string(),
+            dsl_type: ir.mail_transport.as_str().to_string(),
+            rust_type: "MailTransport".to_string(),
+            optional: false,
+            constraints: ConstraintSummary::default(),
+        }],
+    });
 
     for mailer in &ir.mailers {
         for mail in &mailer.mails {

@@ -119,6 +119,8 @@ struct DoctorJson {
     fips: Option<DoctorFipsJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pqc: Option<DoctorPqcJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<crate::doctor_provenance::DoctorProvenanceAudit>,
 }
 
 #[derive(Serialize)]
@@ -206,6 +208,7 @@ pub fn run_inspect(
     format: &str,
     profile: bool,
     manifest: bool,
+    catalog: bool,
 ) -> Result<String, String> {
     let src = read_source_file(file)?;
     let registry = default_registry();
@@ -231,9 +234,10 @@ pub fn run_inspect(
     let suite = default_suite();
 
     if manifest {
-        let unit = registry
+        let mut unit = registry
             .emit_unit(file, &src, &policy, &suite)
             .map_err(|e| e.to_string())?;
+        crate::doctor_provenance::attach_ir_provenance(file, &src, &mut unit);
         let pass_names = suite.pass_names();
         let bm = BuildManifest::from_unit(&unit, &policy, &pass_names);
 
@@ -263,6 +267,10 @@ pub fn run_inspect(
     let unit = registry
         .check_unit(file, &src, &policy, &suite)
         .map_err(|e| e.to_string())?;
+
+    if catalog {
+        return crate::tier0::render_inspect_catalog(file, &src, &unit.reflection, format);
+    }
 
     if format == "json" {
         let payload = InspectJson {
@@ -340,6 +348,7 @@ pub fn run_build(
         .emit_unit(file, &src, &policy, &suite)
         .map_err(|e| e.to_string())?;
 
+    crate::doctor_provenance::attach_ir_provenance(file, &src, &mut unit);
     let pass_names = suite.pass_names();
     let manifest = BuildManifest::from_unit(&unit, &policy, &pass_names);
     let manifest_json = manifest
@@ -555,7 +564,11 @@ pub fn run_doctor(format: &str, fips: bool, pqc: bool) -> Result<String, String>
     ];
     let tools_ok = tools.iter().filter(|t| t.required).all(|t| t.available);
     let (layout, root) = detect_workspace_layout();
-    let domains: Vec<DomainStatus> = templates::ENTRIES.iter().map(domain_status).collect();
+    let domains: Vec<DomainStatus> = templates::ENTRIES
+        .iter()
+        .chain(std::iter::once(&templates::COMPOSE_ENTRY))
+        .map(domain_status)
+        .collect();
     let fips_report = if fips {
         let self_test = r2r_core::run_fips_self_test();
         let (lockfile_path, lockfile_audit) = audit_workspace_lockfile(&root);
@@ -605,6 +618,7 @@ pub fn run_doctor(format: &str, fips: bool, pqc: bool) -> Result<String, String>
         None
     };
 
+    let provenance_audit = crate::doctor_provenance::discover_and_audit_manifest();
     let ok = tools_ok
         && fips_report.as_ref().is_none_or(|r| r.compiler_ready)
         && pqc_report.as_ref().is_none_or(|r| r.compiler_ready);
@@ -620,6 +634,7 @@ pub fn run_doctor(format: &str, fips: bool, pqc: bool) -> Result<String, String>
             domains,
             fips: fips_report,
             pqc: pqc_report,
+            provenance: provenance_audit,
         };
         return serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("failed to serialize doctor JSON: {e}"));
@@ -730,6 +745,9 @@ pub fn run_doctor(format: &str, fips: bool, pqc: bool) -> Result<String, String>
             }
         }
         let _ = writeln!(out, "  recommended_stack: {}", p.recommended_stack);
+    }
+    if let Some(prov) = &provenance_audit {
+        crate::doctor_provenance::format_doctor_provenance_text(prov, &mut out);
     }
     Ok(out.trim_end().to_string())
 }
@@ -857,7 +875,8 @@ pub fn run_new(domain: &str, name: &str, out: &str, force: bool) -> Result<Strin
 
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("failed to create directory `{}`: {e}", out_dir.display()))?;
-    let content = templates::starter_template(entry.gem, name);
+    let template_key = if domain == "server" { "server" } else { entry.gem };
+    let content = templates::starter_template(template_key, name);
     fs::write(&target, content)
         .map_err(|e| format!("failed to write `{}`: {e}", target.display()))?;
     Ok(target.display().to_string())
@@ -875,8 +894,8 @@ pub fn run_dev(file: &str, out: &str, release: bool) -> Result<String, String> {
     exec_ruby_fallback(&argv, Some("`dev` command is not yet native"))
 }
 
-pub fn run_lsp() -> Result<String, String> {
-    exec_ruby_fallback(&["lsp".to_string()], Some("`lsp` command is not yet native"))
+pub fn run_lsp(_stdio: bool) -> Result<String, String> {
+    crate::lsp::run_lsp_stdio()
 }
 
 pub fn run_install(dsl: &str, path: &str) -> Result<String, String> {

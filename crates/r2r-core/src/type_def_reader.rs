@@ -4,13 +4,20 @@ use crate::prism_util::{
     DslCall,
 };
 use crate::reflect::{Effect, ResourceBudget};
-use crate::type_defs::{EnumVariantSpec, NewtypeSpec, TaggedEnumSpec};
+use crate::type_defs::{EnumVariantSpec, NewtypeSpec, StructSpec, TaggedEnumSpec};
 use crate::types::{is_camel, is_rust_kw, is_snake, ScalarType, Type};
 use std::collections::HashSet;
+
+pub mod module_def;
+pub use module_def::{
+    extract_leading_doc_and_rbs, parse_module_node, parse_rbs_inline_sig, parse_sorbet_sig_call,
+    parse_sorbet_type, parse_struct_call_with_methods,
+};
 
 const VALID_EFFECTS: &[&str] = &[
     "pure", "fallible", "async", "extern", "io", "db_read", "db_write", "net", "clock", "elicit",
     "crypto",
+    "proc",
 ];
 const VALID_SCALARS: &[&str] = &["i32", "i64", "f64", "bool", "string"];
 const NEWTYPE_KW_OPTS: &[&str] = &[
@@ -18,7 +25,7 @@ const NEWTYPE_KW_OPTS: &[&str] = &[
 ];
 const BUDGET_KW_OPTS: &[&str] = &["max_binary_kb", "max_rss_mb", "max_p99_ms"];
 
-fn err_loc(path: &str, source: &str, loc: &ruby_prism::Location<'_>, code: &str, msg: impl Into<String>) -> CompileError {
+pub(crate) fn err_loc(path: &str, source: &str, loc: &ruby_prism::Location<'_>, code: &str, msg: impl Into<String>) -> CompileError {
     let (s, e) = loc_byte_range(source, loc);
     Diagnostic::bad(path, source, s, e, code, msg, None, std::iter::empty::<&str>())
 }
@@ -36,7 +43,7 @@ fn err_suggest(
     Diagnostic::bad(path, source, s, e, code, msg, Some(word), candidates.iter().copied())
 }
 
-fn split_top_comma(s: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_top_comma(s: &str) -> Option<(&str, &str)> {
     let mut depth = 0usize;
     for (idx, b) in s.bytes().enumerate() {
         match b {
@@ -108,6 +115,56 @@ fn parse_fields_hash(path: &str, source: &str, hash: &ruby_prism::HashNode<'_>, 
         fields.push((fname, parse_type_node(path, source, &assoc.value())?));
     }
     Ok(fields)
+}
+
+
+pub(crate) fn resolve_field_type<F>(
+    path: &str,
+    source: &str,
+    node: &ruby_prism::Node<'_>,
+    resolve: &F,
+    sname: &str,
+) -> Result<Type, CompileError>
+where
+    F: Fn(&str) -> Option<Type>,
+{
+    if let Some(arr) = node.as_array_node() {
+        let elems: Vec<ruby_prism::Node<'_>> = arr.elements().iter().collect();
+        if elems.len() != 1 {
+            return Err(err_loc(path, source, &node.location(), "E-TYPEDEF", "array type shorthand must have exactly one element type, e.g. `[:string]`"));
+        }
+        return Ok(Type::list(resolve_field_type(path, source, &elems[0], resolve, sname)?));
+    }
+    let Some(raw) = as_symbol_or_string(node) else {
+        return Err(err_loc(path, source, &node.location(), "E-TYPEDEF", format!("struct `{sname}` field type must be a symbol or string such as `:string`")));
+    };
+    if let Some(ty) = Type::from_dsl(&raw).or_else(|| resolve(&raw)) {
+        return Ok(ty);
+    }
+    if let Some(inner) = raw.strip_prefix("list<").and_then(|r| r.strip_suffix('>')).or_else(|| raw.strip_prefix("list(").and_then(|r| r.strip_suffix(')'))) {
+        let ity = if is_camel(inner) { Type::Struct(inner.to_string()) } else if let Some(ty) = Type::from_dsl(inner).or_else(|| resolve(inner)) { ty } else {
+            return Err(err_suggest(path, source, &node.location(), "E-TYPEDEF", format!("unknown list element type `{inner}`"), inner, VALID_SCALARS));
+        };
+        return Ok(Type::list(ity));
+    }
+    if is_camel(&raw) && !is_rust_kw(&raw) {
+        return Ok(Type::Struct(raw));
+    }
+    Err(err_suggest(path, source, &node.location(), "E-TYPEDEF", format!("unknown or unsupported type `{raw}`"), &raw, VALID_SCALARS))
+}
+
+/// Parses `struct :Name do field :name, :type ... end` into a [`StructSpec`].
+pub fn parse_struct_call<F>(
+    path: &str,
+    source: &str,
+    call: &ruby_prism::CallNode<'_>,
+    resolve: F,
+) -> Result<StructSpec, CompileError>
+where
+    F: Fn(&str) -> Option<Type>,
+{
+    let (spec, _methods) = parse_struct_call_with_methods(path, source, 0, call, resolve)?;
+    Ok(spec)
 }
 
 /// Parses `enum :Msg do variant :Quit; variant :Tick, :i64; variant :Resize, w: :i64, h: :i64; end`.

@@ -1,0 +1,12 @@
+[package]
+name = "r2r-slm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+r2r-core = { path = "../r2r-core" }
+r2r-glsl = { path = "../r2r-glsl" }
+ruby-prism.workspace = true
+serde.workspace = true
+serde_json.workspace = true

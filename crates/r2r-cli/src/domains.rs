@@ -8,15 +8,15 @@ use domains_tui::{compile_tui_part, WorkspaceRatatuiDomain};
 use r2r_compose::{
     AnalyzedLink, McpClientArtifact, PartArtifact, PartKind, PartProvider, PartSpec,
 };
-use r2r_core::emit_rust::{rewrite_crate_root_imports, strip_inner_crate_attrs};
+use r2r_core::emit_rust::{rewrite_crate_root_imports, rewrite_crate_to_self, strip_inner_crate_attrs};
 use r2r_core::{CompileError, Domain, DomainRegistry};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// Build the default native Rust domain registry covering all 13 core domain compilers
-/// (`clap`, `jiff`, `glsl`, `fframes`, `ratatui`, `rmcp`, `gpui`, `nsh`, `axum`, `zero_core`, `midi`, `audio`, `dsp`),
+/// Build the default native Rust domain registry covering all 15 core domain compilers
+/// (`clap`, `jiff`, `glsl`, `fframes`, `ratatui`, `rmcp`, `gpui`, `nsh`, `axum`, `zero_core`, `midi`, `audio`, `dsp`, `slm`, `laws`),
 /// the 5 composable web-stack compilers (`hyper`, `tower`, `sql`, `html`, `jobs`), and
-/// `r2r-compose` — 20 native roots.
+/// `r2r-compose` — 22 native roots.
 pub(crate) fn default_registry() -> DomainRegistry {
     let mut reg = DomainRegistry::new();
     reg.register(Box::new(r2r_clap::ClapDomain))
@@ -57,6 +57,10 @@ pub(crate) fn default_registry() -> DomainRegistry {
         .expect("register r2r-audio");
     reg.register(Box::new(r2r_dsp::DspDomain))
         .expect("register r2r-dsp");
+    reg.register(Box::new(r2r_slm::SlmDomain))
+        .expect("register r2r-slm");
+    reg.register(Box::new(r2r_core::LawsDomain))
+        .expect("register r2r-laws");
     reg.register(Box::new(r2r_compose::ComposeDomain::with_provider(
         Arc::new(NativePartProvider),
     )))
@@ -95,11 +99,17 @@ impl PartProvider for NativePartProvider {
             return compile_tui_part(resolved_path, source, &[]).map(Some);
         }
 
-        let Some(res) = emit_native_part(dsl.as_str(), resolved_path, source) else {
-            return Ok(None);
+        let (emitted, emitted_binaries) = if dsl.as_str() == "web" {
+            let ir = r2r_axum::compile(resolved_path, source)?;
+            let files = r2r_axum::emit_files(&ir);
+            (files, ir.emitted_binaries)
+        } else {
+            let Some(res) = emit_native_part(dsl.as_str(), resolved_path, source) else {
+                return Ok(None);
+            };
+            // Fail closed: propagate real domain CompileError instead of masking it behind a stub.
+            (res?, BTreeMap::new())
         };
-        // Fail closed: propagate real domain CompileError instead of masking it behind a stub.
-        let emitted = res?;
 
         let prefer_lib = matches!(
             dsl.as_str(),
@@ -148,6 +158,27 @@ impl PartProvider for NativePartProvider {
             extra_files.insert(sub_rel, rewritten);
         }
 
+        // Web parts may emit non-src assets (migrations, static files, templates).
+        // Preserve them at the composed crate root, but never leak the standalone
+        // part's Cargo.toml/Cargo.lock (the composed manifest owns those).
+        let mut assets = BTreeMap::new();
+        if dsl.as_str() == "web" {
+            for (rel, body) in &emitted {
+                if rel.starts_with("src/") || rel == "Cargo.toml" || rel == "Cargo.lock" {
+                    continue;
+                }
+                assets.insert(rel.clone(), body.clone());
+            }
+            for (rel, bytes) in emitted_binaries {
+                if rel.starts_with("src/") || rel == "Cargo.toml" || rel == "Cargo.lock" {
+                    continue;
+                }
+                if let Ok(text) = String::from_utf8(bytes) {
+                    assets.insert(rel, text);
+                }
+            }
+        }
+
         let (deps, dev_deps) = emitted
             .get("Cargo.toml")
             .map(|toml| parse_cargo_deps(toml))
@@ -160,13 +191,21 @@ impl PartProvider for NativePartProvider {
             None
         };
 
+        // Composed SLM parts opt into `std` by default so in-process callers get
+        // `DirectIoEngramFile` and `infer_direct`; the standalone crate stays `#![no_std]`.
+        let mut features: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if dsl == "slm" {
+            features.insert("default".to_string(), vec!["std".to_string()]);
+            features.insert("std".to_string(), Vec::new());
+        }
+
         Ok(Some(PartArtifact {
             module_rs,
             extra_files,
             deps,
             dev_deps,
-            assets: BTreeMap::new(),
-            features: BTreeMap::new(),
+            assets,
+            features,
             entry_fn: "run".to_string(),
             entry_from_fn,
             entry_async: is_server,
@@ -218,6 +257,47 @@ impl PartProvider for NativePartProvider {
             default_addr: art.default_addr,
             deps: art.deps,
         }))
+    }
+
+    fn part_reflection(
+        &self,
+        part: &PartSpec,
+        resolved_path: &str,
+        source: &str,
+    ) -> Result<Option<r2r_core::ReflectionTable>, CompileError> {
+        let PartKind::DomainFile { dsl, crate_name, .. } = &part.kind else {
+            return Ok(None);
+        };
+        if source.trim().is_empty() {
+            return Ok(None);
+        }
+        let mut profiler = r2r_core::Profiler::new(resolved_path, source.len());
+        let res = match dsl.as_str() {
+            "cli" => Some(r2r_clap::ClapDomain.compile_check(resolved_path, source, &mut profiler)),
+            "zero_core" => Some(r2r_zero_dsl::ZeroCoreDomain.compile_check(resolved_path, source, &mut profiler)),
+            "temporal" => Some(r2r_jiff::JiffDomain.compile_check(resolved_path, source, &mut profiler)),
+            "mcp" => Some(r2r_rmcp::RmcpDomain.compile_check(resolved_path, source, &mut profiler)),
+            "ui" if crate_name.as_deref() == Some("nsh") => Some(r2r_nsh::NshDomain.compile_check(resolved_path, source, &mut profiler)),
+            "ui" => Some(WorkspaceGpuiDomain.compile_check(resolved_path, source, &mut profiler)),
+            "tui" => Some(r2r_ratatui::RatatuiDomain.compile_check(resolved_path, source, &mut profiler)),
+            "web" => {
+                if DomainRegistry::detect_root(source).ok().flatten().as_deref() == Some("server") {
+                    Some(r2r_axum::AxumServerDomain.compile_check(resolved_path, source, &mut profiler))
+                } else {
+                    Some(r2r_axum::AxumDomain.compile_check(resolved_path, source, &mut profiler))
+                }
+            }
+            "shader" => Some(r2r_glsl::GlslDomain.compile_check(resolved_path, source, &mut profiler)),
+            "slm" => Some(r2r_slm::SlmDomain.compile_check(resolved_path, source, &mut profiler)),
+            "video" => Some(r2r_fframes::FframesDomain.compile_check(resolved_path, source, &mut profiler)),
+            "audio" => match DomainRegistry::detect_root(source).ok().flatten().as_deref() {
+                Some("audio") => Some(r2r_audio::AudioDomain.compile_check(resolved_path, source, &mut profiler)),
+                Some("dsp") => Some(r2r_dsp::DspDomain.compile_check(resolved_path, source, &mut profiler)),
+                _ => Some(r2r_midir::MidirDomain.compile_check(resolved_path, source, &mut profiler)),
+            },
+            _ => None,
+        };
+        res.transpose()
     }
 }
 
@@ -294,6 +374,7 @@ fn emit_native_part(
             }
         }
         "shader" => Some(r2r_glsl::GlslDomain.emit(path, source)),
+        "slm" => Some(r2r_slm::SlmDomain.emit(path, source)),
         "video" => Some(r2r_fframes::FframesDomain.emit(path, source)),
         "audio" => match DomainRegistry::detect_root(source).ok().flatten().as_deref() {
             Some("audio") => Some(r2r_audio::AudioDomain.emit(path, source)),
@@ -315,88 +396,6 @@ fn collect_local_mods(extra_files: &BTreeMap<String, String>) -> Vec<String> {
         }
     }
     mods.into_iter().collect()
-}
-
-/// Rewrite `crate::<local_mod>` references to `self::<local_mod>` for code living
-/// in the part's root module (`src/<part>.rs`), skipping comments and string literals.
-fn rewrite_crate_to_self(src: &str, local_mods: &[&str]) -> String {
-    if local_mods.is_empty() {
-        return src.to_string();
-    }
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push_str(&src[start..i]);
-            continue;
-        }
-        if bytes[i] == b'"' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&src[start..i]);
-            continue;
-        }
-        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
-        if !prev_is_ident && src[i..].starts_with("crate::") {
-            let after = &src[i + 7..];
-            let rewrite = if let Some(rest) = after.strip_prefix('{') {
-                braced_all_local(rest, local_mods)
-            } else {
-                let len = after.bytes().take_while(|&b| is_ident_byte(b)).count();
-                let ident = &after[..len];
-                !ident.is_empty() && local_mods.contains(&ident)
-            };
-            if rewrite {
-                out.push_str("self::");
-                i += 7;
-                continue;
-            }
-        }
-        let ch = src[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn braced_all_local(rest: &str, local_mods: &[&str]) -> bool {
-    let Some(close) = rest.find('}') else {
-        return false;
-    };
-    let mut count = 0;
-    for item in rest[..close].split(',') {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let len = trimmed.bytes().take_while(|&b| is_ident_byte(b)).count();
-        let ident = &trimmed[..len];
-        if ident.is_empty() || !local_mods.contains(&ident) {
-            return false;
-        }
-        count += 1;
-    }
-    count > 0
 }
 
 fn adapt_module_source(dsl: &str, raw: &str) -> String {
@@ -477,4 +476,79 @@ fn parse_cargo_deps(toml: &str) -> (BTreeMap<String, String>, BTreeMap<String, S
         }
     }
     (deps, dev_deps)
+}
+
+#[cfg(test)]
+mod web_compose_seam_tests {
+    use super::*;
+
+    const WEB_SRC: &str = r##"
+application "hello_web", version: "0.1.0" do
+  set :rust, :none
+  set :port, 8080
+  get "/", description: "Root greeting" do
+    text("hello")
+  end
+end
+"##;
+
+    fn web_part() -> PartSpec {
+        PartSpec {
+            name: "web".to_string(),
+            kind: PartKind::DomainFile {
+                dsl: "web".to_string(),
+                crate_name: None,
+                file: "web.rbst".to_string(),
+                resolved_path: "web.rbst".to_string(),
+            },
+            optional: false,
+            line: 1,
+        }
+    }
+
+    #[test]
+    fn web_part_preserves_src_modules_and_async_run_entry() {
+        let artifact = NativePartProvider
+            .compile_part(&web_part(), "web.rbst", WEB_SRC)
+            .expect("web part compiles")
+            .expect("web part emits an artifact");
+        assert!(artifact.entry_async, "web part must be served on the async entry path");
+        assert!(artifact.module_rs.contains("pub async fn run()"), "web main must be adapted into run()");
+        assert!(artifact.extra_files.contains_key("routes.rs"));
+        assert!(artifact.extra_files.contains_key("listener.rs"));
+        assert!(artifact.deps.contains_key("axum"));
+        assert!(artifact.deps.contains_key("tokio"));
+        assert!(artifact.assets.is_empty(), "starter web app emits no root assets");
+    }
+
+    #[test]
+    fn web_part_preserves_fingerprinted_static_assets() {
+        let dir = std::env::temp_dir().join(format!("r2r_web_compose_assets_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("public")).expect("create public dir");
+        std::fs::write(dir.join("public/app.css"), ":root { --ink: #111; }\n").expect("write app.css");
+        let app_path = dir.join("application.rbst");
+        let src = r##"
+application "asset_web", version: "0.1.0" do
+  set :rust, :none
+  static "/assets", dir: "public", digest: true
+  get "/" do
+    text("ok")
+  end
+end
+"##;
+        std::fs::write(&app_path, src).expect("write application.rbst");
+        let artifact = NativePartProvider
+            .compile_part(&web_part(), app_path.to_str().unwrap(), src)
+            .expect("web part compiles")
+            .expect("web part emits artifact");
+        let _ = std::fs::remove_dir_all(&dir);
+        let css = artifact
+            .assets
+            .iter()
+            .find(|(k, _)| k.starts_with("public/app-") && k.ends_with(".css"));
+        let (rel, body) = css.expect("fingerprinted public/app-<hash>.css preserved in PartArtifact.assets");
+        assert!(rel.len() > "public/app-.css".len());
+        assert!(body.contains("--ink: #111"));
+    }
 }

@@ -1,20 +1,38 @@
 pub mod disk;
 pub mod emit;
+pub mod emit_helpers;
+pub mod emit_locales;
 pub mod emit_map;
+pub mod emit_stream;
+pub mod emit_tags;
 pub mod ir;
+pub mod locales;
+pub mod lower_ir;
 pub mod reader;
 pub mod reflect;
 pub mod template;
+pub mod template_block_tags;
+pub mod template_tags;
 
 pub use disk::load_views_from_dir;
 pub use emit::{emit_crate, emit_views_rs};
+pub use emit_stream::{analyze_linear_stream_loops, LinearStreamLoop};
 pub use ir::{
-    sanitize_ident, HtmlIr, HtmlOptions, LayoutChoice, LayoutSpec, LocalSpec, PartialSpec,
+    ir_uses_active_storage_helpers, ir_uses_rails_signed_helpers, ir_uses_sanitizer,
+    sanitize_ident, AttrSegment, BlockTagAttr, BlockTagKind, HtmlIr, HtmlOptions, LayoutChoice,
+    LayoutSpec, LocalSpec, LocaleCatalog, PartialSpec, SignedHelperKind, TagAttr, TagAttrValue,
     TemplateNode, ViewSpec,
+};
+pub use lower_ir::{lower_html_ir, lower_to_ir};
+pub use locales::{
+    load_locales_from_dir, parse_locale_yaml, resolve_translation_key, validate_locales,
 };
 pub use reader::read_html;
 pub use reflect::build_reflection;
-pub use template::{collect_referenced_vars, parse_template, verify_render_locals};
+pub use template::{
+    collect_referenced_vars, is_valid_var_path, parse_template, split_parent_prefix, var_root,
+    verify_render_locals,
+};
 
 use r2r_core::diagnostic::CompileError;
 use r2r_core::domain::Domain;

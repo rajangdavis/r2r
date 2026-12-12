@@ -29,6 +29,7 @@ pub fn sksl_type_name(ty: &GlslType) -> String {
         GlslType::Shader => "shader".to_string(),
         GlslType::Struct(name) => name.clone(),
         GlslType::Array(elem, size) => format!("{}[{size}]", sksl_type_name(elem)),
+        GlslType::RuntimeArray(elem) => format!("{}[]", sksl_type_name(elem)),
     }
 }
 

@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 struct LockPackage {
     name: String,
     version: String,
-    source: String,
+    source: Option<String>,
     checksum: Option<String>,
     dependencies: Vec<(String, Option<String>)>,
 }
@@ -79,7 +79,8 @@ pub(crate) fn pin_lock_for_manifest(manifest_toml: &str, vetted_lock: &str) -> O
 
     for (dep_name, dep_spec) in &direct_deps {
         let req_ver = extract_dep_version(dep_spec);
-        let idx = select_pkg_index(&all, &by_name, dep_name, req_ver.as_deref())?;
+        let prefer_path = Some(dep_spec.contains("path"));
+        let idx = select_pkg_index(&all, &by_name, dep_name, req_ver.as_deref(), prefer_path)?;
         root_dep_indices.push(idx);
         if visited.insert(idx) {
             queue.push_back(idx);
@@ -88,7 +89,9 @@ pub(crate) fn pin_lock_for_manifest(manifest_toml: &str, vetted_lock: &str) -> O
 
     while let Some(idx) = queue.pop_front() {
         for (dep_name, dep_ver) in &all[idx].dependencies {
-            if let Some(next_idx) = select_pkg_index(&all, &by_name, dep_name, dep_ver.as_deref()) {
+            if let Some(next_idx) =
+                select_pkg_index(&all, &by_name, dep_name, dep_ver.as_deref(), None)
+            {
                 if visited.insert(next_idx) {
                     queue.push_back(next_idx);
                 }
@@ -136,7 +139,9 @@ pub(crate) fn pin_lock_for_manifest(manifest_toml: &str, vetted_lock: &str) -> O
                 let pkg = &all[idx];
                 let _ = writeln!(out, "name = \"{}\"", pkg.name);
                 let _ = writeln!(out, "version = \"{}\"", pkg.version);
-                let _ = writeln!(out, "source = \"{}\"", pkg.source);
+                if let Some(ref src) = pkg.source {
+                    let _ = writeln!(out, "source = \"{src}\"");
+                }
                 if let Some(ref cs) = pkg.checksum {
                     let _ = writeln!(out, "checksum = \"{cs}\"");
                 }
@@ -145,7 +150,7 @@ pub(crate) fn pin_lock_for_manifest(manifest_toml: &str, vetted_lock: &str) -> O
                         .dependencies
                         .iter()
                         .filter_map(|(dn, dv)| {
-                            select_pkg_index(&all, &by_name, dn, dv.as_deref())
+                            select_pkg_index(&all, &by_name, dn, dv.as_deref(), None)
                                 .filter(|ni| visited.contains(ni))
                                 .map(|ni| format_dep_label(&all[ni], &name_counts))
                         })
@@ -180,15 +185,22 @@ fn select_pkg_index(
     by_name: &BTreeMap<String, Vec<usize>>,
     name: &str,
     req_ver: Option<&str>,
+    prefer_path: Option<bool>,
 ) -> Option<usize> {
     let candidates = by_name.get(name)?;
+    let filtered: Vec<usize> = match prefer_path {
+        Some(true) => candidates.iter().copied().filter(|&i| all[i].source.is_none()).collect(),
+        Some(false) => candidates.iter().copied().filter(|&i| all[i].source.is_some()).collect(),
+        None => Vec::new(),
+    };
+    let pool: &[usize] = if filtered.is_empty() { candidates } else { &filtered };
     if let Some(raw_req) = req_ver {
         let cleaned = raw_req.trim_start_matches(['=', '^', '~']);
-        if let Some(&exact) = candidates.iter().find(|&&i| all[i].version == cleaned) {
+        if let Some(&exact) = pool.iter().find(|&&i| all[i].version == cleaned) {
             return Some(exact);
         }
         let prefix_dot = format!("{cleaned}.");
-        if let Some(&matched) = candidates
+        if let Some(&matched) = pool
             .iter()
             .rev()
             .find(|&&i| all[i].version.starts_with(&prefix_dot))
@@ -196,7 +208,7 @@ fn select_pkg_index(
             return Some(matched);
         }
     }
-    candidates.last().copied()
+    pool.last().copied()
 }
 
 fn cmp_semver(a: &str, b: &str) -> std::cmp::Ordering {
@@ -310,16 +322,14 @@ fn parse_lock_packages(lock: &str) -> Vec<LockPackage> {
                 in_deps = true;
             }
         }
-        if let Some(src) = source {
-            if !name.is_empty() && !version.is_empty() {
-                pkgs.push(LockPackage {
-                    name,
-                    version,
-                    source: src,
-                    checksum,
-                    dependencies,
-                });
-            }
+        if !name.is_empty() && !version.is_empty() {
+            pkgs.push(LockPackage {
+                name,
+                version,
+                source,
+                checksum,
+                dependencies,
+            });
         }
     }
     pkgs
@@ -368,6 +378,25 @@ alpha = "1"
         assert!(pinned.contains("name = \"demo_app\""));
         assert!(pinned.contains("name = \"alpha\""));
         assert!(pinned.contains("name = \"beta\""));
+        assert!(!pinned.contains("name = \"gamma\""));
+    }
+
+    #[test]
+    fn preserves_path_dependencies_without_source_field() {
+        let vetted = format!(
+            "{SAMPLE_VETTED}\n[[package]]\nname = \"local-text\"\nversion = \"0.1.0\"\n"
+        );
+        let manifest = r#"[package]
+name = "demo_app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+alpha = "1"
+local-text = { path = "../local-text" }
+"#;
+        let pinned = pin_lock_for_manifest(manifest, &vetted).expect("pin ok");
+        assert!(pinned.contains("name = \"local-text\""));
         assert!(!pinned.contains("name = \"gamma\""));
     }
 }

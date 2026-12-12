@@ -7,32 +7,17 @@ use crate::types::{ScalarType, Type};
 use std::collections::BTreeMap;
 
 const STRING_METHODS: &[&str] = &[
-    "to_s",
-    "length",
-    "size",
-    "empty?",
-    "upcase",
-    "downcase",
-    "strip",
-    "lstrip",
-    "rstrip",
-    "chomp",
-    "start_with?",
-    "end_with?",
-    "include?",
-    "split",
-    "chars",
-    "replace",
-    "gsub",
-    "sub",
-    "match?",
-    "to_i",
-    "to_f",
-    "[]",
-    "index",
+    "to_s", "length", "size", "empty?", "upcase", "downcase", "strip", "lstrip", "rstrip",
+    "chomp", "start_with?", "end_with?", "include?", "split", "chars", "lines", "replace",
+    "gsub", "sub", "match?", "to_i", "to_f", "[]", "index", "delete_prefix", "delete_suffix",
+    "bytesize", "tr",
 ];
 
-const NUM_METHODS: &[&str] = &["to_s", "abs", "to_f", "to_i", "min", "max", "clamp", "sin", "cos", "sqrt", "atan2", "count_ones"];
+const NUM_METHODS: &[&str] = &[
+    "to_s", "abs", "to_f", "to_i", "min", "max", "clamp", "sin", "cos", "sqrt", "atan2",
+    "count_ones", "zero?", "positive?", "negative?", "between?", "even?", "odd?", "finite?",
+    "nan?", "infinite?", "floor", "ceil", "round",
+];
 
 const BOOL_METHODS: &[&str] = &["to_s"];
 
@@ -52,17 +37,20 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
     ) -> Result<LoweredExpr, CompileError> {
         let loc = call.location();
 
-        // Struct field access: `record.field`
-        if let Type::Struct(ref struct_name) = recv.ty {
+        if let Type::Struct(struct_name) = recv.ty.clone() {
             if pos_args.is_empty() && call.block().is_none() {
-                if let Some(fields) = self.config.structs.get(struct_name) {
+                if let Some(fields) = self.config.structs.get(&struct_name) {
                     if let Some((_, fty)) = fields.iter().find(|(fname, _)| fname == name) {
-                        return Ok(LoweredExpr::new(
-                            format!("{}.{}", recv.wrap(), name),
-                            fty.clone(),
-                            true,
-                        ));
+                        let code = self.struct_field_read_code(&recv, name, fty);
+                        return Ok(LoweredExpr::new(code, fty.clone(), true));
                     }
+                }
+            }
+            if let Some(res) = self.try_lower_struct_method_call(call, name, &struct_name, &recv, env)? {
+                return Ok(res);
+            }
+            if pos_args.is_empty() && call.block().is_none() {
+                if let Some(fields) = self.config.structs.get(&struct_name) {
                     let field_names: Vec<&str> = fields.iter().map(|(f, _)| f.as_str()).collect();
                     return Err(self.bad_suggest(
                         &loc,
@@ -88,9 +76,12 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             }
             Type::Scalar(ScalarType::Bool) => self.lower_bool_method(call, name, recv, pos_args),
             Type::List(elem) => self.lower_list_method(call, name, recv, *elem, pos_args, env),
+            Type::Map(val) => self.lower_map_method(call, name, recv, *val, pos_args, env),
             Type::Opt(inner) => self.lower_opt_method(call, name, recv, *inner, pos_args, env),
             Type::Result(ok, err) => self.lower_result_method(call, name, recv, *ok, *err, pos_args, env),
             Type::Newtype { name: nt, inner } => self.lower_newtype_method(call, name, recv, nt, inner, pos_args),
+            Type::Opaque(ref n) if n == "R2rProcOutput" => self.lower_proc_output_method(call, name, recv, pos_args),
+            Type::Opaque(ref n) if n == "R2rJson" => self.lower_json_value_method(call, name, recv, pos_args, env),
             other => Err(self.bad(
                 &loc,
                 format!("method `{name}` is not supported on type `{}`", other.rust_type()),
@@ -136,6 +127,9 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         env: &BTreeMap<String, Type>,
     ) -> Result<LoweredExpr, CompileError> {
         let loc = call.location();
+        if let Some(res) = self.lower_ruby_string_method(call, name, &recv, args, env)? {
+            return Ok(res);
+        }
         self.require_no_block(call, name)?;
         let r = recv.wrap();
 
@@ -192,7 +186,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 if args.is_empty() {
                     Ok(LoweredExpr::new(
                         format!(
-                            "{{ let __owned = {r}; let __s: &str = &*__owned; __s.strip_suffix(\"\\r\\n\").or_else(|| __s.strip_suffix('\\n')).unwrap_or(__s).to_string() }}"
+                            "{{ let __r = &({r}); let __s: &str = AsRef::<str>::as_ref(__r); __s.strip_suffix(\"\\r\\n\").or_else(|| __s.strip_suffix('\\n')).unwrap_or(__s).to_string() }}"
                         ),
                         Type::string(),
                         true,
@@ -202,7 +196,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                     self.expect_string(&args[0].location(), &suf.ty, "chomp")?;
                     let sref = suf.as_str_ref();
                     Ok(LoweredExpr::new(
-                        format!("{{ let __owned = {r}; let __s: &str = &*__owned; __s.strip_suffix({sref}).unwrap_or(__s).to_string() }}"),
+                        format!("{{ let __r = &({r}); let __s: &str = AsRef::<str>::as_ref(__r); __s.strip_suffix({sref}).unwrap_or(__s).to_string() }}"),
                         Type::string(),
                         true,
                     ))
@@ -251,11 +245,11 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             }
             "chars" => {
                 self.require_arity(&loc, name, args, 0)?;
-                Ok(LoweredExpr::new(
-                    format!("{r}.chars().map(|__c| __c.to_string()).collect::<Vec<String>>()"),
-                    Type::list(Type::string()),
-                    true,
-                ))
+                Ok(LoweredExpr::new(format!("{r}.chars().map(|__c| __c.to_string()).collect::<Vec<String>>()"), Type::list(Type::string()), true))
+            }
+            "lines" => {
+                self.require_arity(&loc, name, args, 0)?;
+                Ok(LoweredExpr::new(format!("{r}.lines().map(|__l| __l.to_string()).collect::<Vec<String>>()"), Type::list(Type::string()), true))
             }
             "replace" | "gsub" | "sub" => {
                 self.require_arity(&loc, name, args, 2)?;
@@ -316,6 +310,9 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 ))
             }
             "[]" => {
+                if args.first().is_some_and(|a| a.as_regular_expression_node().is_some() || a.as_range_node().is_some()) {
+                    return self.lower_string_nicety_index(call, &recv, args, env);
+                }
                 if args.len() == 1 {
                     let idx = self.lower_expr(&args[0], env, Some(&Type::i64()))?;
                     if !idx.ty.is_int() {
@@ -414,6 +411,9 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         } else {
             recv.ty.clone()
         };
+        if let Some(res) = self.lower_num_nicety(call, name, &recv, &recv_ty, is_int_lit, args, env)? {
+            return Ok(res);
+        }
         let r = recv.wrap();
 
         match name {

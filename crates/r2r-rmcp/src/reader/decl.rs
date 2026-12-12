@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Context of already-known named types used when resolving field and function signatures.
 pub struct TypeLookup<'a> {
     pub params: &'a BTreeSet<String>,
+    pub structs: &'a BTreeSet<String>,
     pub tagged_enums: &'a BTreeSet<String>,
     pub newtypes: &'a BTreeMap<String, ScalarType>,
 }
@@ -109,6 +110,9 @@ pub fn resolve_type_name(raw: &str, lookup: &TypeLookup<'_>) -> Option<Type> {
         return Some(Type::newtype(raw, inner));
     }
     if lookup.params.contains(raw) {
+        return Some(Type::Struct(raw.to_string()));
+    }
+    if lookup.structs.contains(raw) {
         return Some(Type::Struct(raw.to_string()));
     }
     None

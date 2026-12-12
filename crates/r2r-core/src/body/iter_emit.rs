@@ -67,13 +67,25 @@ pub(super) fn emit_fused_pure_pipeline(
             let body = format_block_parts(&lets, strip_single_outer_parens(&tail_code));
             LoweredExpr::new(format!("{chain}.any(|{param}| {body})"), Type::bool(), true)
         }
-        IterTerminal::All {
-            param,
-            lets,
-            tail_code,
-        } => {
+        IterTerminal::All { param, lets, tail_code } => {
             let body = format_block_parts(&lets, strip_single_outer_parens(&tail_code));
             LoweredExpr::new(format!("{chain}.all(|{param}| {body})"), Type::bool(), true)
+        }
+        IterTerminal::NoneNoBlock => {
+            LoweredExpr::new(format!("{chain}.next().is_none()"), Type::bool(), true)
+        }
+        IterTerminal::NonePred { param, lets, tail_code } => {
+            let body = format_block_parts(&lets, strip_single_outer_parens(&tail_code));
+            LoweredExpr::new(format!("!{chain}.any(|{param}| {body})"), Type::bool(), true)
+        }
+        IterTerminal::OnePred { param, lets, tail_code } => {
+            let clean = strip_single_outer_parens(&tail_code);
+            let body = if lets.is_empty() {
+                format!("let {param} = __x.clone(); {clean}")
+            } else {
+                format!("let {param} = __x.clone(); {} {clean}", lets.join(" "))
+            };
+            LoweredExpr::new(format!("({chain}.filter(|__x| {{ {body} }}).count() == 1)"), Type::bool(), true)
         }
         IterTerminal::Find {
             param,
@@ -213,18 +225,31 @@ pub(super) fn emit_fused_loop_pipeline(
             );
             LoweredExpr::new(code, Type::bool(), true)
         }
-        IterTerminal::All {
-            param,
-            lets,
-            tail_code,
-        } => {
+        IterTerminal::All { param, lets, tail_code } => {
             loop_stmts.push(format!("let {param} = {cur_var};"));
             let neg = format_negated_block(&lets, &tail_code);
             loop_stmts.push(format!("if {neg} {{ __all = false; break; }}"));
-            let code = format!(
-                "{{ let mut __all = true; for __item in {iter_src} {{ {} }} __all }}",
-                loop_stmts.join(" ")
-            );
+            let code = format!("{{ let mut __all = true; for __item in {iter_src} {{ {} }} __all }}", loop_stmts.join(" "));
+            LoweredExpr::new(code, Type::bool(), true)
+        }
+        IterTerminal::NoneNoBlock => {
+            if cur_var != "__item" { loop_stmts.push(format!("let _ = {cur_var};")); }
+            loop_stmts.push("__none = false; break;".to_string());
+            let code = format!("{{ let mut __none = true; for __item in {iter_src} {{ {} }} __none }}", loop_stmts.join(" "));
+            LoweredExpr::new(code, Type::bool(), true)
+        }
+        IterTerminal::NonePred { param, lets, tail_code } => {
+            loop_stmts.push(format!("let {param} = {cur_var};"));
+            let cond = format_cond_for_if(&lets, &tail_code);
+            loop_stmts.push(format!("if {cond} {{ __none = false; break; }}"));
+            let code = format!("{{ let mut __none = true; for __item in {iter_src} {{ {} }} __none }}", loop_stmts.join(" "));
+            LoweredExpr::new(code, Type::bool(), true)
+        }
+        IterTerminal::OnePred { param, lets, tail_code } => {
+            loop_stmts.push(format!("let {param} = {cur_var};"));
+            let cond = format_cond_for_if(&lets, &tail_code);
+            loop_stmts.push(format!("if {cond} {{ __cnt += 1; if __cnt > 1 {{ break; }} }}"));
+            let code = format!("{{ let mut __cnt: usize = 0; for __item in {iter_src} {{ {} }} __cnt == 1 }}", loop_stmts.join(" "));
             LoweredExpr::new(code, Type::bool(), true)
         }
         IterTerminal::Find {

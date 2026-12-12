@@ -75,6 +75,13 @@ impl<'a> Analyzer<'a> {
                         format!("type `image`/`shader` is only allowed on `uniform` declarations (not struct field `{}.{}`)", s.name, f.name),
                     ));
                 }
+                if f.ty.contains_runtime_array() {
+                    return Err(self.raw.bad(
+                        floc,
+                        "E-GLSL-TYPE",
+                        format!("runtime-sized `array(...)` is only allowed on `storage` declarations (not struct field `{}.{}`)", s.name, f.name),
+                    ));
+                }
                 if !f.ty.is_valid(&self.structs, false) {
                     return Err(self.raw.bad(
                         floc,
@@ -140,6 +147,13 @@ impl<'a> Analyzer<'a> {
                     format!("type `image`/`shader` is only allowed on `uniform` declarations (not return type of `fn :{}`)", f.name),
                 ));
             }
+            if f.return_type.contains_runtime_array() {
+                return Err(self.raw.bad(
+                    &f.loc,
+                    "E-GLSL-TYPE",
+                    format!("runtime-sized `array(...)` is only allowed on `storage` declarations (not return type of `fn :{}`)", f.name),
+                ));
+            }
             if !f.return_type.is_valid(&self.structs, true) {
                 return Err(self.raw.bad(
                     &f.loc,
@@ -156,6 +170,13 @@ impl<'a> Analyzer<'a> {
                         ploc,
                         "E-GLSL-TYPE",
                         format!("type `image`/`shader` is only allowed on `uniform` declarations (not parameter `{}({}:)`)", f.name, p.name),
+                    ));
+                }
+                if p.ty.contains_runtime_array() {
+                    return Err(self.raw.bad(
+                        ploc,
+                        "E-GLSL-TYPE",
+                        format!("runtime-sized `array(...)` is only allowed on `storage` declarations (not parameter `{}({}:)`)", f.name, p.name),
                     ));
                 }
                 if !p.ty.is_valid(&self.structs, false) {
@@ -191,6 +212,13 @@ impl<'a> Analyzer<'a> {
                     &c.loc,
                     "E-GLSL-TYPE",
                     format!("type `image`/`shader` is only allowed on `uniform` declarations (not `const :{}`)", c.name),
+                ));
+            }
+            if c.ty.contains_runtime_array() {
+                return Err(self.raw.bad(
+                    &c.loc,
+                    "E-GLSL-TYPE",
+                    format!("runtime-sized `array(...)` is only allowed on `storage` declarations (not `const :{}`)", c.name),
                 ));
             }
             if !c.ty.is_valid(&self.structs, false) {
@@ -273,12 +301,13 @@ impl<'a> Analyzer<'a> {
         self.visible_consts = self.consts.clone();
         self.stage = stage;
         self.current_fn = None;
+        let require_return = return_type != GlslType::Void;
         self.expected_return = Some(return_type);
         self.loop_depth = 0;
         self.non_uniform_depth = 0;
         self.post_non_uniform_discard = false;
         self.scopes = vec![BTreeMap::new()];
-        self.analyze_body(body, owner_loc, true)
+        self.analyze_body(body, owner_loc, require_return)
     }
 
     pub(super) fn check_recursion(&self) -> Result<(), CompileError> {

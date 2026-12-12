@@ -74,6 +74,7 @@ const NON_PURE_EFFECTS: &[Effect] = &[
     Effect::Clock,
     Effect::Elicit,
     Effect::Crypto,
+    Effect::Proc,
 ];
 
 fn fresh_temp_dir(label: &str) -> PathBuf {
@@ -689,6 +690,7 @@ fn prop_effect_mask_transitive_closure_matches_bfs_oracle() {
                 Effect::Clock,
                 Effect::Elicit,
                 Effect::Crypto,
+                Effect::Proc,
                 Effect::Extern,
             ]);
             let mut ep_table = base_table(&format!("eff_{case}"));
@@ -1049,6 +1051,9 @@ fn prop_build_manifest_determinism_and_bit_flip_tamper() {
             files: files.clone(),
             binary_files: BTreeMap::new(),
             profile: empty_profile(&refl.source, &refl.compiler),
+            ir_sha256: None,
+            ir_sha384: None,
+            provenance: None,
         };
 
         let m1 = BuildManifest::from_unit(&unit, &policy, &passes);
@@ -1084,6 +1089,9 @@ fn prop_build_manifest_determinism_and_bit_flip_tamper() {
             files: tampered_files,
             binary_files: BTreeMap::new(),
             profile: empty_profile(&refl.source, &refl.compiler),
+            ir_sha256: None,
+            ir_sha384: None,
+            provenance: None,
         };
         let m_tampered = BuildManifest::from_unit(&tampered_unit, &policy, &passes);
         let orig_art = m1.artifacts.iter().find(|a| a.path == target_path).unwrap();

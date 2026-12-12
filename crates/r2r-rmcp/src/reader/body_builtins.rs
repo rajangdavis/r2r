@@ -227,4 +227,85 @@ impl<'a> McpBodyLowerer<'a> {
             .collect();
         Ok(LExpr::new(format!("serde_json::json!({{ {} }}).to_string()", pairs.join(", ")), Type::string(), true))
     }
+
+    pub(super) fn lower_emit_event(
+        &mut self,
+        call: &ruby_prism::CallNode<'a>,
+        raw_args: &[ruby_prism::Node<'a>],
+        env: &BTreeMap<String, Type>,
+    ) -> Result<LExpr, CompileError> {
+        if !self.ctx.has_event_stream {
+            return Err(self.bad(
+                &call.location(),
+                "E-EVENT-STREAM",
+                "`emit_event` requires an `event_stream` declaration on this MCP server",
+            ));
+        }
+        if let Some(blk) = call.block() {
+            return Err(self.bad(&blk.location(), "E-EVENT-STREAM", "`emit_event` does not accept a block"));
+        }
+        if raw_args.len() != 2 || raw_args.iter().any(|n| n.as_keyword_hash_node().is_some()) {
+            return Err(self.bad(
+                &call.location(),
+                "E-EVENT-STREAM",
+                "`emit_event` expects 2 positional string arguments (kind, payload)",
+            ));
+        }
+        let kind = self.lower_expr(&raw_args[0], env, Some(&Type::string()))?;
+        if kind.ty != Type::string() {
+            return Err(self.bad(
+                &raw_args[0].location(),
+                "E-EVENT-STREAM",
+                format!("`emit_event` kind must be a string, got `{}`", kind.ty.rust_type()),
+            ));
+        }
+        let payload = self.lower_expr(&raw_args[1], env, Some(&Type::string()))?;
+        if payload.ty != Type::string() {
+            return Err(self.bad(
+                &raw_args[1].location(),
+                "E-EVENT-STREAM",
+                format!("`emit_event` payload must be a string, got `{}`", payload.ty.rust_type()),
+            ));
+        }
+        self.effects.push(Effect::Io);
+        let kind_code = match &kind.str_lit {
+            Some(raw) => rust_string_literal(raw),
+            None => format!("({}).to_string()", kind.as_str_ref()),
+        };
+        let payload_code = match &payload.str_lit {
+            Some(raw) => format!("{}.to_string()", rust_string_literal(raw)),
+            None => format!("({}).to_string()", payload.as_str_ref()),
+        };
+        Ok(LExpr::new(
+            format!("(events::emit_raw({kind_code}, {payload_code}) as i64)"),
+            Type::i64(),
+            true,
+        ))
+    }
+
+    pub(super) fn lower_latest_event_seq(
+        &mut self,
+        call: &ruby_prism::CallNode<'a>,
+        raw_args: &[ruby_prism::Node<'a>],
+    ) -> Result<LExpr, CompileError> {
+        if !self.ctx.has_event_stream {
+            return Err(self.bad(
+                &call.location(),
+                "E-EVENT-STREAM",
+                "`latest_event_seq` requires an `event_stream` declaration on this MCP server",
+            ));
+        }
+        if let Some(blk) = call.block() {
+            return Err(self.bad(&blk.location(), "E-EVENT-STREAM", "`latest_event_seq` does not accept a block"));
+        }
+        if !raw_args.is_empty() {
+            return Err(self.bad(
+                &call.location(),
+                "E-EVENT-STREAM",
+                "`latest_event_seq` takes no arguments",
+            ));
+        }
+        self.effects.push(Effect::Io);
+        Ok(LExpr::new("(events::latest_seq() as i64)".to_string(), Type::i64(), true))
+    }
 }

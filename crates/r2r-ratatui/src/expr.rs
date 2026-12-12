@@ -8,6 +8,9 @@ use r2r_core::prism_util::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+pub use r2r_core::emit_util::strip_outer_parens;
+use r2r_core::emit_util::format_f64_lit;
+
 /// A local variable, parameter, or view prop in scope.
 #[derive(Debug, Clone)]
 pub struct Local {
@@ -2470,51 +2473,3 @@ fn unwrap_single_parens<'a>(node: ruby_prism::Node<'a>) -> ruby_prism::Node<'a> 
     node
 }
 
-fn format_f64_lit(v: f64) -> String {
-    let s = v.to_string();
-    if s.contains('.') || s.contains('e') || s.contains('E') {
-        format!("{s}f64")
-    } else {
-        format!("{s}.0f64")
-    }
-}
-
-/// Strip one balanced outer `(...)` pair around an expression when present.
-pub fn strip_outer_parens(s: &str) -> &str {
-    let t = s.trim();
-    if !t.starts_with('(') || !t.ends_with(')') {
-        return t;
-    }
-    let bytes = t.as_bytes();
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut escape = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_str {
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return if i + 1 == bytes.len() {
-                        &t[1..bytes.len() - 1]
-                    } else {
-                        t
-                    };
-                }
-            }
-            _ => {}
-        }
-    }
-    t
-}

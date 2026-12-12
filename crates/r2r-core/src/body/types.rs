@@ -28,6 +28,12 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         let ty = self.unify_types(loc, &a.ty, &b.ty)?;
         let ac = self.coerce_expr(loc, a, &ty)?;
         let bc = self.coerce_expr(loc, b, &ty)?;
+        let plain = |c: &str| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        let (ac, bc) = if plain(&ac.code) && plain(&bc.code) {
+            (LoweredExpr { code: self.own_value(&ac), ..ac }, LoweredExpr { code: self.own_value(&bc), ..bc })
+        } else {
+            (ac, bc)
+        };
         Ok((ty, ac, bc, false))
     }
 
@@ -102,6 +108,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 let u = self.unify_types(loc, inner, other)?;
                 Ok(Type::opt(u))
             }
+            (Type::Map(av), Type::Map(bv)) => Ok(Type::map(self.unify_types(loc, av, bv)?)),
             (Type::Result(ok1, err1), Type::Result(ok2, err2)) => {
                 let ok = self.unify_result_slot(loc, ok1, ok2)?;
                 let err = self.unify_result_slot(loc, err1, err2)?;
@@ -224,7 +231,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             (_, Type::Opt(inner)) => {
                 let inner_c = self.coerce_expr(loc, expr, inner)?;
                 Ok(LoweredExpr::new(
-                    format!("Some({})", inner_c.code),
+                    format!("Some({})", self.own_value(&inner_c)),
                     target.clone(),
                     true,
                 ))
@@ -480,7 +487,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             let ty = self.unify_types(loc, &lhs.ty, &rhs.ty)?;
             let l = self.coerce_expr(loc, lhs, &ty)?;
             let r = self.coerce_expr(loc, rhs, &ty)?;
-            let (lc, rc) = if matches!(ty, Type::TaggedEnum(_) | Type::Result(_, _)) {
+            let (lc, rc) = if matches!(ty, Type::TaggedEnum(_) | Type::Result(_, _) | Type::Map(_)) {
                 (owned_expr(&l), owned_expr(&r))
             } else {
                 (l.wrap(), r.wrap())
@@ -539,6 +546,7 @@ pub(crate) fn default_int_lit(ty: Type) -> Type {
         Type::IntLit => Type::i64(),
         Type::Opt(inner) => Type::opt(default_int_lit(*inner)),
         Type::List(inner) => Type::list(default_int_lit(*inner)),
+        Type::Map(val) => Type::map(default_int_lit(*val)),
         Type::Result(ok, err) => Type::result(default_int_lit(*ok), default_int_lit(*err)),
         other => other,
     }
@@ -553,6 +561,7 @@ pub(crate) fn finalize_inferred_type(ty: Type) -> Type {
         }
         Type::Opt(inner) => Type::opt(finalize_inferred_type(*inner)),
         Type::List(inner) => Type::list(finalize_inferred_type(*inner)),
+        Type::Map(val) => Type::map(finalize_inferred_type(*val)),
         other => other,
     }
 }

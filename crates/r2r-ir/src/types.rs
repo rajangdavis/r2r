@@ -7,10 +7,14 @@ use serde::{Deserialize, Serialize};
 pub enum IrType {
     Unit,
     Bool,
-    I32,
-    I64,
+    U8,
+    U16,
     U32,
     U64,
+    Usize,
+    I32,
+    I64,
+    F32,
     F64,
     Str,
     Bytes,
@@ -37,10 +41,14 @@ impl IrType {
         match self {
             Self::Unit => "()".to_string(),
             Self::Bool => "bool".to_string(),
-            Self::I32 => "i32".to_string(),
-            Self::I64 => "i64".to_string(),
+            Self::U8 => "u8".to_string(),
+            Self::U16 => "u16".to_string(),
             Self::U32 => "u32".to_string(),
             Self::U64 => "u64".to_string(),
+            Self::Usize => "usize".to_string(),
+            Self::I32 => "i32".to_string(),
+            Self::I64 => "i64".to_string(),
+            Self::F32 => "f32".to_string(),
             Self::F64 => "f64".to_string(),
             Self::Str => {
                 if no_std {
@@ -98,10 +106,14 @@ impl IrType {
         match self {
             Self::Unit => "unit".to_string(),
             Self::Bool => "bool".to_string(),
-            Self::I32 => "i32".to_string(),
-            Self::I64 => "i64".to_string(),
+            Self::U8 => "u8".to_string(),
+            Self::U16 => "u16".to_string(),
             Self::U32 => "u32".to_string(),
             Self::U64 => "u64".to_string(),
+            Self::Usize => "usize".to_string(),
+            Self::I32 => "i32".to_string(),
+            Self::I64 => "i64".to_string(),
+            Self::F32 => "f32".to_string(),
             Self::F64 => "f64".to_string(),
             Self::Str => "str".to_string(),
             Self::Bytes => "bytes".to_string(),
@@ -120,14 +132,61 @@ impl IrType {
     pub fn is_copy_scalar(&self) -> bool {
         matches!(
             self,
-            Self::Unit | Self::Bool | Self::I32 | Self::I64 | Self::U32 | Self::U64 | Self::F64
+            Self::Unit
+                | Self::Bool
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+                | Self::Usize
+                | Self::I32
+                | Self::I64
+                | Self::F32
+                | Self::F64
         )
     }
 
     /// Returns `true` if this type is an integer scalar supporting `Eq`/`Ord`/`Hash`
     /// and checked numeric bounds.
     pub fn is_integer(&self) -> bool {
-        matches!(self, Self::I32 | Self::I64 | Self::U32 | Self::U64)
+        matches!(
+            self,
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::Usize | Self::I32 | Self::I64
+        )
+    }
+
+    /// Returns `true` if this type is an unsigned integer scalar.
+    pub fn is_unsigned(&self) -> bool {
+        matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::Usize)
+    }
+
+    /// Returns `true` if this type is a floating-point scalar.
+    pub fn is_float(&self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
+    }
+
+    /// Returns the inclusive minimum integer value representable by this type, if integer.
+    pub fn min_i128(&self) -> Option<i128> {
+        match self {
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::Usize => Some(0),
+            Self::I32 => Some(i128::from(i32::MIN)),
+            Self::I64 => Some(i128::from(i64::MIN)),
+            _ => None,
+        }
+    }
+
+    /// Returns the inclusive maximum integer value representable by this type, if integer.
+    pub fn max_i128(&self) -> Option<i128> {
+        match self {
+            Self::U8 => Some(i128::from(u8::MAX)),
+            Self::U16 => Some(i128::from(u16::MAX)),
+            Self::U32 => Some(i128::from(u32::MAX)),
+            Self::U64 => Some(i128::from(u64::MAX)),
+            Self::Usize => Some(usize::MAX as i128),
+            Self::I32 => Some(i128::from(i32::MAX)),
+            Self::I64 => Some(i128::from(i64::MAX)),
+            _ => None,
+        }
     }
 
     /// Returns `true` if a newtype wrapping this inner type can derive
@@ -135,7 +194,15 @@ impl IrType {
     pub fn supports_total_ord_copy(&self) -> bool {
         matches!(
             self,
-            Self::Unit | Self::Bool | Self::I32 | Self::I64 | Self::U32 | Self::U64
+            Self::Unit
+                | Self::Bool
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+                | Self::Usize
+                | Self::I32
+                | Self::I64
         )
     }
 }

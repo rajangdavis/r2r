@@ -1,12 +1,16 @@
 [package]
 name = "r2r-cli"
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
 name = "r2r"
 path = "src/main.rs"
+
+[[bin]]
+name = "r2r-repo"
+path = "src/repo_tools_main.rs"
 
 [dependencies]
 r2r-core = { path = "../r2r-core" }
@@ -24,10 +28,12 @@ r2r-sql = { path = "../r2r-sql" }
 r2r-html = { path = "../r2r-html" }
 r2r-jobs = { path = "../r2r-jobs" }
 r2r-axum = { path = "../r2r-axum" }
+r2r-ir = { path = "../r2r-ir" }
 r2r-zero-dsl = { path = "../r2r-zero-dsl" }
 r2r-midir = { path = "../r2r-midir" }
 r2r-audio = { path = "../r2r-audio" }
 r2r-dsp = { path = "../r2r-dsp" }
+r2r-slm = { path = "../r2r-slm" }
 r2r-compose = { path = "../r2r-compose" }
 clap.workspace = true
 serde.workspace = true

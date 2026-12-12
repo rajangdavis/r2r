@@ -6,6 +6,18 @@ use crate::prism_util;
 use crate::types::Type;
 use std::collections::BTreeMap;
 
+pub(super) fn var_read_name(node: &ruby_prism::Node<'_>, env: &BTreeMap<String, Type>) -> Option<String> {
+    if let Some(lv) = node.as_local_variable_read_node() {
+        return Some(String::from_utf8_lossy(lv.name().as_slice()).into_owned());
+    }
+    let c = node.as_call_node()?;
+    if c.receiver().is_none() && c.arguments().is_none() && c.block().is_none() {
+        let n = String::from_utf8_lossy(c.name().as_slice()).into_owned();
+        return env.contains_key(&n).then_some(n);
+    }
+    None
+}
+
 impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
     pub(crate) fn lower_or(
         &mut self,
@@ -13,41 +25,78 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         env: &BTreeMap<String, Type>,
         expected: Option<&Type>,
     ) -> Result<LoweredExpr, CompileError> {
+        if let Some(narrowed) = self.try_lower_or_narrow(node, env)? {
+            return Ok(narrowed);
+        }
         let l = self.lower_expr(&node.left(), env, None)?;
         if let Type::Opt(inner) = l.ty.clone() {
             let r = self.lower_expr(&node.right(), env, Some(&inner))?;
+            let plain_place = !l.code.is_empty()
+                && l.code.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.');
+            let field = plain_place && l.code.contains('.');
+            let ident = plain_place && !field;
+            let borrow = if inner.is_copy_value() {
+                false
+            } else if field {
+                true
+            } else if ident {
+                let (start, end) = prism_util::loc_byte_range(self.config.source, &node.location());
+                self.used_later_in_block(start, end, &l.code)
+            } else {
+                false
+            };
             if r.is_never {
                 return Ok(LoweredExpr::new(
-                    format!("match {} {{ Some(__v) => __v, None => {} }}", l.code, r.code),
+                    if borrow {
+                        format!("match {}.as_ref() {{ Some(__v) => __v.clone(), None => {} }}", l.wrap(), r.code)
+                    } else {
+                        format!("match {} {{ Some(__v) => __v, None => {} }}", l.code, r.code)
+                    },
                     *inner,
                     false,
                 ));
             }
             if r.ty == Type::Opt(inner.clone()) {
                 return Ok(LoweredExpr::new(
-                    format!("match {} {{ Some(__v) => Some(__v), None => {} }}", l.code, r.code),
+                    if borrow {
+                        format!("match {}.as_ref() {{ Some(__v) => Some(__v.clone()), None => {} }}", l.wrap(), r.code)
+                    } else {
+                        format!("match {} {{ Some(__v) => Some(__v), None => {} }}", l.code, r.code)
+                    },
                     Type::Opt(inner),
                     false,
                 ));
             }
             let coerced = self.coerce_expr(&node.right().location(), r, &inner)?;
+            let right_is_var = var_read_name(&node.right(), env).is_some();
             let is_simple = node.right().as_string_node().is_some()
                 || prism_util::as_i64(&node.right()).is_some()
                 || prism_util::as_f64(&node.right()).is_some()
                 || prism_util::as_bool(&node.right()).is_some()
-                || node.right().as_local_variable_read_node().is_some();
+                || right_is_var;
             let code = if is_simple {
                 let def_code = if *inner == Type::f64() {
                     strip_single_outer_parens(&coerced.code)
                 } else {
                     coerced.code.as_str()
                 };
-                format!("{}.unwrap_or({def_code})", l.wrap())
+                if borrow {
+                    if right_is_var {
+                        format!("{}.as_ref().cloned().unwrap_or_else(|| ({def_code}).clone())", l.wrap())
+                    } else {
+                        format!("{}.as_ref().cloned().unwrap_or({def_code})", l.wrap())
+                    }
+                } else if right_is_var && !inner.is_copy_value() {
+                    format!("{}.unwrap_or_else(|| ({def_code}).clone())", l.wrap())
+                } else {
+                    format!("{}.unwrap_or({def_code})", l.wrap())
+                }
             } else {
-                format!(
-                    "match {} {{ Some(__v) => __v, None => {} }}",
-                    l.code, coerced.code
-                )
+                if borrow {
+                    format!("match {}.as_ref() {{ Some(__v) => __v.clone(), None => {} }}", l.wrap(), coerced.code)
+                } else {
+                    format!("match {} {{ Some(__v) => __v, None => {} }}", l.code, coerced.code)
+                }
             };
             return Ok(LoweredExpr::new(code, *inner, is_simple));
         }
@@ -72,6 +121,55 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         ))
     }
 
+    fn branch_expected_hint(ty: &Type) -> Option<&Type> {
+        match ty {
+            Type::List(el) | Type::Map(el) if !matches!(el.as_ref(), Type::Nil | Type::Unit) => Some(ty),
+            Type::Enum { .. } => Some(ty),
+            _ => None,
+        }
+    }
+
+    fn clone_if_moved_later(&self, val: LoweredExpr, loc: &ruby_prism::Location<'a>) -> LoweredExpr {
+        if val.is_never || val.ty.is_copy_value() {
+            return val;
+        }
+        let plain = !val.code.is_empty()
+            && val.code.split('.').all(|seg| {
+                !seg.is_empty()
+                    && seg.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '#')
+            });
+        if !plain {
+            return val;
+        }
+        let base = val.code.split('.').next().unwrap_or(&val.code);
+        let (start, end) = prism_util::loc_byte_range(self.config.source, loc);
+        if base == "self" || self.used_later_in_block(start, end, base) {
+            LoweredExpr { code: self.own_value(&val), ..val }
+        } else {
+            val
+        }
+    }
+
+    fn used_later_in_block(&self, start: usize, end: usize, code: &str) -> bool {
+        let Ok((parsed, _)) = prism_util::parse_source(self.config.path, self.config.source) else {
+            return false;
+        };
+        let mut scan = ScopeScan { source: self.config.source, blocks: Vec::new(), reads: Vec::new() };
+        ruby_prism::Visit::visit(&mut scan, &parsed.node());
+        let Some(scope_end) = scan
+            .blocks
+            .iter()
+            .filter(|(s, e)| *s <= start && end <= *e)
+            .min_by_key(|(s, e)| e - s)
+            .map(|(_, e)| *e)
+        else {
+            return false;
+        };
+        scan.reads
+            .iter()
+            .any(|(pos, name)| *pos > end && *pos < scope_end && crate::types::rust_local_ident(name) == code)
+    }
+
     pub(crate) fn lower_if_expr(
         &mut self,
         node: &ruby_prism::IfNode<'a>,
@@ -88,21 +186,33 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         let Some(then_stmts) = node.statements() else {
             return Err(self.bad(&node.location(), "empty `if` branch"));
         };
-        let mut then_env = env.clone();
-        let (then_lets, then_val) =
+        let then_nodes: Vec<_> = then_stmts.body().iter().collect();
+        let (mut then_env, then_bind) = self.narrow_branch_env(&node.predicate(), false, true, &then_nodes, env);
+        let (mut then_lets, then_val) =
             self.lower_stmts_in_scope(&then_stmts, &mut then_env, expected)?;
+        if let Some(b) = then_bind { then_lets.insert(0, b); }
 
         let Some(sub) = node.subsequent() else {
             return Err(self.bad(&node.location(), "`if` expression requires an `else` branch"));
         };
+        let else_expected = expected.or_else(|| {
+            (!then_val.is_never).then(|| Self::branch_expected_hint(&then_val.ty)).flatten()
+        });
         let (else_lets, else_val, is_elsif) = if let Some(elsif) = sub.as_if_node() {
-            (Vec::new(), self.lower_if_expr(&elsif, env, expected)?, true)
+            let (elsif_env, sub_bind) = self.narrow_sub_env(&node.predicate(), &sub, env);
+            let v = self.lower_if_expr(&elsif, &elsif_env, else_expected)?;
+            match sub_bind {
+                Some(b) => (vec![b], v, false),
+                None => (Vec::new(), v, true),
+            }
         } else if let Some(else_node) = sub.as_else_node() {
             let Some(else_stmts) = else_node.statements() else {
                 return Err(self.bad(&else_node.location(), "empty `else` branch"));
             };
-            let mut else_env = env.clone();
-            let (l, v) = self.lower_stmts_in_scope(&else_stmts, &mut else_env, expected)?;
+            let else_nodes: Vec<_> = else_stmts.body().iter().collect();
+            let (mut else_env, else_bind) = self.narrow_branch_env(&node.predicate(), false, false, &else_nodes, env);
+            let (mut l, v) = self.lower_stmts_in_scope(&else_stmts, &mut else_env, else_expected)?;
+            if let Some(b) = else_bind { l.insert(0, b); }
             (l, v, false)
         } else {
             return Err(self.bad(&sub.location(), "unsupported `if` subsequent clause"));
@@ -110,13 +220,15 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
 
         let (ty, then_c, else_c, both_never) =
             self.unify_branches(&node.location(), then_val, else_val)?;
+        let then_c = self.clone_if_moved_later(then_c, &node.location());
+        let else_c = self.clone_if_moved_later(else_c, &node.location());
         let then_block = format_branch_braced(&then_lets, &then_c.code);
         let else_part = if is_elsif && else_c.code.starts_with("if ") {
             else_c.code
         } else {
             format_branch_braced(&else_lets, &else_c.code)
         };
-        let code = format!("if {} {then_block} else {else_part}", pred.code);
+        let code = format!("if {} {then_block} else {else_part}", if_condition_code(&pred.code));
         if both_never {
             Ok(LoweredExpr::never(code))
         } else {
@@ -149,17 +261,26 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         let Some(else_stmts) = else_node.statements() else {
             return Err(self.bad(&else_node.location(), "empty `else` branch"));
         };
-        let mut then_env = env.clone();
-        let (then_lets, then_val) =
+        let then_nodes: Vec<_> = then_stmts.body().iter().collect();
+        let (mut then_env, then_bind) = self.narrow_branch_env(&node.predicate(), true, true, &then_nodes, env);
+        let (mut then_lets, then_val) =
             self.lower_stmts_in_scope(&then_stmts, &mut then_env, expected)?;
-        let mut else_env = env.clone();
-        let (else_lets, else_val) =
-            self.lower_stmts_in_scope(&else_stmts, &mut else_env, expected)?;
+        if let Some(b) = then_bind { then_lets.insert(0, b); }
+        let else_nodes: Vec<_> = else_stmts.body().iter().collect();
+        let else_expected = expected.or_else(|| {
+            (!then_val.is_never).then(|| Self::branch_expected_hint(&then_val.ty)).flatten()
+        });
+        let (mut else_env, else_bind) = self.narrow_branch_env(&node.predicate(), true, false, &else_nodes, env);
+        let (mut else_lets, else_val) =
+            self.lower_stmts_in_scope(&else_stmts, &mut else_env, else_expected)?;
+        if let Some(b) = else_bind { else_lets.insert(0, b); }
         let (ty, then_c, else_c, both_never) =
             self.unify_branches(&node.location(), then_val, else_val)?;
+        let then_c = self.clone_if_moved_later(then_c, &node.location());
+        let else_c = self.clone_if_moved_later(else_c, &node.location());
         let code = format!(
             "if !({}) {} else {}",
-            pred.code,
+            if_condition_code(&pred.code),
             format_branch_braced(&then_lets, &then_c.code),
             format_branch_braced(&else_lets, &else_c.code)
         );
@@ -182,8 +303,10 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         let Some(else_node) = node.else_clause() else {
             return Err(self.bad(&node.location(), "`case` expression requires an `else` branch"));
         };
+        let pred_var = var_read_name(&pred_node, env);
         let subj = self.lower_expr(&pred_node, env, None)?;
         let is_str = is_string_like(&subj.ty);
+        if let Some(ref v) = pred_var { self.read_vars.remove(v); }
         if !is_str && !subj.ty.is_int() && subj.ty != Type::bool() {
             return Err(self.bad(
                 &pred_node.location(),
@@ -248,9 +371,13 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         } else {
             self.coerce_expr(&else_node.location(), else_val, &final_ty)?
         };
+        let reused_in_arms = pred_var.as_deref().is_some_and(|v| self.read_vars.contains(v));
+        if let Some(v) = pred_var { self.read_vars.insert(v); }
         let bind_subj = if is_str {
             if subj.str_lit.is_some() {
                 format!("let __k: &str = {};", subj.as_str_ref())
+            } else if reused_in_arms {
+                format!("let __k_owned = (&*{}).to_owned(); let __k: &str = &*__k_owned;", subj.wrap())
             } else {
                 format!("let __k_owned = {}; let __k: &str = &*__k_owned;", subj.code)
             }
@@ -265,7 +392,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         Ok(LoweredExpr::new(code, final_ty, true))
     }
 
-    fn lower_when_condition(
+    pub(super) fn lower_when_condition(
         &mut self,
         cond: &ruby_prism::Node<'a>,
         subj_ty: &Type,
@@ -324,6 +451,33 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
     }
 }
 
+pub(crate) fn if_condition_code(code: &str) -> String {
+    if code.contains("&*") { strip_single_outer_parens(code).to_string() } else { code.to_string() }
+}
+
+
+
+#[derive(Default)]
+struct ScopeScan<'s> {
+    source: &'s str,
+    blocks: Vec<(usize, usize)>,
+    reads: Vec<(usize, String)>,
+}
+
+impl<'s, 'pr> ruby_prism::Visit<'pr> for ScopeScan<'s> {
+    fn visit_branch_node_enter(&mut self, node: ruby_prism::Node<'pr>) {
+        if let Some(block) = node.as_block_node() {
+            let (s, e) = prism_util::loc_byte_range(self.source, &block.location());
+            self.blocks.push((s, e));
+        }
+    }
+    fn visit_leaf_node_enter(&mut self, node: ruby_prism::Node<'pr>) {
+        if let Some(read) = node.as_local_variable_read_node() {
+            let (s, _) = prism_util::loc_byte_range(self.source, &read.location());
+            self.reads.push((s, String::from_utf8_lossy(read.name().as_slice()).into_owned()));
+        }
+    }
+}
 pub(crate) fn is_single_parenthesized(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {

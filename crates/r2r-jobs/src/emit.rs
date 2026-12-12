@@ -1,10 +1,13 @@
-use crate::ir::{JobsBackend, JobsIr};
+use crate::emit_cron::emit_cron_runtime;
+use crate::emit_mail::emit_mail_runtime;
+use crate::emit_worker::{ddl_for_backend, emit_worker_runtime};
+use crate::ir::{JobsBackend, JobsIr, MailTransport};
 use r2r_core::emit_util::to_snake_case as to_snake;
 use r2r_core::type_defs::{emit_newtype_rust, emit_tagged_enum_rust};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-fn to_pascal(s: &str) -> String {
+pub(crate) fn to_pascal(s: &str) -> String {
     s.split('_')
         .filter(|p| !p.is_empty())
         .map(|part| {
@@ -33,128 +36,144 @@ fn sanitize_crate_name(name: &str) -> String {
     }
 }
 
-fn rust_str_lit(s: &str) -> String {
+pub(crate) fn rust_str_lit(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-fn ddl_for_backend(backend: JobsBackend) -> &'static str {
-    match backend {
-        JobsBackend::Mysql => concat!(
-            "CREATE TABLE IF NOT EXISTS r2r_jobs (\n",
-            "  id BIGINT AUTO_INCREMENT PRIMARY KEY,\n",
-            "  queue VARCHAR(128) NOT NULL,\n",
-            "  job_name VARCHAR(255) NOT NULL,\n",
-            "  payload_json TEXT NOT NULL,\n",
-            "  status VARCHAR(32) NOT NULL DEFAULT 'pending',\n",
-            "  attempts INT NOT NULL DEFAULT 0,\n",
-            "  max_retries INT NOT NULL DEFAULT 3,\n",
-            "  last_error TEXT NULL,\n",
-            "  run_at BIGINT NOT NULL DEFAULT 0,\n",
-            "  created_at BIGINT NOT NULL DEFAULT 0,\n",
-            "  updated_at BIGINT NOT NULL DEFAULT 0,\n",
-            "  INDEX idx_r2r_jobs_dispatch (status, queue, run_at)\n",
-            ");"
-        ),
-        JobsBackend::Sqlite | JobsBackend::Memory => concat!(
-            "CREATE TABLE IF NOT EXISTS r2r_jobs (\n",
-            "  id INTEGER PRIMARY KEY AUTOINCREMENT,\n",
-            "  queue TEXT NOT NULL,\n",
-            "  job_name TEXT NOT NULL,\n",
-            "  payload_json TEXT NOT NULL,\n",
-            "  status TEXT NOT NULL DEFAULT 'pending',\n",
-            "  attempts INTEGER NOT NULL DEFAULT 0,\n",
-            "  max_retries INTEGER NOT NULL DEFAULT 3,\n",
-            "  last_error TEXT,\n",
-            "  run_at INTEGER NOT NULL DEFAULT 0,\n",
-            "  created_at INTEGER NOT NULL DEFAULT 0,\n",
-            "  updated_at INTEGER NOT NULL DEFAULT 0\n",
-            ");\n",
-            "CREATE INDEX IF NOT EXISTS idx_r2r_jobs_dispatch ON r2r_jobs (status, queue, run_at);"
-        ),
+/// Return external Cargo dependencies required by `emit_jobs_rs(ir)`.
+pub fn cargo_jobs_deps(ir: &JobsIr) -> Vec<(&'static str, &'static str)> {
+    let mut deps = vec![(
+        "tokio",
+        r#"{ version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time", "io-util"] }"#,
+    )];
+    match ir.backend {
+        JobsBackend::Sqlite => deps.push((
+            "rusqlite",
+            r#"{ version = "0.42", features = ["bundled"] }"#,
+        )),
+        JobsBackend::Mysql => deps.push((
+            "sqlx",
+            r#"{ version = "0.9", default-features = false, features = ["mysql", "runtime-tokio", "tls-rustls-ring-webpki"] }"#,
+        )),
+        JobsBackend::Postgres => deps.push((
+            "sqlx",
+            r#"{ version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }"#,
+        )),
+        JobsBackend::Memory => {}
     }
+    deps
 }
 
+const JOBS_CORE_TYPES: &str = r#"#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum JobStatus {
+    Pending,
+    Running,
+    Done,
+    Dead,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub struct JobEnvelope {
+    pub id: u64,
+    pub queue: String,
+    pub job_name: String,
+    pub payload_json: String,
+    pub status: JobStatus,
+    pub attempts: u32,
+    pub max_retries: u32,
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub traceparent: Option<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+#[allow(dead_code)]
+pub struct JobQueue {
+    next_id: u64,
+    items: VecDeque<JobEnvelope>,
+}
+
+#[allow(dead_code)]
+impl JobQueue {
+    pub fn new() -> Self { Self::default() }
+    pub fn enqueue(&mut self, queue: &str, job_name: &str, payload_json: String, max_retries: u32) -> u64 {
+        self.enqueue_with_traceparent(queue, job_name, payload_json, max_retries, None)
+    }
+    pub fn enqueue_with_traceparent(&mut self, queue: &str, job_name: &str, payload_json: String, max_retries: u32, traceparent: Option<String>) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.items.push_back(JobEnvelope {
+            id, queue: queue.to_string(), job_name: job_name.to_string(),
+            payload_json, status: JobStatus::Pending, attempts: 0, max_retries, last_error: None,
+            traceparent,
+        });
+        id
+    }
+    pub fn dequeue(&mut self, queue: Option<&str>) -> Option<JobEnvelope> {
+        let idx = self.items.iter().position(|e| e.status == JobStatus::Pending && queue.map_or(true, |q| e.queue == q))?;
+        let mut env = self.items.remove(idx)?;
+        env.status = JobStatus::Running;
+        env.attempts += 1;
+        Some(env)
+    }
+    pub fn dispatch_next<F>(&mut self, queue: Option<&str>, mut worker: F) -> Option<JobEnvelope>
+    where F: FnMut(&JobEnvelope) -> Result<(), String> {
+        let mut env = self.dequeue(queue)?;
+        match worker(&env) {
+            Ok(()) => { env.status = JobStatus::Done; }
+            Err(err) => {
+                env.last_error = Some(err);
+                if env.attempts <= env.max_retries {
+                    env.status = JobStatus::Pending;
+                    self.items.push_back(env.clone());
+                } else {
+                    env.status = JobStatus::Dead;
+                }
+            }
+        }
+        Some(env)
+    }
+    pub fn counts(&self) -> (u64, u64, u64, u64) {
+        let (mut p, mut r, mut d, mut x) = (0u64, 0u64, 0u64, 0u64);
+        for env in &self.items {
+            match env.status { JobStatus::Pending => p += 1, JobStatus::Running => r += 1, JobStatus::Done => d += 1, JobStatus::Dead => x += 1 }
+        }
+        (p, r, d, x)
+    }
+    pub fn len(&self) -> usize { self.items.len() }
+    pub fn is_empty(&self) -> bool { self.items.is_empty() }
+}
+
+"#;
+
 /// Emit `src/jobs.rs` containing job payload structs, `JobEnvelope`, `R2R_JOBS_DDL`,
-/// queue/worker dispatch scaffolding, mailer structs, and bounded `DevMailInbox`.
+/// in-memory `JobQueue`, durable `DurableJobStore` + async worker loop, UTC 5-field
+/// `CronExpr`/`CronRunner`, and mailer runtime (`DevMailInbox`, `SharedMailInbox`, SMTP).
 pub fn emit_jobs_rs(ir: &JobsIr) -> String {
+    emit_jobs_rs_with_otel(ir, false)
+}
+
+/// Emit `src/jobs.rs`, optionally propagating W3C `traceparent` across durable job
+/// enqueue/dequeue boundaries and recording `job.process` CONSUMER spans via `crate::otel`.
+pub fn emit_jobs_rs_with_otel(ir: &JobsIr, enable_otel: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "// Generated by r2r-jobs for unit `{}`.", ir.name);
     let _ = writeln!(out, "use serde::{{Deserialize, Serialize}};");
     let _ = writeln!(out, "use std::collections::VecDeque;");
     let _ = writeln!(out);
+    let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(out, "pub const JOBS_BACKEND: &str = {};", rust_str_lit(ir.backend.as_str()));
+    let _ = writeln!(out, "#[allow(dead_code)]");
+    let _ = writeln!(out, "pub const MAIL_TRANSPORT: &str = {};", rust_str_lit(ir.mail_transport.as_str()));
+    let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(out, "pub const R2R_JOBS_DDL: &str = {};", rust_str_lit(ddl_for_backend(ir.backend)));
+    let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(out, "pub const DEV_INBOX_LIMIT: usize = 200;");
     let _ = writeln!(out);
-
-    let _ = writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]");
-    let _ = writeln!(out, "#[serde(rename_all = \"snake_case\")]");
-    let _ = writeln!(out, "pub enum JobStatus {{");
-    let _ = writeln!(out, "    Pending,");
-    let _ = writeln!(out, "    Running,");
-    let _ = writeln!(out, "    Done,");
-    let _ = writeln!(out, "    Dead,");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
-
-    let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]");
-    let _ = writeln!(out, "pub struct JobEnvelope {{");
-    let _ = writeln!(out, "    pub id: u64,");
-    let _ = writeln!(out, "    pub queue: String,");
-    let _ = writeln!(out, "    pub job_name: String,");
-    let _ = writeln!(out, "    pub payload_json: String,");
-    let _ = writeln!(out, "    pub status: JobStatus,");
-    let _ = writeln!(out, "    pub attempts: u32,");
-    let _ = writeln!(out, "    pub max_retries: u32,");
-    let _ = writeln!(out, "    pub last_error: Option<String>,");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
-
-    let _ = writeln!(out, "#[derive(Debug, Default, Clone)]");
-    let _ = writeln!(out, "pub struct JobQueue {{");
-    let _ = writeln!(out, "    next_id: u64,");
-    let _ = writeln!(out, "    items: VecDeque<JobEnvelope>,");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "impl JobQueue {{");
-    let _ = writeln!(out, "    pub fn new() -> Self {{ Self::default() }}");
-    let _ = writeln!(out, "    pub fn enqueue(&mut self, queue: &str, job_name: &str, payload_json: String, max_retries: u32) -> u64 {{");
-    let _ = writeln!(out, "        self.next_id += 1;");
-    let _ = writeln!(out, "        let id = self.next_id;");
-    let _ = writeln!(out, "        self.items.push_back(JobEnvelope {{");
-    let _ = writeln!(out, "            id, queue: queue.to_string(), job_name: job_name.to_string(),");
-    let _ = writeln!(out, "            payload_json, status: JobStatus::Pending, attempts: 0, max_retries, last_error: None,");
-    let _ = writeln!(out, "        }});");
-    let _ = writeln!(out, "        id");
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "    pub fn dequeue(&mut self, queue: Option<&str>) -> Option<JobEnvelope> {{");
-    let _ = writeln!(out, "        let idx = self.items.iter().position(|e| e.status == JobStatus::Pending && queue.map_or(true, |q| e.queue == q))?;");
-    let _ = writeln!(out, "        let mut env = self.items.remove(idx)?;");
-    let _ = writeln!(out, "        env.status = JobStatus::Running;");
-    let _ = writeln!(out, "        env.attempts += 1;");
-    let _ = writeln!(out, "        Some(env)");
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "    pub fn dispatch_next<F>(&mut self, queue: Option<&str>, mut worker: F) -> Option<JobEnvelope>");
-    let _ = writeln!(out, "    where F: FnMut(&JobEnvelope) -> Result<(), String> {{");
-    let _ = writeln!(out, "        let mut env = self.dequeue(queue)?;");
-    let _ = writeln!(out, "        match worker(&env) {{");
-    let _ = writeln!(out, "            Ok(()) => {{ env.status = JobStatus::Done; }}");
-    let _ = writeln!(out, "            Err(err) => {{");
-    let _ = writeln!(out, "                env.last_error = Some(err);");
-    let _ = writeln!(out, "                if env.attempts <= env.max_retries {{");
-    let _ = writeln!(out, "                    env.status = JobStatus::Pending;");
-    let _ = writeln!(out, "                    self.items.push_back(env.clone());");
-    let _ = writeln!(out, "                }} else {{");
-    let _ = writeln!(out, "                    env.status = JobStatus::Dead;");
-    let _ = writeln!(out, "                }}");
-    let _ = writeln!(out, "            }}");
-    let _ = writeln!(out, "        }}");
-    let _ = writeln!(out, "        Some(env)");
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "    pub fn len(&self) -> usize {{ self.items.len() }}");
-    let _ = writeln!(out, "    pub fn is_empty(&self) -> bool {{ self.items.is_empty() }}");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
+    out.push_str(JOBS_CORE_TYPES);
 
     for job in &ir.jobs {
         let snake = to_snake(&job.name);
@@ -164,14 +183,20 @@ pub fn emit_jobs_rs(ir: &JobsIr) -> String {
         } else {
             "#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]"
         };
+        let _ = writeln!(out, "#[allow(dead_code)]");
         let _ = writeln!(out, "pub const JOB_{upper}_QUEUE: &str = {};", rust_str_lit(&job.queue));
+        let _ = writeln!(out, "#[allow(dead_code)]");
         let _ = writeln!(out, "pub const JOB_{upper}_MAX_RETRIES: u32 = {};", job.retries);
+        let _ = writeln!(out, "#[allow(dead_code)]");
+        let _ = writeln!(out, "pub const JOB_{upper}_BACKOFF_SECS: u64 = {};", job.backoff_secs);
         let _ = writeln!(out, "{derive}");
+        let _ = writeln!(out, "#[allow(dead_code)]");
         let _ = writeln!(out, "pub struct JobArgs{} {{", job.name);
         for a in &job.args {
             let _ = writeln!(out, "    pub {}: {},", a.name, a.ty.as_rust());
         }
         let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "#[allow(dead_code)]");
         let _ = writeln!(out, "pub fn r2r_job_enqueue_{snake}(queue: &mut JobQueue, args: &JobArgs{}) -> Result<u64, String> {{", job.name);
         let _ = writeln!(out, "    let payload = serde_json::to_string(args).map_err(|e| e.to_string())?;");
         let _ = writeln!(out, "    Ok(queue.enqueue(JOB_{upper}_QUEUE, {}, payload, JOB_{upper}_MAX_RETRIES))", rust_str_lit(&job.name));
@@ -179,68 +204,9 @@ pub fn emit_jobs_rs(ir: &JobsIr) -> String {
         let _ = writeln!(out);
     }
 
-    let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]");
-    let _ = writeln!(out, "pub struct MailMessage {{");
-    let _ = writeln!(out, "    pub id: u64,");
-    let _ = writeln!(out, "    pub mailer: String,");
-    let _ = writeln!(out, "    pub mail: String,");
-    let _ = writeln!(out, "    pub from: String,");
-    let _ = writeln!(out, "    pub subject: String,");
-    let _ = writeln!(out, "    pub payload_json: String,");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
-
-    let _ = writeln!(out, "#[derive(Debug, Default, Clone)]");
-    let _ = writeln!(out, "pub struct DevMailInbox {{");
-    let _ = writeln!(out, "    next_id: u64,");
-    let _ = writeln!(out, "    messages: VecDeque<MailMessage>,");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "impl DevMailInbox {{");
-    let _ = writeln!(out, "    pub fn new() -> Self {{ Self::default() }}");
-    let _ = writeln!(out, "    pub fn record(&mut self, mut msg: MailMessage) -> MailMessage {{");
-    let _ = writeln!(out, "        self.next_id += 1;");
-    let _ = writeln!(out, "        msg.id = self.next_id;");
-    let _ = writeln!(out, "        if self.messages.len() >= DEV_INBOX_LIMIT {{ self.messages.pop_front(); }}");
-    let _ = writeln!(out, "        self.messages.push_back(msg.clone());");
-    let _ = writeln!(out, "        msg");
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "    pub fn list(&self) -> Vec<MailMessage> {{ self.messages.iter().cloned().collect() }}");
-    let _ = writeln!(out, "    pub fn get(&self, id: u64) -> Option<&MailMessage> {{ self.messages.iter().find(|m| m.id == id) }}");
-    let _ = writeln!(out, "    pub fn len(&self) -> usize {{ self.messages.len() }}");
-    let _ = writeln!(out, "    pub fn is_empty(&self) -> bool {{ self.messages.is_empty() }}");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
-
-    for mailer in &ir.mailers {
-        let mailer_snake = to_snake(&mailer.name);
-        for mail in &mailer.mails {
-            let struct_name = format!("{}{}Args", mailer.name, to_pascal(&mail.name));
-            let derive = if mail.contains_f64() {
-                "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]"
-            } else {
-                "#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]"
-            };
-            let _ = writeln!(out, "{derive}");
-            let _ = writeln!(out, "pub struct {struct_name} {{");
-            for a in &mail.args {
-                let _ = writeln!(out, "    pub {}: {},", a.name, a.ty.as_rust());
-            }
-            let _ = writeln!(out, "}}");
-            let _ = writeln!(out, "pub fn r2r_mail_build_{mailer_snake}_{}(args: &{struct_name}) -> Result<MailMessage, String> {{", mail.name);
-            let _ = writeln!(out, "    let payload_json = serde_json::to_string(args).map_err(|e| e.to_string())?;");
-            let _ = writeln!(out, "    Ok(MailMessage {{");
-            let _ = writeln!(out, "        id: 0, mailer: {}.to_string(), mail: {}.to_string(),", rust_str_lit(&mailer.name), rust_str_lit(&mail.name));
-            let _ = writeln!(out, "        from: {}.to_string(), subject: {}.to_string(), payload_json,", rust_str_lit(&mailer.from), rust_str_lit(&mail.subject));
-            let _ = writeln!(out, "    }})");
-            let _ = writeln!(out, "}}");
-            let _ = writeln!(out, "pub fn r2r_mail_deliver_{mailer_snake}_{}(inbox: &mut DevMailInbox, args: &{struct_name}) -> Result<MailMessage, String> {{", mail.name);
-            let _ = writeln!(out, "    let msg = r2r_mail_build_{mailer_snake}_{}(args)?;", mail.name);
-            let _ = writeln!(out, "    Ok(inbox.record(msg))");
-            let _ = writeln!(out, "}}");
-            let _ = writeln!(out);
-        }
-    }
+    emit_worker_runtime(ir, enable_otel, &mut out);
+    emit_cron_runtime(ir, &mut out);
+    emit_mail_runtime(ir, &mut out);
 
     out
 }
@@ -249,10 +215,16 @@ pub fn emit_jobs_rs(ir: &JobsIr) -> String {
 pub fn files(ir: &JobsIr) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let pkg_name = sanitize_crate_name(&ir.name);
-    let cargo = format!(
+    let mut cargo = format!(
         "[package]\nname = \"{pkg_name}\"\nversion = \"{}\"\nedition = \"2021\"\n\n[dependencies]\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\n",
         ir.version
     );
+    for (dep, spec) in cargo_jobs_deps(ir) {
+        let _ = writeln!(cargo, "{dep} = {spec}");
+    }
+    if ir.mail_transport == MailTransport::Lettre {
+        let _ = writeln!(cargo, "\n[features]\nlettre = []");
+    }
     let mut lib_rs = String::new();
     let _ = writeln!(lib_rs, "// Generated by r2r-jobs for unit `{}`.", ir.name);
     let _ = writeln!(lib_rs, "pub mod jobs;");

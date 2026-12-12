@@ -1,14 +1,24 @@
+#![forbid(unsafe_code)]
+
 pub mod emit;
+pub mod emit_cron;
+pub mod emit_mail;
+pub mod emit_worker;
+mod emit_worker_postgres;
 pub mod ir;
 pub mod reader;
 pub mod reflect;
 
-pub use emit::{emit_jobs_rs, files as emit_files};
+pub use emit::{cargo_jobs_deps, emit_jobs_rs, emit_jobs_rs_with_otel, files as emit_files};
 pub use ir::{
-    JobArgSpec, JobSpec, JobsBackend, JobsIr, MailSpec, MailerSpec, DEFAULT_QUEUE,
-    DEFAULT_RETRIES, MAX_RETRIES,
+    CronSpec, JobArgSpec, JobSpec, JobsBackend, JobsIr, MailSpec, MailTransport, MailerSpec,
+    DEFAULT_BACKOFF_SECS, DEFAULT_QUEUE, DEFAULT_RETRIES, MAX_BACKOFF_SECS, MAX_RETRIES,
+    MIN_BACKOFF_SECS,
 };
-pub use reader::{parse_job_call, parse_mailer_call, read, validate_jobs_ir};
+pub use reader::{
+    parse_cron_call, parse_job_call, parse_mailer_call, read, validate_cron_schedule,
+    validate_jobs_ir,
+};
 pub use reflect::build_reflection;
 
 use r2r_core::{CompileError, Domain, Profiler, ReflectionTable};

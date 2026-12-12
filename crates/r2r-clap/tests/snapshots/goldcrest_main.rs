@@ -227,7 +227,7 @@ pub fn run() -> ExitCode {
             if cli.json {
                 println!("{{\"ok\":true,\"output\":{}}}", json_str(&out));
             } else {
-                println!("{out}");
+                if !out.is_empty() { println!("{out}"); }
             }
             ExitCode::SUCCESS
         }

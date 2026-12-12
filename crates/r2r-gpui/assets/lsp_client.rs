@@ -15,6 +15,7 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -192,6 +193,29 @@ struct Client {
     legend: Vec<Option<usize>>,
     /// The configuration last sent to this server instance via `workspace/didChangeConfiguration`.
     config: Option<Value>,
+    /// The `rootUri` this instance was started with: a `configure` naming another root starts it again.
+    root: Option<String>,
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Client {
+            stdin: None,
+            ready: false,
+            waiting: Vec::new(),
+            versions: HashMap::new(),
+            last_id: 1,
+            hover_id: 0,
+            complete_id: 0,
+            tokens_id: 0,
+            tokens_text: String::new(),
+            tokens_uri: String::new(),
+            tokens_kept: HashMap::new(),
+            legend: Vec::new(),
+            config: None,
+            root: None,
+        }
+    }
 }
 
 static CLIENTS: Mutex<Vec<Option<Arc<Mutex<Client>>>>> = Mutex::new(Vec::new());
@@ -202,6 +226,9 @@ static COMPLETIONS: Mutex<Vec<Completed>> = Mutex::new(Vec::new());
 /// Per-server configuration kept across restarts so `start()` re-sends `workspace/didChangeConfiguration`
 /// right after `initialized`.
 static CONFIGS: LazyLock<Mutex<HashMap<usize, Value>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The workspace root (`@root`) the editor last configured each server with, as the path it is: `start` gives it to
+/// the server as `rootUri`, so that the server serves the workspace in front and not where the editor was started.
+static ROOTS: LazyLock<Mutex<HashMap<usize, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 type AskedWaiter = (usize, i64, String, fn(&Value, &str) -> String, std::sync::mpsc::Sender<String>);
 /// Each `definition` or `symbols` that waits for its answer: its server, the id of its request, the path asked about,
 /// what reads the answer, and where it goes.
@@ -358,11 +385,28 @@ pub fn focus(server: usize, path: &str) {
 
 /// Sends `workspace/didChangeConfiguration` with `settings_json` to server `server` (starting it if not running) and
 /// remembers the settings so restarts send them right after `initialized`. Invalid JSON is ignored silently.
+///
+/// A `root` among the settings is the workspace the editor is in (`@root`), not a setting: it is where the server is
+/// started (`rootUri`), and one already speaking for another root is started again so that it says this one.
 pub fn configure(server: usize, command: &[&str], settings_json: &str) {
-    let Ok(val) = serde_json::from_str::<Value>(settings_json) else {
+    let Ok(mut val) = serde_json::from_str::<Value>(settings_json) else {
         return;
     };
+    if let Some(root) = val.get("root").and_then(Value::as_str).map(|root| root.trim().to_string()) {
+        if let Value::Object(settings) = &mut val {
+            settings.remove("root");
+        }
+        ROOTS.lock().unwrap().insert(server, root);
+    }
     CONFIGS.lock().unwrap().insert(server, val.clone());
+    let started = CLIENTS.lock().unwrap().get(server).and_then(Option::clone);
+    let moved = started.is_some_and(|client| {
+        let c = client.lock().unwrap();
+        c.stdin.is_some() && c.root != root_uri(server)
+    });
+    if moved {
+        stop(server);
+    }
     let client = client(server, command);
     let mut c = client.lock().unwrap();
     if c.stdin.is_none() {
@@ -475,31 +519,92 @@ fn client(server: usize, command: &[&str]) -> Arc<Mutex<Client>> {
     if let Some(c) = &all[server] {
         return c.clone();
     }
-    let client = Client { stdin: None, ready: false, waiting: Vec::new(), versions: HashMap::new(), last_id: 1, hover_id: 0, complete_id: 0, tokens_id: 0, tokens_text: String::new(), tokens_uri: String::new(), tokens_kept: HashMap::new(), legend: Vec::new(), config: None };
-    let c = Arc::new(Mutex::new(client));
+    let c = Arc::new(Mutex::new(Client::default()));
     all[server] = Some(c.clone());
     start(server, command, &c);
     c
+}
+
+/// The `rootUri` a server is given: the workspace root the editor configured (`@root`, in `configure`), else
+/// `RAJ_ROOT`, else the directory the editor was started in; none when it has none of them.
+fn workspace_root(configured: Option<&str>, env: Option<&str>, cwd: Option<&str>) -> Option<String> {
+    let given = |root: Option<&str>| root.map(str::trim).filter(|root| !root.is_empty()).map(uri_of);
+    given(configured).or_else(|| given(env)).or_else(|| given(cwd))
+}
+
+/// The `rootUri` server `server` is to be started with (`workspace_root`, of what it was configured with).
+fn root_uri(server: usize) -> Option<String> {
+    let configured = ROOTS.lock().unwrap().get(&server).cloned();
+    let env = std::env::var("RAJ_ROOT").ok();
+    let cwd = std::env::current_dir().ok().map(|dir| dir.to_string_lossy().into_owned());
+    workspace_root(configured.as_deref(), env.as_deref(), cwd.as_deref())
+}
+
+/// Whether `path` is a file that can be run.
+fn executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// The command to run for `command`: when it names `r2r`, the one `R2R_BIN` names if it can be run, else the `r2r`
+/// that stands beside this program (the editor and the language server are built together, into one directory), else
+/// `r2r` as `PATH` has it. Every other command is run as it is.
+fn resolve_r2r_command(command: &[&str], bin: Option<&str>, exe: Option<&Path>) -> Vec<String> {
+    let mut argv: Vec<String> = command.iter().map(|part| (*part).to_string()).collect();
+    if argv.first().map(String::as_str) != Some("r2r") {
+        return argv;
+    }
+    let named = bin.map(str::trim).filter(|bin| !bin.is_empty()).map(PathBuf::from).filter(|bin| executable(bin));
+    let beside = exe
+        .and_then(Path::parent)
+        .map(|dir| dir.join(if cfg!(windows) { "r2r.exe" } else { "r2r" }))
+        .filter(|bin| executable(bin));
+    if let Some(found) = named.or(beside) {
+        argv[0] = found.to_string_lossy().into_owned();
+    }
+    argv
+}
+
+/// `command` with its first word resolved (`resolve_r2r_command`), against this program's place and `R2R_BIN`.
+fn command_line(command: &[&str]) -> Vec<String> {
+    let bin = std::env::var("R2R_BIN").ok();
+    let exe = std::env::current_exe().ok();
+    resolve_r2r_command(command, bin.as_deref(), exe.as_deref())
 }
 
 fn start(server: usize, command: &[&str], client: &Arc<Mutex<Client>>) {
     if command.is_empty() {
         return;
     }
-    let spawned = Command::new(command[0]).args(&command[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
+    let argv = command_line(command);
+    let spawned = Command::new(&argv[0]).args(&argv[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
     let mut child = match spawned {
         Ok(child) => child,
         Err(e) => {
-            eprintln!("language server `{}`: cannot start it: {e}", command.join(" "));
+            eprintln!("language server `{}`: cannot start it: {e}", argv.join(" "));
             return;
         }
     };
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return;
     };
+    let root = root_uri(server);
     let mut c = client.lock().unwrap();
     c.stdin = Some(stdin);
-    let root = std::env::current_dir().ok().map(|d| uri_of(&d.to_string_lossy()));
+    c.root = root.clone();
     let capabilities = json!({
         "textDocument": {
             "synchronization": { "didSave": true },
@@ -858,6 +963,12 @@ mod tests {
         let place = json!({ "uri": "file:///a%20b/c.rbst", "range": { "start": { "line": 2, "character": 4 }, "end": { "line": 2, "character": 4 } } });
         assert_eq!(definition_place(&place), "3\t5\t/a b/c.rbst");
         assert_eq!(definition_place(&json!([place])), "3\t5\t/a b/c.rbst");
+        assert_eq!(definition_place(&json!([place, place])), "3\t5\t/a b/c.rbst", "several: the first");
+        let link = json!({
+            "targetUri": "file:///a.rbst",
+            "targetSelectionRange": { "start": { "line": 0, "character": 1 }, "end": { "line": 0, "character": 2 } }
+        });
+        assert_eq!(definition_place(&link), "1\t2\t/a.rbst");
         assert_eq!(definition_place(&Value::Null), "");
     }
 
@@ -960,19 +1071,13 @@ mod tests {
         let mut versions = HashMap::new();
         versions.insert(uri.clone(), 1);
         let client = Arc::new(Mutex::new(Client {
-            stdin: None,
             ready: true,
-            waiting: Vec::new(),
             versions,
             last_id: 7,
-            hover_id: 0,
-            complete_id: 0,
             tokens_id: 7,
             tokens_text: String::from("fn main() {}"),
             tokens_uri: uri.clone(),
-            tokens_kept: HashMap::new(),
-            legend: Vec::new(),
-            config: None,
+            ..Client::default()
         }));
         {
             let mut all = CLIENTS.lock().unwrap();
@@ -1026,19 +1131,12 @@ mod tests {
         let other = 144;
         let uri_a = uri_of("/tmp/focus_a.rb");
         let client = Arc::new(Mutex::new(Client {
-            stdin: None,
             ready: true,
-            waiting: Vec::new(),
-            versions: HashMap::new(),
             last_id: 9,
-            hover_id: 0,
-            complete_id: 0,
             tokens_id: 9,
             tokens_text: String::from("def a; end"),
             tokens_uri: uri_a.clone(),
-            tokens_kept: HashMap::new(),
-            legend: Vec::new(),
-            config: None,
+            ..Client::default()
         }));
         {
             let mut all = CLIENTS.lock().unwrap();
@@ -1122,19 +1220,13 @@ mod tests {
         let path_a = "/tmp/recv_a.rb";
         let uri_a = uri_of(path_a);
         let client = Arc::new(Mutex::new(Client {
-            stdin: None,
             ready: true,
-            waiting: Vec::new(),
-            versions: HashMap::new(),
             last_id: 12,
-            hover_id: 0,
-            complete_id: 0,
             tokens_id: 12,
             tokens_text: String::from("def"),
             tokens_uri: uri_a.clone(),
-            tokens_kept: HashMap::new(),
             legend: vec![Some(3)],
-            config: None,
+            ..Client::default()
         }));
         {
             let mut kept = KEPT.lock().unwrap();
@@ -1164,5 +1256,86 @@ mod tests {
             kept.front.remove(&srv);
             kept.due.retain(|&s| s != srv);
         }
+    }
+
+    #[test]
+    fn the_workspace_root_the_editor_names_is_the_root_uri_not_the_starting_directory() {
+        assert_eq!(workspace_root(Some("/w"), Some("/env"), Some("/cwd")).as_deref(), Some("file:///w"));
+        assert_eq!(workspace_root(Some("  "), Some("/env"), Some("/cwd")).as_deref(), Some("file:///env"), "an empty root falls back");
+        assert_eq!(workspace_root(None, Some(""), Some("/cwd")).as_deref(), Some("file:///cwd"));
+        assert_eq!(workspace_root(None, None, None), None);
+        assert_eq!(workspace_root(Some("/a b"), None, None).as_deref(), Some("file:///a%20b"));
+    }
+
+    #[test]
+    fn a_hover_is_the_text_it_says_whether_markup_or_plain() {
+        let markup = json!({ "contents": { "kind": "markdown", "value": "```rbst\naction go\n```" } });
+        assert_eq!(hover_text(&markup["contents"]), "```rbst\naction go\n```");
+        assert_eq!(hover_text(&json!("plain")), "plain");
+        assert_eq!(hover_text(&json!([{ "language": "ruby", "value": "a" }, "b"])), "a\n\nb");
+        assert_eq!(hover_text(&Value::Null), "");
+    }
+
+    #[test]
+    fn a_completion_is_its_items_whether_listed_or_wrapped() {
+        let items = json!([{ "label": "action go", "detail": "action" }, { "label": "" }, { "label": "field n" }]);
+        let wanted = vec![("action go".to_string(), "action".to_string()), ("field n".to_string(), String::new())];
+        assert_eq!(completion_items(&items), wanted);
+        assert_eq!(completion_items(&json!({ "isIncomplete": false, "items": items.clone() })), wanted);
+        assert_eq!(completion_items(&Value::Null), Vec::<(String, String)>::new());
+    }
+
+    fn runnable(path: &Path) {
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_r2r_beside_the_editor_or_named_by_r2r_bin_is_run() {
+        let dir = std::env::temp_dir().join(format!("r2r-lsp-command-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let beside = dir.join(if cfg!(windows) { "r2r.exe" } else { "r2r" });
+        let editor = dir.join(if cfg!(windows) { "demo_editor.exe" } else { "demo_editor" });
+        let built = dir.join("r2r-built");
+        for path in [&beside, &editor, &built] {
+            runnable(path);
+        }
+        let beside_path = beside.to_string_lossy().into_owned();
+        let editor_path = editor.to_string_lossy().into_owned();
+        let built_path = built.to_string_lossy().into_owned();
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let nothing = dir.join("nothing");
+        let nothing_path = nothing.to_string_lossy().into_owned();
+
+        let beside_run = resolve_r2r_command(&["r2r", "lsp"], None, Some(Path::new(&editor_path)));
+        assert_eq!(beside_run, vec![beside_path.clone(), "lsp".to_string()], "the r2r built beside the editor");
+        assert_eq!(resolve_r2r_command(&["r2r", "lsp"], Some(" "), Some(Path::new(&editor_path))), beside_run, "an empty R2R_BIN is none");
+        assert_eq!(
+            resolve_r2r_command(&["r2r", "lsp"], Some(nothing_path.as_str()), Some(Path::new(&editor_path))),
+            beside_run,
+            "an R2R_BIN that cannot be run is passed over"
+        );
+        assert_eq!(
+            resolve_r2r_command(&["r2r", "lsp"], Some(built_path.as_str()), Some(Path::new(&editor_path))),
+            vec![built_path.clone(), "lsp".to_string()],
+            "R2R_BIN wins when it can be run"
+        );
+        assert_eq!(
+            resolve_r2r_command(&["r2r", "lsp"], None, Some(elsewhere.join("no-editor").as_path())),
+            vec!["r2r".to_string(), "lsp".to_string()],
+            "nothing named and nothing beside: r2r as PATH has it"
+        );
+        assert_eq!(
+            resolve_r2r_command(&["rust-analyzer", "--stdio"], Some(built_path.as_str()), Some(Path::new(&editor_path))),
+            vec!["rust-analyzer".to_string(), "--stdio".to_string()],
+            "another server is run as it is"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

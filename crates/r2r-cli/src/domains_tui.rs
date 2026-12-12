@@ -105,6 +105,7 @@ pub(super) fn links_to_connected_modules(
             module_name: r2r_compose::to_pascal_case(&link.provider),
             client_mod,
             ops,
+            has_events: link.events_route.is_some(),
         });
     }
     out

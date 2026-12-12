@@ -1,8 +1,11 @@
 use r2r_core::body::rust_string_literal;
+use r2r_core::diagnostic::Span;
+use r2r_core::r2r_zero::EffectMask;
 use r2r_core::{
-    BodyExtension, Effect, LoweredBody, NewtypeSpec, ResourceBudget, ScalarType, TaggedEnumSpec,
-    Type,
+    BodyExtension, Effect, EmbeddedFileSpec, LoweredBody, NewtypeSpec, ResourceBudget, ScalarType,
+    StructSpec, TaggedEnumSpec, Type,
 };
+use r2r_core::type_defs::{ModuleSpec, StructImplSpec};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeSet;
 
@@ -167,9 +170,36 @@ pub struct CliIr {
     /// Refined scalar newtypes declared via `newtype :Name, :scalar, ...`.
     #[serde(default)]
     pub newtypes: Vec<NewtypeSpec>,
+    /// Plain data structs declared via `struct :Name do field ... end`.
+    #[serde(default)]
+    pub structs: Vec<StructSpec>,
+    /// Ruby `module Name ... end` declarations lowered to Rust modules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules: Vec<ModuleSpec>,
+    /// Struct method bodies lowered from `def` inside `struct` blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub struct_impls: Vec<StructImplSpec>,
     /// Optional compile-time resource budget declared via `budget ...` / `resource_budget ...`.
     #[serde(default)]
     pub resource_budget: Option<ResourceBudget>,
+    /// Compile-time embedded files declared via `embed_file "rel/path", as: :sym`.
+    #[serde(default, with = "embedded_files_serde")]
+    pub embedded_files: Vec<EmbeddedFileSpec>,
+    /// Relative paths of `use_dsl` fragments included by this CLI unit.
+    #[serde(default)]
+    pub use_dsls: Vec<String>,
+    /// Selective stdlib runtime helper tags required by runtime-reachable commands/helpers.
+    #[serde(default)]
+    pub stdlib_runtime: BTreeSet<String>,
+    /// Selective stdlib runtime helper tags used only by laws / law-only helpers.
+    #[serde(default)]
+    pub law_stdlib_runtime: BTreeSet<String>,
+    /// Whether any runtime-reachable body uses dynamic `Sqlite.*` helpers.
+    #[serde(default)]
+    pub uses_sqlite_runtime: bool,
+    /// Optional declarative SQLite surface (`database :sqlite`, `table`, `query`, `execute`).
+    #[serde(default)]
+    pub sql: Option<r2r_sql::SqlIr>,
 }
 
 /// An `args :CamelName do ... end` struct shared by commands and laws.
@@ -402,6 +432,20 @@ mod lowered_body_serde {
         used_helpers: BTreeSet<String>,
         used_externs: BTreeSet<String>,
         unused_locals: BTreeSet<String>,
+        #[serde(default)]
+        inferred_effects: u16,
+        #[serde(default)]
+        stdlib_runtime: BTreeSet<String>,
+        #[serde(default)]
+        uses_sqlite_runtime: bool,
+        #[serde(default)]
+        used_modules: BTreeSet<(String, String)>,
+        #[serde(default)]
+        used_struct_methods: BTreeSet<(String, String)>,
+        #[serde(default)]
+        self_mutated: bool,
+        #[serde(default)]
+        mutated_params: BTreeSet<String>,
     }
 
     pub fn serialize<S: Serializer>(body: &LoweredBody, serializer: S) -> Result<S::Ok, S::Error> {
@@ -417,6 +461,13 @@ mod lowered_body_serde {
             used_helpers: body.used_helpers.clone(),
             used_externs: body.used_externs.clone(),
             unused_locals: body.unused_locals.clone(),
+            inferred_effects: body.inferred_effects.bits(),
+            stdlib_runtime: body.stdlib_runtime.clone(),
+            uses_sqlite_runtime: body.uses_sqlite_runtime,
+            used_modules: body.used_modules.clone(),
+            used_struct_methods: body.used_struct_methods.clone(),
+            self_mutated: body.self_mutated,
+            mutated_params: body.mutated_params.clone(),
         };
         repr.serialize(serializer)
     }
@@ -435,6 +486,63 @@ mod lowered_body_serde {
             used_helpers: repr.used_helpers,
             used_externs: repr.used_externs,
             unused_locals: repr.unused_locals,
+            inferred_effects: EffectMask::from_bits_truncate(repr.inferred_effects),
+            stdlib_runtime: repr.stdlib_runtime,
+            uses_sqlite_runtime: repr.uses_sqlite_runtime,
+            used_modules: repr.used_modules,
+            used_struct_methods: repr.used_struct_methods,
+            self_mutated: repr.self_mutated,
+            mutated_params: repr.mutated_params,
+            inferred_calls: Vec::new(),
         })
+    }
+}
+
+mod embedded_files_serde {
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    struct EmbeddedFileRepr {
+        path: String,
+        as_name: String,
+        content: Option<String>,
+        line: usize,
+        col: usize,
+        end_line: usize,
+        end_col: usize,
+    }
+
+    pub fn serialize<S: Serializer>(items: &[EmbeddedFileSpec], serializer: S) -> Result<S::Ok, S::Error> {
+        let reprs: Vec<EmbeddedFileRepr> = items
+            .iter()
+            .map(|e| EmbeddedFileRepr {
+                path: e.path.clone(),
+                as_name: e.as_name.clone(),
+                content: e.content.clone(),
+                line: e.span.line,
+                col: e.span.col,
+                end_line: e.span.end_line,
+                end_col: e.span.end_col,
+            })
+            .collect();
+        reprs.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<EmbeddedFileSpec>, D::Error> {
+        let reprs = Vec::<EmbeddedFileRepr>::deserialize(deserializer)?;
+        Ok(reprs
+            .into_iter()
+            .map(|r| EmbeddedFileSpec {
+                path: r.path,
+                as_name: r.as_name,
+                content: r.content,
+                span: Span {
+                    line: r.line,
+                    col: r.col,
+                    end_line: r.end_line,
+                    end_col: r.end_col,
+                },
+            })
+            .collect())
     }
 }

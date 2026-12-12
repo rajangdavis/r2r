@@ -1,0 +1,13 @@
+# frozen_string_literal: true
+
+compose :lm_demo do
+  part :slm_core, "tiny_lm.rbst", dsl: :slm
+  part :cli, "lm_cli.rbst", dsl: :cli
+
+  output :binary do
+    entry :cli
+    link :cli, to: :slm_core, over: :direct do
+      operation :infer_direct, gives: :string, effects: [:fallible]
+    end
+  end
+end

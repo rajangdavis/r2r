@@ -674,3 +674,112 @@ mod laws;
     assert!(nested_out.contains("app_part::laws::law_fail_kwarg_math_contrast_and_methods ... ok"), "out={nested_out}");
     assert!(nested_out.contains("app_part::laws::binding_hex_util_byte_example_1 ... ok"), "out={nested_out}");
 }
+
+#[test]
+fn theme_helpers_interp_escapes_scoped_locals_ordered_list_and_typed_list_effects() {
+    let src = r###"ui "workbench" do
+  record :Node, key: :id do
+    field :id, :string
+    field :open, :bool
+  end
+
+  theme stored: true do
+    color :bg, 0x0b120b
+    color :fg, 0x0cdc4a
+    size :font_size, 16
+  end
+
+  state do
+    list :nodes, of: :Node
+    field :order_out, :string, default: ""
+    field :hex_out, :string, default: ""
+    field :esc_out, :string, default: ""
+    field :found, :i64, default: 0
+  end
+
+  action :exercise do
+    # 1. Insertion-order KeyedList with non-alphabetical string keys + self-ref toggle
+    @nodes << Node.new(id: "root", open: true)
+    @nodes << Node.new(id: "root/z", open: false)
+    @nodes << Node.new(id: "root/a", open: true)
+    @nodes["root/z"].open = !@nodes["root/z"].open
+    acc = ""
+    @nodes.each do |n|
+      acc = (acc == "" ? n.id : "#{acc},#{n.id}")
+    end
+    @order_out = acc
+
+    # 2. Theme helpers + hex + to_s(16) + rjust + delete_prefix/delete_suffix
+    raw = "#112233.hex".delete_prefix("#").delete_suffix(".hex")
+    theme_set_color theme_color_name(0), raw.hex
+    @hex_out = "##{theme_color("bg").to_s(16).rjust(6, "0")}"
+    theme_invert
+    theme_invert
+
+    # 3. Interpolated string escape fidelity (no double-escaping of \t, \n, \", {})
+    tag = "ok"
+    @esc_out = "{\"tag\":\"#{tag}\"}\t1\n2"
+
+    # 4. Sibling if-branch local reuse without scope leakage or unused_mut
+    if true
+      r = 10
+      cand = r + 1
+      @found = cand
+    end
+    if true
+      r = 20
+      cand = r + 2
+      @found = cand
+    end
+
+    # 5. Typed i64_list / f64_list connected effect
+    Remote.batch([1, 2, 3], [0.5, 1.5])
+  end
+
+  action :reset_all do
+    theme_reset
+  end
+
+  law :all_runtime_edge_cases_pass do
+    exercise
+    after_ex = @order_out == "root,root/z,root/a" &&
+               @nodes["root/z"].open &&
+               @hex_out == "#112233" &&
+               @bg == 0x112233 &&
+               @esc_out == "{\"tag\":\"ok\"}\t1\n2" &&
+               @found == 22 &&
+               sent?(Remote.batch([1, 2, 3], [0.5, 1.5]))
+    reset_all
+    after_ex && @bg == 0x0b120b && @fg == 0x0cdc4a && @font_size == 16
+  end
+end
+"###;
+
+    let mut ops = BTreeMap::new();
+    ops.insert(
+        "batch".to_string(),
+        ConnectedOp {
+            name: "batch".to_string(),
+            operation: "batch".to_string(),
+            params: vec![
+                ConnectedParam { name: "ids".to_string(), ty: ConnectedTy::I64List, optional: false },
+                ConnectedParam { name: "weights".to_string(), ty: ConnectedTy::F64List, optional: false },
+            ],
+            client_mod: "remote_client".to_string(),
+        },
+    );
+    let links = vec![ConnectedModule {
+        provider: "remote".to_string(),
+        module_name: "Remote".to_string(),
+        client_mod: "remote_client".to_string(),
+        protocol: ConnectedProtocol::Mcp,
+        command: Vec::new(),
+        ops,
+    }];
+    let ir = compile_with_links("workbench.rbst", src, &links).expect("workbench must compile");
+    let files = state_crate_files(&ir);
+    assert!(files["src/state.rs"].contains("ids: Vec<i64>"), "Effect must keep Vec<i64>");
+    assert!(files["src/state.rs"].contains("weights: Vec<f64>"), "Effect must keep Vec<f64>");
+    let out = compile_and_run_headless_crate("workbench_edge_cases", &files);
+    assert!(out.contains("law_all_runtime_edge_cases_pass ... ok"), "out={out}");
+}

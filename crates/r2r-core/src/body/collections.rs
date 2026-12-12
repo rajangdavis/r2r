@@ -1,4 +1,5 @@
 use crate::body::control::strip_single_outer_parens;
+use crate::body::result_enum::owned_expr;
 use crate::body::iter_pipeline::{typed_if_int_lit, IterRoot};
 use crate::body::{default_int_lit, BodyCompiler, LoweredExpr};
 use crate::diagnostic::CompileError;
@@ -12,10 +13,16 @@ const LIST_METHODS: &[&str] = &[
     "empty?",
     "first",
     "last",
+    "pop",
     "join",
     "include?",
     "reverse",
     "[]",
+    "at",
+    "concat",
+    "append",
+    "sort",
+    "dedup",
     "each",
     "map",
     "select",
@@ -28,6 +35,9 @@ const LIST_METHODS: &[&str] = &[
     "fold",
     "count",
     "to_a",
+    "take",
+    "drop",
+    "uniq", "compact", "flat_map", "none?", "one?", "sum", "min", "max", "each_with_index", "each_cons", "zip",
 ];
 
 const OPT_METHODS: &[&str] = &["nil?", "present?", "unwrap_or", "to_s", "map", "and_then"];
@@ -62,15 +72,18 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 let def = self.lower_expr(&args[0], env, Some(&inner))?;
                 let coerced = self.coerce_expr(&args[0].location(), def, &inner)?;
                 let def_clean = strip_single_outer_parens(&coerced.code);
+                let owned = self.own_value(&coerced);
                 if inner == Type::string() {
                     Ok(LoweredExpr::new(
-                        format!("{r}.as_deref().map(str::to_string).unwrap_or({def_clean})"),
+                        format!("{r}.as_deref().map(str::to_string).unwrap_or({owned})"),
                         inner,
                         true,
                     ))
+                } else if inner.is_copy_value() {
+                    Ok(LoweredExpr::new(format!("{r}.unwrap_or({def_clean})"), inner, true))
                 } else {
                     Ok(LoweredExpr::new(
-                        format!("{r}.unwrap_or({def_clean})"),
+                        format!("{r}.as_ref().cloned().unwrap_or({owned})"),
                         inner,
                         true,
                     ))
@@ -209,6 +222,12 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         env: &BTreeMap<String, Type>,
     ) -> Result<LoweredExpr, CompileError> {
         let loc = call.location();
+        if let Some(res) = self.lower_ruby_list_method(call, name, &recv, &elem, args, env)? {
+            return Ok(res);
+        }
+        if let Some(res) = self.lower_list_nicety(call, name, &recv, &elem, args, env)? {
+            return Ok(res);
+        }
         let r = recv.wrap();
 
         match name {
@@ -239,6 +258,12 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                     Type::opt(elem),
                     true,
                 ))
+            }
+            "pop" => {
+                self.require_no_block(call, name)?;
+                self.require_arity(&loc, name, args, 0)?;
+                self.note_place_mutation(&recv.code);
+                Ok(LoweredExpr::new(format!("{r}.pop()"), Type::opt(elem), true))
             }
             "join" => {
                 self.require_no_block(call, name)?;
@@ -283,7 +308,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                     true,
                 ))
             }
-            "[]" => {
+            "[]" | "at" => {
                 self.require_no_block(call, name)?;
                 self.require_arity(&loc, name, args, 1)?;
                 let idx = self.lower_expr(&args[0], env, Some(&Type::i64()))?;
@@ -303,8 +328,46 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                     true,
                 ))
             }
-            "each" | "map" | "select" | "filter" | "reject" | "find" | "any?" | "all?"
-            | "reduce" | "fold" | "count" | "to_a" => {
+            "concat" => {
+                self.require_no_block(call, name)?;
+                self.require_arity(&loc, name, args, 1)?;
+                let list_ty = Type::list(elem.clone());
+                let other = self.lower_expr(&args[0], env, Some(&list_ty))?;
+                let coerced = self.coerce_expr(&args[0].location(), other, &list_ty)?;
+                Ok(LoweredExpr::new(
+                    format!("{{ let mut __v = {r}.to_vec(); __v.extend(({}).iter().cloned()); __v }}", coerced.code),
+                    list_ty,
+                    true,
+                ))
+            }
+            "append" => {
+                self.require_no_block(call, name)?;
+                self.require_arity(&loc, name, args, 1)?;
+                let item = self.lower_expr(&args[0], env, Some(&elem))?;
+                let coerced = self.coerce_expr(&args[0].location(), item, &elem)?;
+                Ok(LoweredExpr::new(
+                    format!("{{ let mut __v = {r}.to_vec(); __v.push({}); __v }}", owned_expr(&coerced)),
+                    Type::list(elem),
+                    true,
+                ))
+            }
+            "sort" | "dedup" => {
+                self.require_no_block(call, name)?;
+                self.require_arity(&loc, name, args, 0)?;
+                if elem != Type::string() && !elem.is_int() {
+                    return Err(self.bad(
+                        &loc,
+                        format!("`{name}` requires a list of strings or integers, got list of `{}`", elem.rust_type()),
+                    ));
+                }
+                Ok(LoweredExpr::new(
+                    format!("{{ let mut __v = {r}.to_vec(); __v.{name}(); __v }}"),
+                    Type::list(elem),
+                    true,
+                ))
+            }
+            "each" | "map" | "select" | "filter" | "reject" | "find" | "any?" | "all?" | "none?"
+            | "one?" | "reduce" | "fold" | "count" | "to_a" => {
                 self.lower_iter_pipeline(
                     IterRoot::List {
                         code: r,

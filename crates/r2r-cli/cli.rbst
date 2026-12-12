@@ -1,14 +1,17 @@
 # typed: true
 # Self-hosted r2r CLI specification compiled by r2r-clap.
 
-cli "r2r", version: "0.1.0", about: "Ruby* (.rbst) to Rust compiler toolchain" do
-  rust_item "mod runner;\nmod runtime;\nmod superpowers;\nmod templates;\nuse runner::*;\nuse runtime::*;\nuse superpowers::*;"
+cli "r2r", version: "0.1.1", about: "Ruby* (.rbst) to Rust compiler toolchain" do
+  rust_item "mod doctor_provenance;\nmod lsp;\nmod regressions;\nmod runner;\nmod runtime;\nmod sim_cmd;\nmod superpowers;\nmod templates;\nmod tier0;\nmod tier0_web;\nuse runner::*;\nuse runtime::*;\nuse sim_cmd::*;\nuse superpowers::*;\nuse tier0::*;\nuse tier0_web::*;"
 
   rust_fn :run_check, args: %i[string string bool bool bool bool], returns: :string, fallible: true
-  rust_fn :run_inspect, args: %i[string string bool bool], returns: :string, fallible: true
+  rust_fn :run_inspect, args: %i[string string bool bool bool], returns: :string, fallible: true
   rust_fn :run_build, args: %i[string string bool bool bool bool bool bool bool], returns: :string, fallible: true
   rust_fn :run_run, args: %i[string string bool bool bool bool string_list], returns: :string, fallible: true
-  rust_fn :run_verify, args: %i[string bool bool bool string], returns: :string, fallible: true
+  rust_fn :run_verify, args: %i[string bool bool bool bool bool string bool string string string], returns: :string, fallible: true
+  rust_fn :run_law, args: %i[string string string string string], returns: :string, fallible: true
+  rust_fn :run_sim, args: %i[string string string string string string string], returns: :string, fallible: true
+  rust_fn :run_test, args: %i[string bool string string string string], returns: :string, fallible: true
   rust_fn :run_grammar, args: %i[string bool string], returns: :string, fallible: true
   rust_fn :run_schema_diff, args: %i[string string string], returns: :string, fallible: true
   rust_fn :run_doctor, args: %i[string bool bool], returns: :string, fallible: true
@@ -16,7 +19,7 @@ cli "r2r", version: "0.1.0", about: "Ruby* (.rbst) to Rust compiler toolchain" d
   rust_fn :run_domains, args: %i[string], returns: :string, fallible: true
   rust_fn :run_new, args: %i[string string string bool], returns: :string, fallible: true
   rust_fn :run_dev, args: %i[string string bool], returns: :string, fallible: true
-  rust_fn :run_lsp, args: %i[], returns: :string, fallible: true
+  rust_fn :run_lsp, args: %i[bool], returns: :string, fallible: true
   rust_fn :run_install, args: %i[string string], returns: :string, fallible: true
   rust_fn :run_version, args: %i[], returns: :string, fallible: true
 
@@ -54,6 +57,7 @@ cli "r2r", version: "0.1.0", about: "Ruby* (.rbst) to Rust compiler toolchain" d
     option :format, :string, default: "text", enum: %w[text json], help: "Output format"
     flag :profile, help: "Include compiler phase timings"
     flag :manifest, help: "Emit proof-carrying build manifest instead of reflection table"
+    flag :catalog, help: "Emit compact Layer 3 token-efficient catalog summary"
   end
 
   args :BuildArgs do
@@ -83,6 +87,39 @@ cli "r2r", version: "0.1.0", about: "Ruby* (.rbst) to Rust compiler toolchain" d
     flag :receipt, help: "Render deterministic proof-carrying audit receipt"
     flag :html, help: "Render zero-JS print-ready HTML5 audit receipt"
     flag :kani, help: "Emit bounded #[cfg(kani)] formal verification harnesses"
+    flag :anneal, help: "Emit google/anneal Lean 4 Profile v1/v2 proof bundle and verify via cargo-anneal"
+    flag :strict, help: "Fail closed unless live Anneal verification succeeds with an untainted Receipt Schema v3"
+    option :anneal_profile, :string, optional: true, enum: %w[v1 v2 auto], help: "Select google/anneal MIR profile (default: v1; v2 targets core frames/fixed-arrays; auto picks v2 when present)"
+    flag :diff, help: "Run Tier-0 vs Tier-1 differential equivalence verification on shared seeded vectors"
+    option :seed, :string, optional: true, help: "Deterministic PRNG seed for --diff (decimal or 0x hex)"
+    option :cases, :string, optional: true, help: "Override number of property test cases per law for --diff"
+    option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+  end
+
+  args :LawArgs do
+    arg :file, :string, help: "Path to .rbst source file"
+    option :seed, :string, optional: true, help: "Deterministic PRNG seed (decimal or 0x hex; default 0x5A30C0DE00000001)"
+    option :cases, :string, optional: true, help: "Override number of property test cases per law"
+    option :fuel, :string, optional: true, help: "Per-evaluation Tier-0 instruction fuel budget (default 1000000)"
+    option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+  end
+
+  args :SimArgs do
+    arg :file, :string, help: "Path to .rbst source file (core, compose, or temporal)"
+    option :seed, :string, optional: true, help: "Deterministic PRNG seed (decimal or 0x hex; default 0x5A30C0DE00000001)"
+    option :steps, :string, optional: true, help: "Simulation steps (default 256)"
+    option :faults, :string, optional: true, help: "Comma-separated fault profile (drop,delay,reorder,storage,clock)"
+    option :fuel, :string, optional: true, help: "Per-evaluation Tier-0 instruction fuel budget (default 1000000)"
+    option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+    option :trace, :string, optional: true, help: "Optional path to write JSON replay trace"
+  end
+
+  args :TestArgs do
+    arg :file, :string, help: "Path to .rbst source file (application, views, or mcp)"
+    flag :tier0, help: "Execute lowered IR routes, views, and MCP tools in-memory via SimHost (< 50 ms, zero cargo)"
+    option :suite, :string, optional: true, help: "Optional JSON assertion suite file (requests, expected status/body/html/mcp checks)"
+    option :seed, :string, optional: true, help: "Deterministic PRNG seed"
+    option :fuel, :string, optional: true, help: "Per-evaluation Tier-0 instruction fuel budget (default 1000000)"
     option :format, :string, default: "text", enum: %w[text json], help: "Output format"
   end
 
@@ -125,6 +162,10 @@ cli "r2r", version: "0.1.0", about: "Ruby* (.rbst) to Rust compiler toolchain" d
     flag :release, help: "Run cargo in release mode"
   end
 
+  args :LspArgs do
+    flag :stdio, help: "Communicate over stdio JSON-RPC 2.0 (default)"
+  end
+
   args :InstallArgs do
     arg :dsl, :string, help: "Domain or compiler crate to install"
     option :path, :string, optional: true, help: "Local checkout path to wire"
@@ -137,8 +178,8 @@ cli "r2r", version: "0.1.0", about: "Ruby* (.rbst) to Rust compiler toolchain" d
   end
 
   command :inspect, args: :InspectArgs, about: "Emit domain reflection table and schema fingerprint" do
-    run do |file, format, profile, manifest|
-      run_inspect(file, format, profile, manifest)
+    run do |file, format, profile, manifest, catalog|
+      run_inspect(file, format, profile, manifest, catalog)
     end
   end
 
@@ -154,9 +195,27 @@ cli "r2r", version: "0.1.0", about: "Ruby* (.rbst) to Rust compiler toolchain" d
     end
   end
 
-  command :verify, args: :VerifyArgs, about: "Verify emitted artifacts against r2r-manifest.json, render receipts, or emit Kani proofs" do
-    run do |target, receipt, html, kani, format|
-      run_verify(target, receipt, html, kani, format)
+  command :verify, args: :VerifyArgs, about: "Verify emitted artifacts against r2r-manifest.json, render receipts, emit Kani proofs, or verify an Anneal Profile v1/v2 bundle" do
+    run do |target, receipt, html, kani, anneal, strict, anneal_profile, diff, seed, cases, format|
+      run_verify(target, receipt, html, kani, anneal, strict, anneal_profile || "", diff, seed || "", cases || "", format)
+    end
+  end
+
+  command :law, args: :LawArgs, about: "Evaluate laws and state invariants directly in Tier-0 IR (< 20 ms, zero cargo)" do
+    run do |file, seed, cases, fuel, format|
+      run_law(file, seed || "", cases || "", fuel || "", format)
+    end
+  end
+
+  command :sim, args: :SimArgs, about: "Run deterministic Tier-0 simulation testing (DST) over SimHost" do
+    run do |file, seed, steps, faults, fuel, format, trace|
+      run_sim(file, seed || "", steps || "", faults || "", fuel || "", format, trace || "")
+    end
+  end
+
+  command :test, args: :TestArgs, about: "Run Tier-0 in-memory web, template, and MCP tests over SimHost" do
+    run do |file, tier0, suite, seed, fuel, format|
+      run_test(file, tier0, suite || "", seed || "", fuel || "", format)
     end
   end
 
@@ -206,9 +265,9 @@ cli "r2r", version: "0.1.0", about: "Ruby* (.rbst) to Rust compiler toolchain" d
     end
   end
 
-  command :lsp, about: "Start the stdio language server" do
-    run do
-      run_lsp()
+  command :lsp, args: :LspArgs, about: "Start the stdio language server" do
+    run do |stdio|
+      run_lsp(stdio)
     end
   end
 
@@ -238,6 +297,6 @@ cli "r2r", version: "0.1.0", about: "Ruby* (.rbst) to Rust compiler toolchain" d
   end
 
   law :format_version_line_renders_engine_tag do
-    format_version_line("0.1.0", "native") == "r2r 0.1.0 (native)"
+    format_version_line("0.1.1", "native") == "r2r 0.1.1 (native)"
   end
 end

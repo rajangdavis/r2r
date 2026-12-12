@@ -4,13 +4,15 @@ mod expr_calls;
 use crate::bindings::{BindingSpec, BindingTy};
 use crate::emit::sanitize_ident;
 use crate::emit::state::default_value_rust;
-use crate::ir::{RecordSpec, UiIr};
+use crate::ir::{RecordSpec, ThemeTokenKind, UiIr};
 use r2r_core::body::rust_string_literal;
 use r2r_core::emit_util::escape_format_literal;
 use r2r_core::prism_util::{as_f64, as_i64, as_string, as_symbol, as_symbol_or_string};
 use r2r_core::types::{ScalarType, Type};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+
+pub(super) use r2r_core::emit_util::strip_outer_parens;
 
 /// Simplified static type used while lowering GPUI DSL expressions to Rust.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,7 +113,7 @@ pub(super) struct Compiler<'a> {
     pub(super) env: &'a ExprEnv<'a>,
     pub(super) locals: BTreeMap<String, ExprTy>,
     pub(super) declared: BTreeSet<String>,
-    pub(super) mut_locals: BTreeSet<String>,
+    pub(super) mut_decls: BTreeSet<usize>,
     pub(super) ref_locals: BTreeSet<String>,
     pub(super) records: BTreeMap<&'a str, &'a RecordSpec>,
     pub(super) server_specs: Vec<BindingSpec>,
@@ -119,14 +121,17 @@ pub(super) struct Compiler<'a> {
 
 impl<'a> Compiler<'a> {
     fn new(env: &'a ExprEnv<'a>, params: &[(String, Type)], root: &ruby_prism::StatementsNode<'_>) -> Self {
-        let (mut locals, mut declared) = (BTreeMap::new(), BTreeSet::new());
-        for (n, t) in params { locals.insert(n.clone(), ExprTy::from_type(t)); declared.insert(n.clone()); }
-        let (mut counts, mut mut_locals) = (BTreeMap::new(), BTreeSet::new());
-        scan_local_writes(&root.as_node(), &mut counts, &mut mut_locals);
-        for (name, cnt) in counts { if cnt > 1 || declared.contains(&name) { mut_locals.insert(name); } }
+        let (mut locals, mut declared, mut scope) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
+        for (n, t) in params {
+            locals.insert(n.clone(), ExprTy::from_type(t));
+            declared.insert(n.clone());
+            scope.insert(n.clone(), None);
+        }
+        let mut mut_decls = BTreeSet::new();
+        scan_local_writes(&root.as_node(), &mut scope, &mut mut_decls);
         let records = env.ir.records.iter().map(|r| (r.name.as_str(), r)).collect();
         let server_specs = env.ir.servers.iter().enumerate().map(|(i, s)| s.to_binding_spec(i)).collect();
-        Self { env, locals, declared, mut_locals, ref_locals: BTreeSet::new(), records, server_specs }
+        Self { env, locals, declared, mut_decls, ref_locals: BTreeSet::new(), records, server_specs }
     }
 
     pub(super) fn slice(&self, loc: &ruby_prism::Location<'_>) -> String { String::from_utf8_lossy(loc.as_slice()).into_owned() }
@@ -182,7 +187,8 @@ impl<'a> Compiler<'a> {
             self.locals.insert(name.clone(), ty);
             let val = strip_outer_parens(&val);
             if self.declared.insert(name.clone()) {
-                let _ = writeln!(out, "{pad}{} {name} = {val};", if self.mut_locals.contains(&name) { "let mut" } else { "let" });
+                let is_mut = self.mut_decls.contains(&(lv.location().as_slice().as_ptr() as usize));
+                let _ = writeln!(out, "{pad}{} {name} = {val};", if is_mut { "let mut" } else { "let" });
             } else { let _ = writeln!(out, "{pad}{name} = {val};"); }
             return;
         }
@@ -195,8 +201,8 @@ impl<'a> Compiler<'a> {
         if let Some(ifn) = node.as_if_node() { self.emit_if(out, &ifn, indent, false); return; }
         if let Some(un) = node.as_unless_node() {
             let _ = writeln!(out, "{pad}if !({}) {{", self.lower_expr(&un.predicate()).0);
-            self.emit_opt_stmts(out, un.statements(), indent + 1);
-            if let Some(e) = un.else_clause() { let _ = writeln!(out, "{pad}}} else {{"); self.emit_opt_stmts(out, e.statements(), indent + 1); }
+            self.emit_scoped_stmts(out, un.statements(), indent + 1);
+            if let Some(e) = un.else_clause() { let _ = writeln!(out, "{pad}}} else {{"); self.emit_scoped_stmts(out, e.statements(), indent + 1); }
             let _ = writeln!(out, "{pad}}}");
             return;
         }
@@ -215,14 +221,22 @@ impl<'a> Compiler<'a> {
         if let Some(s) = stmts { for n in s.body().iter() { self.emit_stmt(out, &n, indent); } }
     }
 
+    fn emit_scoped_stmts(&mut self, out: &mut String, stmts: Option<ruby_prism::StatementsNode<'_>>, indent: usize) {
+        let saved_decl = self.declared.clone();
+        let saved_locals = self.locals.clone();
+        self.emit_opt_stmts(out, stmts, indent);
+        self.declared = saved_decl;
+        self.locals = saved_locals;
+    }
+
     fn emit_if(&mut self, out: &mut String, ifn: &ruby_prism::IfNode<'_>, indent: usize, is_elsif: bool) {
         let pad = "    ".repeat(indent);
         let pred = self.lower_expr(&ifn.predicate()).0;
         let _ = writeln!(out, "{pad}{} {} {{", if is_elsif { "} else if" } else { "if" }, strip_outer_parens(&pred));
-        self.emit_opt_stmts(out, ifn.statements(), indent + 1);
+        self.emit_scoped_stmts(out, ifn.statements(), indent + 1);
         if let Some(sub) = ifn.subsequent() {
             if let Some(elif) = sub.as_if_node() { self.emit_if(out, &elif, indent, true); return; }
-            if let Some(els) = sub.as_else_node() { let _ = writeln!(out, "{pad}}} else {{"); self.emit_opt_stmts(out, els.statements(), indent + 1); }
+            if let Some(els) = sub.as_else_node() { let _ = writeln!(out, "{pad}}} else {{"); self.emit_scoped_stmts(out, els.statements(), indent + 1); }
         }
         let _ = writeln!(out, "{pad}}}");
     }
@@ -238,11 +252,11 @@ impl<'a> Compiler<'a> {
             }).collect();
             let _ = writeln!(out, "{pad}{} {} {{", if first { "if" } else { "} else if" }, checks.join(" || "));
             first = false;
-            self.emit_opt_stmts(out, wn.statements(), indent + 1);
+            self.emit_scoped_stmts(out, wn.statements(), indent + 1);
         }
         if let Some(els) = cn.else_clause() {
             if !first { let _ = writeln!(out, "{pad}}} else {{"); }
-            self.emit_opt_stmts(out, els.statements(), if first { indent } else { indent + 1 });
+            self.emit_scoped_stmts(out, els.statements(), if first { indent } else { indent + 1 });
         }
         if !first { let _ = writeln!(out, "{pad}}}"); }
     }
@@ -255,17 +269,86 @@ impl<'a> Compiler<'a> {
         let vcode = self.list_record(&lname).and_then(|r| r.field(field)).map_or(raw.clone(), |f| coerce_expr(raw, &ty, &ExprTy::from_type(&f.ty)));
         let (st, pad, ds) = (self.env.state_var, "    ".repeat(indent), self.dirty_suffix(&lname));
         match op {
-            Some(op) => { let _ = writeln!(out, "{pad}if let Some(__row) = {st}.{lname}.get_mut(&({kcode})) {{ __row.{field} {op}= {vcode};{ds} }}"); }
-            None => { let _ = writeln!(out, "{pad}if let Some(__row) = {st}.{lname}.get_mut(&({kcode})) {{ let __v = {vcode}; if __row.{field} != __v {{ __row.{field} = __v;{ds} }} }}"); }
+            Some(op) => { let _ = writeln!(out, "{pad}{{ let __k = {kcode}; let __v = {vcode}; if let Some(__row) = {st}.{lname}.get_mut(&__k) {{ __row.{field} {op}= __v;{ds} }} }}"); }
+            None => { let _ = writeln!(out, "{pad}{{ let __k = {kcode}; let __v = {vcode}; if let Some(__row) = {st}.{lname}.get_mut(&__k) {{ if __row.{field} != __v {{ __row.{field} = __v;{ds} }} }} }}"); }
         }
         true
     }
 
     pub(super) fn emit_block_body(&mut self, out: &mut String, blk: &ruby_prism::BlockNode<'_>, var: String, ty: ExprTy, indent: usize) {
-        let (prev, was_decl) = (self.locals.insert(var.clone(), ty), self.declared.insert(var.clone()));
+        let saved_decl = self.declared.clone();
+        let saved_locals = self.locals.clone();
+        self.locals.insert(var.clone(), ty);
+        self.declared.insert(var);
         self.emit_opt_stmts(out, blk.body().and_then(|b| b.as_statements_node()), indent);
-        if !was_decl { self.declared.remove(&var); }
-        match prev { Some(old) => { self.locals.insert(var, old); } None => { self.locals.remove(&var); } }
+        self.declared = saved_decl;
+        self.locals = saved_locals;
+    }
+
+    fn theme_color_tokens(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for th in &self.env.ir.themes {
+            for tok in &th.tokens {
+                if tok.kind == ThemeTokenKind::Color && !out.contains(&tok.name) {
+                    out.push(tok.name.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn lower_theme_expr(&mut self, mname: &str, args: &[ruby_prism::Node<'_>]) -> Option<(String, ExprTy)> {
+        let st = self.env.state_var;
+        if mname == "theme_color" && args.len() == 1 {
+            let (nm, nty) = self.lower_expr(&args[0]);
+            let ns = strip_outer_parens(&coerce_expr(nm, &nty, &ExprTy::String)).to_string();
+            let arms: String = self.theme_color_tokens().iter().map(|t| format!("{} => {st}.{t}, ", rust_string_literal(t))).collect();
+            return Some((format!("match ({ns}).as_str() {{ {arms}_ => 0i64 }}"), ExprTy::I64));
+        }
+        if mname == "theme_color_name" && args.len() == 1 {
+            let ix = self.lower_expr(&args[0]).0;
+            let arms: String = self.theme_color_tokens().iter().enumerate().map(|(i, t)| format!("{i}i64 => {}, ", rust_string_literal(t))).collect();
+            return Some((format!("match ({ix}) as i64 {{ {arms}_ => \"\" }}.to_string()"), ExprTy::String));
+        }
+        None
+    }
+
+    pub(super) fn try_emit_theme_stmt(&mut self, out: &mut String, mname: &str, args: &[ruby_prism::Node<'_>], indent: usize) -> bool {
+        let (pad, st) = ("    ".repeat(indent), self.env.state_var);
+        match mname {
+            "theme_set_color" if args.len() == 2 => {
+                let (nm, nty) = self.lower_expr(&args[0]);
+                let ns = strip_outer_parens(&coerce_expr(nm, &nty, &ExprTy::String)).to_string();
+                let val = self.lower_expr(&args[1]).0;
+                let _ = writeln!(out, "{pad}{{ let __name = {ns}; let __v = ({val}) as i64; match __name.as_str() {{");
+                for t in self.theme_color_tokens() {
+                    let ds = self.dirty_suffix(&t);
+                    let _ = writeln!(out, "{pad}    {} => if {st}.{t} != __v {{ {st}.{t} = __v;{ds} }},", rust_string_literal(&t));
+                }
+                let _ = writeln!(out, "{pad}    _ => {{}}
+{pad}}} }}");
+                true
+            }
+            "theme_invert" if args.is_empty() => {
+                let _ = writeln!(out, "{pad}{{");
+                for t in self.theme_color_tokens() {
+                    let ds = self.dirty_suffix(&t);
+                    let _ = writeln!(out, "{pad}    let __v = crate::state::__r2r_invert_color({st}.{t}); if {st}.{t} != __v {{ {st}.{t} = __v;{ds} }}");
+                }
+                let _ = writeln!(out, "{pad}}}");
+                true
+            }
+            "theme_reset" if args.is_empty() => {
+                let _ = writeln!(out, "{pad}{{ let __def = State::default();");
+                for f in self.env.ir.state.fields.iter().filter(|f| f.is_theme_token) {
+                    let ds = self.dirty_suffix(&f.name);
+                    let _ = writeln!(out, "{pad}    if {st}.{} != __def.{} {{ {st}.{} = __def.{};{ds} }}", f.name, f.name, f.name, f.name);
+                }
+                let _ = writeln!(out, "{pad}}}");
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn lower_expr(&mut self, node: &ruby_prism::Node<'_>) -> (String, ExprTy) {
@@ -316,15 +399,15 @@ impl<'a> Compiler<'a> {
     }
 
     fn lower_interp(&mut self, interp: &ruby_prism::InterpolatedStringNode<'_>) -> (String, ExprTy) {
-        let (mut fmt, mut args) = (String::new(), Vec::new());
+        let (mut raw, mut fmt, mut args) = (String::new(), String::new(), Vec::new());
         for part in interp.parts().iter() {
-            if let Some(s) = as_string(&part) { fmt.push_str(&escape_format_literal(&s)); }
+            if let Some(s) = as_string(&part) { raw.push_str(&s); fmt.push_str(&escape_format_literal(&s)); }
             else if let Some(emb) = part.as_embedded_statements_node() {
                 if let Some(last) = emb.statements().and_then(|st| st.body().iter().last()) { fmt.push_str("{}"); args.push(self.lower_expr(&last).0); }
             } else if let Some(ev) = part.as_embedded_variable_node() { fmt.push_str("{}"); args.push(self.lower_expr(&ev.variable()).0); }
         }
-        if args.is_empty() { (format!("String::from({})", rust_string_literal(&fmt)), ExprTy::String) }
-        else { (format!("format!({}, {})", rust_string_literal(&fmt), args.join(", ")), ExprTy::String) }
+        if args.is_empty() { (format!("String::from({})", rust_string_literal(&raw)), ExprTy::String) }
+        else { (format!("format!(\"{fmt}\", {})", args.join(", ")), ExprTy::String) }
     }
 }
 
@@ -350,37 +433,39 @@ pub(super) fn first_block_param(blk: &ruby_prism::BlockNode<'_>) -> Option<Strin
     let rp = blk.parameters()?.as_block_parameters_node()?.parameters()?.requireds().iter().next()?.as_required_parameter_node()?;
     Some(String::from_utf8_lossy(rp.name().as_slice()).into_owned())
 }
-fn scan_local_writes(node: &ruby_prism::Node<'_>, counts: &mut BTreeMap<String, usize>, op_written: &mut BTreeSet<String>) {
+fn scan_local_writes(node: &ruby_prism::Node<'_>, scope: &mut BTreeMap<String, Option<usize>>, mut_decls: &mut BTreeSet<usize>) {
     if let Some(lv) = node.as_local_variable_write_node() {
-        *counts.entry(String::from_utf8_lossy(lv.name().as_slice()).into_owned()).or_insert(0) += 1;
-        scan_local_writes(&lv.value(), counts, op_written);
-    } else if let Some(lv) = node.as_local_variable_operator_write_node() {
-        op_written.insert(String::from_utf8_lossy(lv.name().as_slice()).into_owned());
-        scan_local_writes(&lv.value(), counts, op_written);
-    } else if let Some(stmts) = node.as_statements_node() { for s in stmts.body().iter() { scan_local_writes(&s, counts, op_written); } }
-    else if let Some(ifn) = node.as_if_node() {
-        if let Some(s) = ifn.statements() { scan_local_writes(&s.as_node(), counts, op_written); }
-        if let Some(sub) = ifn.subsequent() { scan_local_writes(&sub, counts, op_written); }
-    } else if let Some(els) = node.as_else_node() { if let Some(s) = els.statements() { scan_local_writes(&s.as_node(), counts, op_written); } }
-    else if let Some(un) = node.as_unless_node() {
-        if let Some(s) = un.statements() { scan_local_writes(&s.as_node(), counts, op_written); }
-        if let Some(e) = un.else_clause() { scan_local_writes(&e.as_node(), counts, op_written); }
-    } else if let Some(cn) = node.as_case_node() {
-        for w in cn.conditions().iter() { scan_local_writes(&w, counts, op_written); }
-        if let Some(e) = cn.else_clause() { scan_local_writes(&e.as_node(), counts, op_written); }
-    } else if let Some(wn) = node.as_when_node() { if let Some(s) = wn.statements() { scan_local_writes(&s.as_node(), counts, op_written); } }
-    else if let Some(body) = node.as_call_node().and_then(|c| c.block()).and_then(|b| b.as_block_node()).and_then(|b| b.body()) {
-        scan_local_writes(&body, counts, op_written);
-    }
-}
-pub(super) fn strip_outer_parens(s: &str) -> &str {
-    let mut c = s.trim();
-    while c.starts_with('(') && c.ends_with(')') {
-        let (mut d, mut ok) = (0i32, true);
-        for (i, ch) in c.char_indices() {
-            if ch == '(' { d += 1; } else if ch == ')' { d -= 1; if d == 0 && i + 1 < c.len() { ok = false; break; } }
+        scan_local_writes(&lv.value(), scope, mut_decls);
+        let name = String::from_utf8_lossy(lv.name().as_slice()).into_owned();
+        if let Some(&maybe_off) = scope.get(&name) {
+            if let Some(off) = maybe_off { mut_decls.insert(off); }
+        } else {
+            scope.insert(name, Some(lv.location().as_slice().as_ptr() as usize));
         }
-        if ok && d == 0 { c = &c[1..c.len() - 1]; } else { break; }
+    } else if let Some(lv) = node.as_local_variable_operator_write_node() {
+        scan_local_writes(&lv.value(), scope, mut_decls);
+        let name = String::from_utf8_lossy(lv.name().as_slice()).into_owned();
+        if let Some(&Some(off)) = scope.get(&name) { mut_decls.insert(off); }
+    } else if let Some(stmts) = node.as_statements_node() {
+        for s in stmts.body().iter() { scan_local_writes(&s, scope, mut_decls); }
+    } else if let Some(ifn) = node.as_if_node() {
+        if let Some(s) = ifn.statements() { let mut sc = scope.clone(); scan_local_writes(&s.as_node(), &mut sc, mut_decls); }
+        if let Some(sub) = ifn.subsequent() { let mut sc = scope.clone(); scan_local_writes(&sub, &mut sc, mut_decls); }
+    } else if let Some(els) = node.as_else_node() {
+        if let Some(s) = els.statements() { let mut sc = scope.clone(); scan_local_writes(&s.as_node(), &mut sc, mut_decls); }
+    } else if let Some(un) = node.as_unless_node() {
+        if let Some(s) = un.statements() { let mut sc = scope.clone(); scan_local_writes(&s.as_node(), &mut sc, mut_decls); }
+        if let Some(e) = un.else_clause() { let mut sc = scope.clone(); scan_local_writes(&e.as_node(), &mut sc, mut_decls); }
+    } else if let Some(cn) = node.as_case_node() {
+        for w in cn.conditions().iter() { let mut sc = scope.clone(); scan_local_writes(&w, &mut sc, mut_decls); }
+        if let Some(e) = cn.else_clause() { let mut sc = scope.clone(); scan_local_writes(&e.as_node(), &mut sc, mut_decls); }
+    } else if let Some(wn) = node.as_when_node() {
+        if let Some(s) = wn.statements() { let mut sc = scope.clone(); scan_local_writes(&s.as_node(), &mut sc, mut_decls); }
+    } else if let Some(blk) = node.as_call_node().and_then(|c| c.block()).and_then(|b| b.as_block_node()) {
+        if let Some(body) = blk.body() {
+            let mut sc = scope.clone();
+            if let Some(var) = first_block_param(&blk) { sc.insert(var, None); }
+            scan_local_writes(&body, &mut sc, mut_decls);
+        }
     }
-    c
 }

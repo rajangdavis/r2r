@@ -66,10 +66,10 @@ fn sample_rich_module() -> IrModule {
             IrVariant { name: "Hold".to_string(), payload: VariantPayload::Unit },
         ],
     });
-    m.states.push(IrState {
-        name: "LedgerState".to_string(),
-        fields: vec![IrField { name: "balance".to_string(), ty: IrType::I64 }],
-    });
+    m.states.push(IrState::new(
+        "LedgerState",
+        vec![IrField { name: "balance".to_string(), ty: IrType::I64 }],
+    ));
     m.capabilities.push(CapabilityDecl {
         id: CapabilityId::from("clock::now_utc"),
         provider: "clock".to_string(),
@@ -93,10 +93,11 @@ fn sample_rich_module() -> IrModule {
     m.functions.push(IrFn {
         name: "compute_series".to_string(),
         public: true,
-        params: vec![IrParam { name: "seed".to_string(), ty: IrType::I64 }],
+        params: vec![IrParam::new("seed".to_string(), IrType::I64)],
         ret: IrType::I64,
         effects: EffectMask::EMPTY,
         doc: Some("Computes a deterministic bounded series sum.".to_string()),
+        mut_self_state: None,
         body: vec![
             IrStmt::Let {
                 name: "acc".to_string(),
@@ -141,12 +142,13 @@ fn sample_rich_module() -> IrModule {
         name: "apply_action".to_string(),
         public: true,
         params: vec![
-            IrParam { name: "balance".to_string(), ty: IrType::I64 },
-            IrParam { name: "action".to_string(), ty: IrType::Named("TxAction".to_string()) },
+            IrParam::new("balance".to_string(), IrType::I64),
+            IrParam::new("action".to_string(), IrType::Named("TxAction".to_string())),
         ],
         ret: IrType::I64,
         effects: EffectMask::EMPTY,
         doc: None,
+        mut_self_state: None,
         body: vec![
             IrStmt::Match {
                 scrutinee: IrExpr::Var("action".to_string()),
@@ -192,10 +194,11 @@ fn sample_rich_module() -> IrModule {
     m.functions.push(IrFn {
         name: "audit_delta".to_string(),
         public: true,
-        params: vec![IrParam { name: "delta".to_string(), ty: IrType::I64 }],
+        params: vec![IrParam::new("delta".to_string(), IrType::I64)],
         ret: IrType::Bool,
         effects: EffectMask::CLOCK.union(EffectMask::DB_WRITE),
         doc: Some("Timestamps and records a balance delta.".to_string()),
+        mut_self_state: None,
         body: vec![
             IrStmt::Let {
                 name: "ts".to_string(),
@@ -217,6 +220,7 @@ fn sample_rich_module() -> IrModule {
     m.laws.push(IrLaw {
         name: "series_and_action_consistency".to_string(),
         params: vec![],
+        cases: 1,
         doc: Some("Verifies compute_series and apply_action deterministically.".to_string()),
         body: vec![
             IrStmt::Let {
@@ -275,6 +279,7 @@ fn validate_rejects_duplicate_unknown_and_bad_shape_capabilities() {
         ret: IrType::Unit,
         effects: EffectMask::ALL_VALID,
         doc: None,
+        mut_self_state: None,
         body: vec![
             IrStmt::Expr(IrExpr::CapCall {
                 cap: CapabilityId::from("missing::op"),
@@ -305,6 +310,7 @@ fn validate_rejects_direct_and_transitive_effect_escapes() {
         ret: IrType::I64,
         effects: EffectMask::EMPTY,
         doc: None,
+        mut_self_state: None,
         body: vec![IrStmt::Return(Some(IrExpr::CapCall {
             cap: CapabilityId::from("clock::now_utc"),
             args: vec![],
@@ -318,6 +324,7 @@ fn validate_rejects_direct_and_transitive_effect_escapes() {
         ret: IrType::Bool,
         effects: EffectMask::CLOCK,
         doc: None,
+        mut_self_state: None,
         body: vec![IrStmt::Return(Some(IrExpr::Call {
             func: "audit_delta".to_string(),
             args: vec![IrExpr::Lit(IrLit::I64(1))],
@@ -330,6 +337,7 @@ fn validate_rejects_direct_and_transitive_effect_escapes() {
         ret: IrType::Bool,
         effects: EffectMask::EMPTY,
         doc: None,
+        mut_self_state: None,
         body: vec![IrStmt::Return(Some(IrExpr::Call {
             func: "mid_helper".to_string(),
             args: vec![],
@@ -353,10 +361,11 @@ fn validate_rejects_nonexhaustive_enum_match_and_unbounded_loop() {
     m.functions.push(IrFn {
         name: "broken_control".to_string(),
         public: true,
-        params: vec![IrParam { name: "a".to_string(), ty: IrType::Named("TxAction".to_string()) }],
+        params: vec![IrParam::new("a".to_string(), IrType::Named("TxAction".to_string()))],
         ret: IrType::Unit,
         effects: EffectMask::EMPTY,
         doc: None,
+        mut_self_state: None,
         body: vec![
             IrStmt::Match {
                 scrutinee: IrExpr::Var("a".to_string()),
@@ -402,6 +411,7 @@ fn optimize_module_folds_exact_arith_modes_and_prunes_dead_code() {
         ret: IrType::I64,
         effects: EffectMask::EMPTY,
         doc: None,
+        mut_self_state: None,
         body: vec![IrStmt::Return(Some(IrExpr::Lit(IrLit::I64(99))))],
     });
     m.functions.push(IrFn {
@@ -411,6 +421,7 @@ fn optimize_module_folds_exact_arith_modes_and_prunes_dead_code() {
         ret: IrType::I64,
         effects: EffectMask::EMPTY,
         doc: None,
+        mut_self_state: None,
         body: vec![IrStmt::Return(Some(IrExpr::Lit(IrLit::I64(7))))],
     });
     m.functions.push(IrFn {
@@ -420,6 +431,7 @@ fn optimize_module_folds_exact_arith_modes_and_prunes_dead_code() {
         ret: IrType::I64,
         effects: EffectMask::EMPTY,
         doc: None,
+        mut_self_state: None,
         body: vec![
             // Normal Checked fold: 2 + 3 => 5
             IrStmt::Let {

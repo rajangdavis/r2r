@@ -2,6 +2,7 @@ use crate::diagnostic::{CompileError, Diagnostic, Severity, Span};
 use crate::invariants::{CompilePolicy, InvariantSuite};
 use crate::prism_util::{as_symbol_or_string, looks_like_nsh_source, normalize_nsh_when, parse_source};
 use crate::profile::{ProfileReport, Profiler};
+use crate::provenance::CausalProvenance;
 use crate::reflect::{ReflectionTable, REFLECTION_SCHEMA_VERSION};
 use crate::types::Type;
 use serde::{Deserialize, Serialize};
@@ -130,6 +131,20 @@ pub struct CompiledUnit {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub binary_files: BTreeMap<String, Vec<u8>>,
     pub profile: ProfileReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ir_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ir_sha384: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<CausalProvenance>,
+}
+
+impl CompiledUnit {
+    /// Attaches canonical narrow-waist IR digests and causal provenance to this unit.
+    pub fn with_ir_provenance(mut self, ir_sha256: Option<String>, ir_sha384: Option<String>, provenance: Option<CausalProvenance>) -> Self {
+        self.ir_sha256 = ir_sha256; self.ir_sha384 = ir_sha384; self.provenance = provenance;
+        self
+    }
 }
 
 /// A compiler domain registered under a unique root DSL keyword (e.g. `cli`, `server`).
@@ -351,12 +366,7 @@ impl DomainRegistry {
         let files = BTreeMap::new();
         profiler.time("invariants", || suite.run(&reflection, &files, policy))?;
         let profile = profiler.finish(domain.name(), 0, 0);
-        Ok(CompiledUnit {
-            reflection,
-            files,
-            binary_files: BTreeMap::new(),
-            profile,
-        })
+        Ok(CompiledUnit { reflection, files, binary_files: BTreeMap::new(), profile, ir_sha256: None, ir_sha384: None, provenance: None })
     }
 
     /// Runs the full emit pipeline (root detection, domain emit, reflection, invariants, profiling).
@@ -378,12 +388,7 @@ impl DomainRegistry {
             files.len() + binary_files.len(),
             emitted_lines,
         );
-        Ok(CompiledUnit {
-            reflection,
-            files,
-            binary_files,
-            profile,
-        })
+        Ok(CompiledUnit { reflection, files, binary_files, profile, ir_sha256: None, ir_sha384: None, provenance: None })
     }
 }
 

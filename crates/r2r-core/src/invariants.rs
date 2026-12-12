@@ -11,6 +11,15 @@ use crate::pqc::{
 use crate::reflect::ReflectionTable;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Unified `set :rust, :none | :allow` escape policy across all r2r domains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RustEscapePolicy { None, Allow }
+
+/// Parses a `set :rust` policy value (`"none"` or `"allow"`).
+pub fn parse_rust_policy_value(s: &str) -> Option<RustEscapePolicy> {
+    match s { "none" => Some(RustEscapePolicy::None), "allow" => Some(RustEscapePolicy::Allow), _ => None }
+}
+
 /// Policy knobs controlling compiler-wide invariant checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompilePolicy {
@@ -942,21 +951,9 @@ version = "0.17.8"
             version: "0.4".to_string(),
         });
         let mut clean_pqc_files = clean_files();
-        clean_pqc_files.insert(
-            "Cargo.toml".to_string(),
-            "[package]\nname = \"pqc\"\n[dependencies]\nfips203 = \"0.4\"\naws-lc-rs = \"1\"\n"
-                .to_string(),
-        );
-        clean_pqc_files.insert(
-            "Cargo.lock".to_string(),
-            "[[package]]\nname = \"fips203\"\nversion = \"0.4.3\"\n\n[[package]]\nname = \"aws-lc-rs\"\nversion = \"1.12.0\"\n"
-                .to_string(),
-        );
-        clean_pqc_files.insert(
-            "src/main.rs".to_string(),
-            "fn main() { let _kx = rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768; }\n"
-                .to_string(),
-        );
+        clean_pqc_files.insert("Cargo.toml".into(), "[package]\nname = \"pqc\"\n[dependencies]\nfips203 = \"0.4\"\naws-lc-rs = \"1\"\n".into());
+        clean_pqc_files.insert("Cargo.lock".into(), "[[package]]\nname = \"fips203\"\nversion = \"0.4.3\"\n\n[[package]]\nname = \"aws-lc-rs\"\nversion = \"1.12.0\"\n".into());
+        clean_pqc_files.insert("src/main.rs".into(), "fn main() { let _kx = rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768; }\n".into());
         assert!(pass.check(&clean, &clean_pqc_files, &strict).is_ok());
     }
 

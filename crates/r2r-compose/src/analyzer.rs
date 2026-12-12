@@ -1,9 +1,12 @@
 use crate::boundary::{build_boundary_lock, verify_against_lock, BoundaryLock};
 use crate::ir::{
-    ComposeIr, ContractType, PartKind, PartSpec, ResolveAction, ShapeField, ShapeSpec, TakesCheck,
-    Transport,
+    normalize_dsl, ComposeIr, ContractType, PartKind, PartSpec, ResolveAction, ShapeField,
+    TakesCheck, Transport,
 };
-use crate::reader_shapes::{diag_at_line, extract_part_structure};
+use crate::reader_shapes::{
+    diag_at_line, extract_part_structure, verify_gives_matches, verify_primitive_takes,
+    verify_shape_satisfies,
+};
 use r2r_core::prism_util::{as_symbol_or_string, looks_like_nsh_source, normalize_nsh_when, parse_source, top_level_calls};
 use r2r_core::r2r_zero::EffectMask;
 use r2r_core::{CompileError, Effect};
@@ -28,6 +31,7 @@ pub struct PartAnalysis {
     pub source: Option<String>,
     pub detected_root: Option<String>,
     pub transport: Option<String>,
+    pub events_route: Option<String>,
     pub port: Option<u16>,
     pub operations: Vec<ExposedOp>,
     pub commands: Vec<String>,
@@ -54,7 +58,16 @@ pub struct AnalyzedLink {
     pub provider: String,
     pub over: Transport,
     pub operations: Vec<AnalyzedOp>,
+    pub provider_command: Vec<String>,
+    pub events_route: Option<String>,
     pub line: usize,
+}
+
+impl AnalyzedLink {
+    /// Crate-root direct capability module name (`<provider>_direct`) when `self.over == Transport::Direct`.
+    pub fn direct_module_name(&self) -> Option<String> {
+        (self.over == Transport::Direct).then(|| format!("{}_direct", self.provider))
+    }
 }
 
 /// Complete semantic analysis result for a ComposeIr.
@@ -64,11 +77,13 @@ pub struct AnalyzedCompose {
     pub links: Vec<AnalyzedLink>,
     pub entry_part: Option<String>,
     pub serve_parts: Vec<String>,
+    pub serve_aliases: BTreeMap<String, String>,
+    pub pack_order: Vec<String>,
     pub boundary_lock: BoundaryLock,
 }
 
 fn expected_roots(dsl: &str) -> Option<&'static [&'static str]> {
-    match dsl {
+    match normalize_dsl(dsl) {
         "mcp" => Some(&["mcp"]),
         "cli" => Some(&["cli"]),
         "ui" => Some(&["ui"]),
@@ -78,6 +93,7 @@ fn expected_roots(dsl: &str) -> Option<&'static [&'static str]> {
         "shader" => Some(&["shader"]),
         "video" => Some(&["video"]),
         "audio" => Some(&["midi", "audio", "dsp"]),
+        "slm" => Some(&["slm"]),
         "zero_core" => Some(&["core"]),
         _ => None,
     }
@@ -101,7 +117,7 @@ fn is_direct_provider(part: &PartSpec) -> bool {
         PartKind::Contract { .. } => true,
         PartKind::Program { .. } => false,
         PartKind::DomainFile { dsl, .. } => {
-            matches!(dsl.as_str(), "zero_core" | "temporal" | "shader" | "video" | "audio" | "cli" | "mcp")
+            matches!(normalize_dsl(dsl.as_str()), "zero_core" | "temporal" | "shader" | "video" | "audio" | "cli" | "mcp" | "slm")
         }
     }
 }
@@ -140,9 +156,20 @@ pub fn analyze(ir: &ComposeIr) -> Result<AnalyzedCompose, CompileError> {
         return Err(diag_at_line(&ir.path, ir.output.line, "E-COMPOSE-NO-SERVE", "output must declare serve or at least one command/entry part"));
     }
 
+    for (alias, target) in &ir.output.serve_aliases {
+        let clash = ir.parts.iter().any(|p| p.name == *alias && !p.optional && p.name != entry_part.as_deref().unwrap_or_default() && is_command_dsl(p.dsl()));
+        if clash {
+            return Err(diag_at_line(&ir.path, ir.output.line, "E-COMPOSE-CMD-CLASH", format!("serve alias '{alias}' for part '{target}' collides with a command part dispatched by name")));
+        }
+    }
+
     let connected_providers: HashSet<&str> = ir.output.connects.iter().flat_map(|c| c.providers.iter().map(String::as_str)).collect();
     for part in &ir.parts {
-        if is_server_dsl(part.dsl()) && !serve_set.contains(part.name.as_str()) && !connected_providers.contains(part.name.as_str()) {
+        if is_server_dsl(part.dsl())
+            && !serve_set.contains(part.name.as_str())
+            && !connected_providers.contains(part.name.as_str())
+            && entry_part.as_deref() != Some(part.name.as_str())
+        {
             return Err(diag_at_line(&ir.path, part.line, "E-COMPOSE-SERVER-NOT-SERVED", format!("server part '{}' is neither listed in serve nor connected as a provider", part.name)));
         }
     }
@@ -161,8 +188,10 @@ pub fn analyze(ir: &ComposeIr) -> Result<AnalyzedCompose, CompileError> {
         }
     }
 
+    let pack_order = crate::packs::validate_compose_packs(ir)?;
     let links = analyze_connections(ir, &parts)?;
     check_direct_cycles(ir, &links)?;
+    crate::laws::check(ir, &links, entry_part.as_deref())?;
 
     let boundary_lock = build_boundary_lock(ir, &links);
     if !ir.path.is_empty() {
@@ -189,6 +218,8 @@ pub fn analyze(ir: &ComposeIr) -> Result<AnalyzedCompose, CompileError> {
         links,
         entry_part,
         serve_parts: ir.output.serves.clone(),
+        serve_aliases: ir.output.serve_aliases.clone(),
+        pack_order,
         boundary_lock,
     })
 }
@@ -219,15 +250,23 @@ fn resolve_entry(ir: &ComposeIr, serve_set: &HashSet<&str>) -> Result<Option<Str
         if part.is_contract() {
             return Err(diag_at_line(&ir.path, ir.output.line, "E-COMPOSE-ENTRY-CONTRACT", format!("entry cannot be external contract part '{e}'")));
         }
+        if part.optional {
+            return Err(diag_at_line(&ir.path, ir.output.line, "E-COMPOSE-OPTIONAL-ENTRY", format!("optional part '{e}' cannot be the mandatory entry part")));
+        }
         if serve_set.contains(e.as_str()) {
             return Err(diag_at_line(&ir.path, ir.output.line, "E-COMPOSE-ENTRY-SERVED", format!("entry part '{e}' is also listed in serve")));
         }
-        if !is_command_dsl(part.dsl()) {
-            return Err(diag_at_line(&ir.path, ir.output.line, "E-COMPOSE-PART-NOT-COMMAND", format!("entry part '{e}' must be a cli, ui, or tui part")));
+        if !is_command_dsl(part.dsl()) && !is_server_dsl(part.dsl()) {
+            return Err(diag_at_line(&ir.path, ir.output.line, "E-COMPOSE-PART-NOT-COMMAND", format!("entry part '{e}' must be a cli, ui, or tui part, or a web/mcp server part")));
         }
         return Ok(Some(e.clone()));
     }
-    let cmds: Vec<&str> = ir.parts.iter().filter(|p| is_command_dsl(p.dsl()) && !serve_set.contains(p.name.as_str())).map(|p| p.name.as_str()).collect();
+    let cmds: Vec<&str> = ir
+        .parts
+        .iter()
+        .filter(|p| is_command_dsl(p.dsl()) && !p.optional && !serve_set.contains(p.name.as_str()))
+        .map(|p| p.name.as_str())
+        .collect();
     if cmds.len() > 1 {
         return Err(diag_at_line(&ir.path, ir.output.line, "E-COMPOSE-ENTRY-AMBIGUOUS", format!("multiple command parts ({}) declared without an explicit entry :part", cmds.join(", "))));
     }
@@ -240,10 +279,13 @@ fn analyze_part(ir: &ComposeIr, part: &PartSpec) -> Result<PartAnalysis, Compile
             let mut ops = Vec::with_capacity(operations.len());
             for op in operations {
                 let input = if let Some(ref shape_name) = op.takes_shape {
-                    let Some(shape) = ir.shapes.get(shape_name) else {
+                    if let Some(shape) = ir.shapes.get(shape_name) {
+                        shape.fields.clone()
+                    } else if let Some(ct) = ContractType::from_dsl(shape_name) {
+                        vec![ShapeField::new("req", ct).at_line(op.line)]
+                    } else {
                         return Err(diag_at_line(&ir.path, op.line, "E-COMPOSE-UNKNOWN-SHAPE", format!("operation '{}' references unknown shape '{shape_name}'", op.name)));
-                    };
-                    shape.fields.clone()
+                    }
                 } else {
                     op.input.clone()
                 };
@@ -259,6 +301,7 @@ fn analyze_part(ir: &ComposeIr, part: &PartSpec) -> Result<PartAnalysis, Compile
         }
         PartKind::Program { .. } => Ok(PartAnalysis { name: part.name.clone(), ..PartAnalysis::default() }),
         PartKind::DomainFile { file, resolved_path, dsl, crate_name } => {
+            let dsl = normalize_dsl(dsl);
             let Some(roots) = expected_roots(dsl) else {
                 return Err(diag_at_line(&ir.path, part.line, "E-COMPOSE-UNKNOWN-DSL", format!("unknown dsl ':{dsl}' for part '{}'", part.name)));
             };
@@ -267,7 +310,7 @@ fn analyze_part(ir: &ComposeIr, part: &PartSpec) -> Result<PartAnalysis, Compile
                 Err(_) if is_synthesized_mcp_cli(ir, part, file, dsl) => {
                     return Ok(PartAnalysis {
                         name: part.name.clone(),
-                        dsl: Some(dsl.clone()),
+                        dsl: Some(dsl.to_string()),
                         source: None,
                         detected_root: Some("cli".to_string()),
                         synthesized: true,
@@ -319,7 +362,7 @@ fn analyze_part(ir: &ComposeIr, part: &PartSpec) -> Result<PartAnalysis, Compile
                 });
             let mut info = PartAnalysis {
                 name: part.name.clone(),
-                dsl: Some(dsl.clone()),
+                dsl: Some(dsl.to_string()),
                 source: Some(src.clone()),
                 detected_root: detected,
                 synthesized: connects_mcp,
@@ -356,7 +399,7 @@ fn analyze_connections(
 
         for tc in &conn.takes {
             if let Some(ref s) = tc.takes {
-                if !ir.shapes.contains_key(s) {
+                if ContractType::from_dsl(s).is_none() && !ir.shapes.contains_key(s) {
                     return Err(diag_at_line(&ir.path, tc.line, "E-COMPOSE-UNKNOWN-SHAPE", format!("operation '{}' references unknown shape '{s}'", tc.op)));
                 }
             }
@@ -404,15 +447,15 @@ fn analyze_connections(
                 }
                 let pinfo = &parts[provider];
 
-                let ops = match conn.over {
+                let (ops, provider_command) = match conn.over {
                     Transport::Lsp => {
-                        if !ppart.is_program() {
+                        let PartKind::Program { command } = &ppart.kind else {
                             return Err(diag_at_line(&ir.path, conn.line, "E-COMPOSE-LSP-NOT-A-PROGRAM", format!("over: :lsp provider '{provider}' must be an external program part with command:")));
-                        }
+                        };
                         if !is_lsp_consumer_dsl(cpart.dsl()) {
                             return Err(diag_at_line(&ir.path, conn.line, "E-COMPOSE-CONSUMER-NO-LSP", format!("consumer '{consumer}' does not support LSP (requires ui or tui)")));
                         }
-                        Vec::new()
+                        (Vec::new(), command.clone())
                     }
                     Transport::Mcp => {
                         if !ppart.is_contract() && ppart.dsl() != Some("mcp") {
@@ -421,16 +464,16 @@ fn analyze_connections(
                         if !is_taking_dsl(cpart.dsl()) {
                             return Err(diag_at_line(&ir.path, conn.line, "E-COMPOSE-CONSUMER-TAKES-NOTHING", format!("consumer '{consumer}' cannot connect over :mcp")));
                         }
-                        validate_link_ops(ir, conn, provider, pinfo, &c_cmds, &mut consumer_exposed, consumer)?
+                        (validate_link_ops(ir, conn, provider, pinfo, &c_cmds, &mut consumer_exposed, consumer)?, Vec::new())
                     }
                     Transport::Direct => {
                         if !is_direct_provider(ppart) {
                             return Err(diag_at_line(&ir.path, conn.line, "E-COMPOSE-DIRECT-PROVIDER", format!("over: :direct provider '{provider}' must be an in-process part or contract (not an external program)")));
                         }
-                        validate_link_ops(ir, conn, provider, pinfo, &c_cmds, &mut consumer_exposed, consumer)?
+                        (validate_link_ops(ir, conn, provider, pinfo, &c_cmds, &mut consumer_exposed, consumer)?, Vec::new())
                     }
                 };
-                links.push(AnalyzedLink { consumer: consumer.clone(), provider: provider.clone(), over: conn.over, operations: ops, line: conn.line });
+                links.push(AnalyzedLink { consumer: consumer.clone(), provider: provider.clone(), over: conn.over, operations: ops, provider_command, events_route: if conn.over == Transport::Mcp { pinfo.events_route.clone() } else { None }, line: conn.line });
             }
         }
     }
@@ -474,7 +517,11 @@ fn validate_link_ops(
         if let Some(tc) = checks_by_op.get(effective.as_str()).or_else(|| checks_by_op.get(op.name.as_str())) {
             let shape_code = if conn.over == Transport::Direct { "E-CAP-SHAPE" } else { "E-COMPOSE-SHAPE-UNSATISFIED" };
             if let Some(ref sname) = tc.takes {
-                verify_shape_satisfies(&ir.path, tc.line, shape_code, &op.name, &ir.shapes[sname], &op.input)?;
+                if let Some(shape) = ir.shapes.get(sname) {
+                    verify_shape_satisfies(&ir.path, tc.line, shape_code, &op.name, shape, &op.input)?;
+                } else if let Some(prim_ty) = ContractType::from_dsl(sname) {
+                    verify_primitive_takes(&ir.path, tc.line, shape_code, &op.name, prim_ty, &op.input)?;
+                }
                 takes_shape = Some(sname.clone());
             }
             if let Some(ref gname) = tc.gives {
@@ -506,39 +553,6 @@ fn validate_link_ops(
     Ok(out)
 }
 
-fn verify_shape_satisfies(path: &str, line: usize, code: &str, op_name: &str, shape: &ShapeSpec, op_fields: &[ShapeField]) -> Result<(), CompileError> {
-    let shape_map: HashMap<&str, &ShapeField> = shape.fields.iter().map(|f| (f.name.as_str(), f)).collect();
-    let op_map: HashMap<&str, &ShapeField> = op_fields.iter().map(|f| (f.name.as_str(), f)).collect();
-    for of in op_fields {
-        match shape_map.get(of.name.as_str()) {
-            None if !of.optional => return Err(diag_at_line(path, line, code, format!("shape '{}' is missing required field '{}' for operation '{op_name}'", shape.name, of.name))),
-            Some(sf) if sf.optional && !of.optional => return Err(diag_at_line(path, line, code, format!("shape '{}' field '{}' is optional, but operation '{op_name}' requires it", shape.name, of.name))),
-            Some(sf) if sf.ty != of.ty => return Err(diag_at_line(path, line, code, format!("shape '{}' field '{}' has type '{}', expected '{}' for operation '{op_name}'", shape.name, of.name, sf.ty.as_dsl(), of.ty.as_dsl()))),
-            _ => {}
-        }
-    }
-    for sf in &shape.fields {
-        if let Some(of) = op_map.get(sf.name.as_str()) {
-            if sf.ty != of.ty {
-                return Err(diag_at_line(path, line, code, format!("shape '{}' field '{}' type mismatch for operation '{op_name}'", shape.name, sf.name)));
-            }
-        } else if !op_fields.is_empty() {
-            return Err(diag_at_line(path, line, code, format!("shape '{}' declares unexpected field '{}' not accepted by operation '{op_name}'", shape.name, sf.name)));
-        }
-    }
-    Ok(())
-}
-
-fn verify_gives_matches(path: &str, line: usize, op_name: &str, expected: &str, actual: Option<&str>) -> Result<(), CompileError> {
-    let Some(act) = actual else {
-        return Err(diag_at_line(path, line, "E-CAP-SHAPE", format!("operation '{op_name}' does not declare a return type matching gives: '{expected}'")));
-    };
-    let eq = act == expected || matches!((ContractType::from_dsl(act), ContractType::from_dsl(expected)), (Some(a), Some(b)) if a == b);
-    if !eq {
-        return Err(diag_at_line(path, line, "E-CAP-SHAPE", format!("operation '{op_name}' returns '{act}', which does not match gives: '{expected}'")));
-    }
-    Ok(())
-}
 
 fn check_direct_cycles(ir: &ComposeIr, links: &[AnalyzedLink]) -> Result<(), CompileError> {
     let (mut adj, mut nodes): (BTreeMap<&str, BTreeSet<&str>>, BTreeSet<&str>) = (BTreeMap::new(), BTreeSet::new());

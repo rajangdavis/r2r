@@ -142,10 +142,11 @@ fn build_sandbox_emits_multidigest_manifest_and_profiles_and_verify_enforces_int
     assert_eq!(code, 0, "verify --receipt failed: stderr={err}");
     assert!(receipt.contains("RECEIPT") || receipt.contains("r2r"), "receipt={receipt}");
 
-    // r2r verify <out_dir> --html (deterministic, zero <script, contains sha384:)
+    // r2r verify <out_dir> --html (deterministic, zero <script, ends cleanly with </html>, contains sha384:)
     let (code, html, err) = run_r2r(&["verify", out_s, "--html"]);
     assert_eq!(code, 0, "verify --html failed: stderr={err}");
-    assert!(html.contains("<!DOCTYPE html>"), "html={html}");
+    assert!(html.trim_start().starts_with("<!DOCTYPE html>"), "html={html}");
+    assert!(html.trim_end().ends_with("</html>"), "HTML receipt must end cleanly with </html>: {html}");
     assert!(
         !html.to_ascii_lowercase().contains("<script"),
         "HTML receipt must contain zero <script tags"
@@ -157,6 +158,15 @@ fn build_sandbox_emits_multidigest_manifest_and_profiles_and_verify_enforces_int
     assert_eq!(code, 0, "verify --kani failed: stderr={err}");
     assert!(kani_out.contains("[kani]"), "kani_out={kani_out}");
     assert!(kani_out.contains("#[cfg(kani)]"), "kani_out={kani_out}");
+
+    // r2r verify <file.rbst> --kani --html embeds .pcc-block inside HTML with zero trailing text
+    let (code, kani_html, err) = run_r2r(&["verify", calc_s, "--kani", "--html"]);
+    assert_eq!(code, 0, "verify --kani --html failed: stderr={err}");
+    assert!(kani_html.trim_start().starts_with("<!DOCTYPE html>"), "kani_html={kani_html}");
+    assert!(kani_html.trim_end().ends_with("</html>"), "trailing text after </html>: {kani_html}");
+    assert!(kani_html.contains("pcc-block"), "missing .pcc-block card: {kani_html}");
+    assert!(kani_html.contains("Kani Bounded Harnesses"), "missing Kani PCC block: {kani_html}");
+    assert!(!kani_html.to_ascii_lowercase().contains("<script"), "zero <script tags");
 
     // Tamper refusal: mutating an emitted file MUST make r2r verify fail non-zero!
     let main_rs = out_dir.join("src/main.rs");

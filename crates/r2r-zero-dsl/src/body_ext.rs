@@ -2,9 +2,16 @@ use crate::body::{
     body_err_code, extract_block_param_names, parse_i128_node, strip_outer_parens, Lowerer,
 };
 use crate::body_expr::ExprOut;
-use crate::ir::is_valid_rust_ident;
+use crate::ir::{is_valid_rust_ident, to_screaming_snake_case};
 use r2r_core::CompileError;
 use std::collections::BTreeMap;
+
+pub(crate) const BITFLAGS_BINARY_METHODS: &[&str] = &[
+    "contains",
+    "intersects",
+    "union",
+    "intersect",
+];
 
 pub(crate) const CAST_METHODS: &[(&str, &str, bool)] = &[
     ("to_u8", "u8", false),
@@ -89,6 +96,52 @@ impl<'a> Lowerer<'a> {
                 ))
             }
             _ => Err(self.err(&call.location(), format!("unsupported `Math.{name}` call in Zero-Core body"))),
+        }
+    }
+
+    pub(crate) fn lower_crypto_call(
+        &mut self,
+        call: &ruby_prism::CallNode<'_>,
+        name: &str,
+        args: &[ruby_prism::Node<'_>],
+        env: &BTreeMap<String, Option<String>>,
+    ) -> Result<ExprOut, CompileError> {
+        match (name, args.len()) {
+            ("ct_eq", 2) => {
+                self.uses_crypto = true;
+                let a = self.lower_expr(&args[0], env)?;
+                let b = self.lower_expr(&args[1], env)?;
+                Ok(ExprOut::plain(format!("__r2r_crypto::ct_eq(&{}, &{})", a.wrap(), b.wrap()), true))
+            }
+            ("sha256", 1) => {
+                self.uses_crypto = true;
+                let msg = self.lower_expr(&args[0], env)?;
+                Ok(ExprOut::plain(format!("__r2r_crypto::sha256(&{})", msg.wrap()), true))
+            }
+            ("hmac_sha256", 2) => {
+                self.uses_crypto = true;
+                let k = self.lower_expr(&args[0], env)?;
+                let msg = self.lower_expr(&args[1], env)?;
+                Ok(ExprOut::plain(format!("__r2r_crypto::hmac_sha256(&{}, &{})", k.wrap(), msg.wrap()), true))
+            }
+            _ => Err(self.err(&call.location(), format!("unsupported `Crypto.{name}` call in Zero-Core body"))),
+        }
+    }
+
+    pub(crate) fn lower_bitflags_const_path(
+        &self,
+        cp: &ruby_prism::ConstantPathNode<'_>,
+        bf_name: &str,
+        flag_raw: &str,
+    ) -> Option<Result<ExprOut, CompileError>> {
+        let bf = self.ctx.ir.bitflags.iter().find(|b| b.name == bf_name)?;
+        let upper = to_screaming_snake_case(flag_raw);
+        if matches!(upper.as_str(), "EMPTY" | "ALL")
+            || bf.flags.iter().any(|f| to_screaming_snake_case(&f.name) == upper)
+        {
+            Some(Ok(ExprOut::plain(format!("{bf_name}::{upper}"), true)))
+        } else {
+            Some(Err(self.err(&cp.location(), format!("unknown flag `{flag_raw}` on bitflags `{bf_name}`"))))
         }
     }
 

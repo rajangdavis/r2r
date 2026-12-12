@@ -19,6 +19,8 @@ pub enum LayerKind {
     Csrf,
     MethodOverride,
     CanonicalHost,
+    FetchMetadata,
+    FormatExtension,
 }
 
 impl LayerKind {
@@ -36,6 +38,8 @@ impl LayerKind {
         "csrf",
         "method_override",
         "canonical_host",
+        "fetch_metadata",
+        "format_extension",
     ];
 
     pub fn as_dsl(self) -> &'static str {
@@ -53,6 +57,8 @@ impl LayerKind {
             Self::Csrf => "csrf",
             Self::MethodOverride => "method_override",
             Self::CanonicalHost => "canonical_host",
+            Self::FetchMetadata => "fetch_metadata",
+            Self::FormatExtension => "format_extension",
         }
     }
 
@@ -71,6 +77,8 @@ impl LayerKind {
             "csrf" => Some(Self::Csrf),
             "method_override" => Some(Self::MethodOverride),
             "canonical_host" => Some(Self::CanonicalHost),
+            "fetch_metadata" => Some(Self::FetchMetadata),
+            "format_extension" => Some(Self::FormatExtension),
             _ => None,
         }
     }
@@ -89,7 +97,9 @@ impl LayerKind {
             | Self::RackDefaults
             | Self::Front
             | Self::MethodOverride
-            | Self::CanonicalHost => Vec::new(),
+            | Self::CanonicalHost
+            | Self::FetchMetadata
+            | Self::FormatExtension => Vec::new(),
         }
     }
 }

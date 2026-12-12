@@ -1,10 +1,14 @@
 pub mod emit;
+pub mod emit_modules;
+pub mod fragments;
 pub mod lang2;
 pub mod laws;
 pub mod lockfile;
 pub mod reader;
+pub mod reader_methods;
 pub mod reflect;
 pub mod schema;
+pub mod sql;
 
 pub use emit::files as emit_files;
 pub use lang2::build_reflection;
@@ -67,6 +71,9 @@ impl Domain for ClapDomain {
             let mut map = BTreeMap::new();
             map.insert("Cargo.toml".to_string(), emit::cargo_toml(&ir));
             map.insert("src/main.rs".to_string(), emit::main_rs(&ir));
+            if let Some(db_rs) = sql::emit_db_rs(&ir) {
+                map.insert("src/db.rs".to_string(), db_rs);
+            }
             map
         });
         if let Some(lock) = profiler.time("lockfile_pin", || lockfile::pin(&ir)) {

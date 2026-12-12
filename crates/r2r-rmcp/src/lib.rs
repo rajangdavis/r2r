@@ -1,5 +1,7 @@
 pub mod emit;
 pub mod ir;
+pub mod ir_auth;
+pub mod lower_ir;
 pub mod lockfile;
 pub mod reader;
 pub mod reflect;
@@ -8,6 +10,7 @@ pub mod schema;
 pub use emit::files as emit_files;
 pub use emit::part_files as emit_part_files;
 pub use ir::McpIr;
+pub use lower_ir::{lower_mcp_ir, lower_to_ir, LoweredToolMeta, McpLoweredIr};
 pub use reader::read;
 pub use reflect::build_reflection;
 

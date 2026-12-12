@@ -182,6 +182,9 @@ pub fn emit_crate(
     let mut dev_deps: BTreeMap<String, ParsedDep> = BTreeMap::new();
     let mut features: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut workspace_members: BTreeSet<String> = BTreeSet::new();
+    let mut part_dep_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut global_dep_keys: BTreeSet<String> = BTreeSet::new();
+    crate::check_pure_dsl_parts(ir, analyzed, provider)?;
 
     // Direct / MCP links may require serde/serde_json.
     let has_direct = analyzed.links.iter().any(|l| l.over == Transport::Direct);
@@ -189,6 +192,8 @@ pub fn emit_crate(
     if has_direct || has_mcp {
         merge_dep(&ir.path, ir.line, &mut deps, "serde", r#"{ version = "1", features = ["derive"] }"#)?;
         merge_dep(&ir.path, ir.line, &mut deps, "serde_json", r#""1""#)?;
+        global_dep_keys.insert("serde".to_string());
+        global_dep_keys.insert("serde_json".to_string());
     }
 
     // Compile MCP client modules first so deps and real/stub dispatch are known for synthesized CLIs.
@@ -238,7 +243,7 @@ pub fn emit_crate(
                 .iter()
                 .filter(|l| {
                     l.consumer == part.name
-                        && matches!(l.over, Transport::Mcp | Transport::Lsp)
+                        && matches!(l.over, Transport::Mcp | Transport::Lsp | Transport::Direct)
                 })
                 .cloned()
                 .collect();
@@ -253,6 +258,7 @@ pub fn emit_crate(
         for (k, v) in &art.dev_deps {
             merge_dep(&ir.path, part.line, &mut dev_deps, k, v)?;
         }
+        part_dep_keys.entry(part.name.clone()).or_default().extend(art.deps.keys().cloned());
         for (fname, targets) in &art.features {
             features.entry(fname.clone()).or_default().extend(targets.iter().cloned());
         }
@@ -282,7 +288,10 @@ pub fn emit_crate(
     // Add tokio if any part is async.
     if artifacts.values().any(|a| a.entry_async) {
         merge_dep(&ir.path, ir.line, &mut deps, "tokio", r#"{ version = "1", features = ["rt-multi-thread", "macros"] }"#)?;
+        global_dep_keys.insert("tokio".to_string());
     }
+
+    apply_optional_part_features(ir, &part_dep_keys, &global_dep_keys, &mut deps, &mut features);
 
     // Insert MCP clients (src/<provider>/client.rs), guarding against collisions with part extra_files.
     for (client_path, client_src) in mcp_clients {
@@ -305,7 +314,11 @@ pub fn emit_crate(
         }
     }
 
+    crate::packs::emit_pack_workspace_crates(ir, analyzed, &mut files, &mut workspace_members)?;
     files.insert("src/main.rs".to_string(), emit_main_rs(ir, analyzed, &artifacts));
+    if !ir.laws.is_empty() {
+        files.insert("src/compose_laws.rs".to_string(), crate::laws_emit::emit_tests(ir, analyzed));
+    }
     files.insert("Cargo.toml".to_string(), emit_cargo_toml(&ir.name, &deps, &dev_deps, &workspace_members, &features));
     files.insert("rust-toolchain.toml".to_string(), "[toolchain]\nchannel = \"stable\"\n".to_string());
     files.insert("boundary.lock".to_string(), render_boundary_lock(&analyzed.boundary_lock));
@@ -363,6 +376,58 @@ fn build_stub_artifact(ir: &ComposeIr, part_name: &str, part_dsl: Option<&str>, 
     PartArtifact::new(code)
 }
 
+fn apply_optional_part_features(
+    ir: &ComposeIr,
+    part_dep_keys: &BTreeMap<String, BTreeSet<String>>,
+    global_dep_keys: &BTreeSet<String>,
+    deps: &mut BTreeMap<String, ParsedDep>,
+    features: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    let optional_parts: Vec<&str> = ir
+        .parts
+        .iter()
+        .filter(|p| p.optional && matches!(p.kind, PartKind::DomainFile { .. }))
+        .map(|p| p.name.as_str())
+        .collect();
+    if optional_parts.is_empty() {
+        return;
+    }
+
+    let mut all_optional: BTreeMap<String, bool> = BTreeMap::new();
+    for (name, keys) in part_dep_keys {
+        let opt = ir.part(name).is_some_and(|p| p.optional);
+        for k in keys {
+            let entry = all_optional.entry(k.clone()).or_insert(true);
+            *entry = *entry && opt;
+        }
+    }
+    let optional_deps: BTreeSet<String> = all_optional
+        .into_iter()
+        .filter(|(k, opt)| *opt && !global_dep_keys.contains(k))
+        .map(|(k, _)| k)
+        .collect();
+
+    for part in optional_parts {
+        let feat = features.entry(part.to_string()).or_default();
+        if let Some(keys) = part_dep_keys.get(part) {
+            for k in keys {
+                if optional_deps.contains(k) {
+                    feat.insert(format!("dep:{k}"));
+                }
+            }
+        }
+        features
+            .entry("default".to_string())
+            .or_default()
+            .insert(part.to_string());
+    }
+
+    for dep in &optional_deps {
+        if let Some(spec) = deps.get_mut(dep) {
+            spec.optional = Some(true);
+        }
+    }
+}
 fn emit_cargo_toml(
     name: &str,
     deps: &BTreeMap<String, ParsedDep>,
@@ -404,12 +469,15 @@ fn emit_cargo_toml(
             let _ = writeln!(out, "{k} = [{}]", items.join(", "));
         }
     }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[lints.rust]");
+    let _ = writeln!(out, "unexpected_cfgs = {{ level = \"warn\", check-cfg = ['cfg(kani)'] }}");
     out
 }
 
 /// Build a domain-neutral ReflectionTable for universal InvariantSuite verification.
 pub fn build_reflection(ir: &ComposeIr, analyzed: &AnalyzedCompose) -> ReflectionTable {
-    let types = ir
+    let mut types: Vec<ReflectType> = ir
         .shapes
         .values()
         .map(|s| ReflectType {
@@ -431,6 +499,7 @@ pub fn build_reflection(ir: &ComposeIr, analyzed: &AnalyzedCompose) -> Reflectio
         })
         .collect();
 
+    crate::packs::append_pack_reflection(ir, &mut types);
     let mut entrypoints = Vec::new();
     for s in &analyzed.serve_parts {
         entrypoints.push(ReflectEntrypoint {
@@ -496,7 +565,7 @@ pub fn build_reflection(ir: &ComposeIr, analyzed: &AnalyzedCompose) -> Reflectio
         unit_name: ir.name.clone(),
         version: "0.1.0".to_string(),
         source: ir.path.clone(),
-        pure_dsl: true,
+        pure_dsl: ir.pure_dsl,
         fips_strict: false,
         pqc_strict: false,
         rust_items_count: 0,
@@ -505,7 +574,7 @@ pub fn build_reflection(ir: &ComposeIr, analyzed: &AnalyzedCompose) -> Reflectio
         helpers: Vec::new(),
         externs: Vec::new(),
         crates: Vec::new(),
-        laws: Vec::new(),
+        laws: crate::laws_emit::reflect(ir),
         resource_budget: None,
         schema_fp: String::new(),
     }

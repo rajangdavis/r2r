@@ -1,12 +1,14 @@
 use crate::schema::{ArgsStruct, CliIr};
 use r2r_core::diagnostic::{CompileError, Diagnostic, LineIndex};
-use r2r_core::prism_util::{as_symbol, loc_byte_range, node_token_span, DslCall};
+use r2r_core::prism_util::{as_symbol_or_string, loc_byte_range, node_token_span, DslCall};
 use r2r_core::reflect::{ConstraintSummary, Effect, ReflectField, ReflectType, ReflectionTable};
 use r2r_core::type_def_reader::{
-    parse_effects_value, parse_newtype_call, parse_resource_budget_call, parse_tagged_enum_call,
+    parse_effects_value, parse_module_node, parse_newtype_call, parse_resource_budget_call,
+    parse_struct_call_with_methods, parse_tagged_enum_call,
 };
 use r2r_core::type_defs::{
-    emit_newtype_rust, emit_tagged_enum_rust, EnumPayload, NewtypeSpec, TaggedEnumSpec,
+    emit_newtype_rust, emit_struct_rust, emit_tagged_enum_rust, EnumPayload, NewtypeSpec,
+    ParsedMethodDef, ParsedModuleDef, StructSpec, TaggedEnumSpec,
 };
 use r2r_core::types::{HelperType, Type};
 use r2r_core::{infer_transitive_effects, normalize_effects, ResourceBudget};
@@ -16,22 +18,28 @@ fn bad_err(path: &str, src: &str, s: usize, e: usize, code: &str, msg: impl Into
     Diagnostic::bad(path, src, s, e, code, msg, None, std::iter::empty::<&str>())
 }
 
-/// Collected Lang-2 declarations (`enum`, `newtype`, `budget`) during Pass 1 of CLI reading.
+/// Collected Lang-2 declarations (`enum`, `newtype`, `struct`, `budget`) during Pass 1 of CLI reading.
 #[derive(Debug, Default)]
 pub struct Lang2Decls {
     pub tagged_enums: Vec<TaggedEnumSpec>,
     pub newtypes: Vec<NewtypeSpec>,
+    pub structs: Vec<StructSpec>,
+    pub struct_methods: Vec<(String, Vec<ParsedMethodDef>)>,
+    pub parsed_modules: Vec<ParsedModuleDef>,
     pub resource_budget: Option<ResourceBudget>,
     enum_lines: BTreeMap<String, usize>,
     newtype_lines: BTreeMap<String, usize>,
+    struct_lines: BTreeMap<String, usize>,
+    module_lines: BTreeMap<String, usize>,
 }
 
 impl Lang2Decls {
-    /// Parses one `enum`, `newtype`, `budget`, or `resource_budget` declaration and checks duplicates.
+    /// Parses one `enum`, `newtype`, `struct`, `budget`, or `resource_budget` declaration and checks duplicates.
     pub fn read_decl(
         &mut self,
         path: &str,
         source: &str,
+        unit_idx: usize,
         index: &LineIndex,
         raw_call: &ruby_prism::CallNode<'_>,
         args_structs: &[ArgsStruct],
@@ -52,6 +60,15 @@ impl Lang2Decls {
                 self.newtype_lines.insert(spec.name.clone(), line);
                 self.newtypes.push(spec);
             }
+            "struct" => {
+                let (spec, methods) = parse_struct_call_with_methods(path, source, unit_idx, raw_call, |n| self.resolve_type(n))?;
+                self.check_unique(path, source, start, end, "struct", &spec.name, args_structs)?;
+                self.struct_lines.insert(spec.name.clone(), line);
+                if !methods.is_empty() {
+                    self.struct_methods.push((spec.name.clone(), methods));
+                }
+                self.structs.push(spec);
+            }
             "budget" | "resource_budget" => {
                 let budget = parse_resource_budget_call(path, source, raw_call)?;
                 if self.resource_budget.is_some() {
@@ -64,15 +81,66 @@ impl Lang2Decls {
         Ok(())
     }
 
+    /// Parses one `module Name ... end` declaration and checks name uniqueness against earlier declarations.
+    pub fn read_module(
+        &mut self,
+        path: &str,
+        source: &str,
+        unit_idx: usize,
+        _index: &LineIndex,
+        mod_node: &ruby_prism::ModuleNode<'_>,
+        args_structs: &[ArgsStruct],
+    ) -> Result<(), CompileError> {
+        let spec = parse_module_node(path, source, unit_idx, mod_node, &|n| self.resolve_type(n))?;
+        let (start, end) = loc_byte_range(source, &mod_node.location());
+        if let Some((prev_kind, prev_line)) = self.prior_decl_or_args(&spec.name, args_structs) {
+            return Err(bad_err(
+                path,
+                source,
+                start,
+                end,
+                "E-TYPEDEF",
+                format!(
+                    "module `{}` conflicts with {prev_kind} `{}` declared at line {prev_line}",
+                    spec.name, spec.name
+                ),
+            ));
+        }
+        self.module_lines.insert(spec.name.clone(), spec.line);
+        self.parsed_modules.push(spec);
+        Ok(())
+    }
+
+    fn prior_decl(&self, name: &str) -> Option<(&'static str, usize)> {
+        self.module_lines
+            .get(name)
+            .map(|l| ("module", *l))
+            .or_else(|| self.enum_lines.get(name).map(|l| ("enum", *l)))
+            .or_else(|| self.newtype_lines.get(name).map(|l| ("newtype", *l)))
+            .or_else(|| self.struct_lines.get(name).map(|l| ("struct", *l)))
+    }
+
+    fn prior_decl_or_args(
+        &self,
+        name: &str,
+        args_structs: &[ArgsStruct],
+    ) -> Option<(&'static str, usize)> {
+        self.prior_decl(name)
+            .or_else(|| args_structs.iter().find(|a| a.name == name).map(|a| ("args", a.line)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check_unique(
-        &self, path: &str, source: &str, start: usize, end: usize,
-        kind: &str, name: &str, args_structs: &[ArgsStruct],
+        &self,
+        path: &str,
+        source: &str,
+        start: usize,
+        end: usize,
+        kind: &str,
+        name: &str,
+        args_structs: &[ArgsStruct],
     ) -> Result<(), CompileError> {
-        let conflict = self.enum_lines.get(name).map(|l| ("enum", *l))
-            .or_else(|| self.newtype_lines.get(name).map(|l| ("newtype", *l)))
-            .or_else(|| args_structs.iter().find(|a| a.name == name).map(|a| ("args", a.line)));
-        if let Some((prev_kind, prev_line)) = conflict {
+        if let Some((prev_kind, prev_line)) = self.prior_decl_or_args(name, args_structs) {
             let msg = if prev_kind == kind {
                 format!("duplicate {kind} `{name}` (first declared at line {prev_line})")
             } else {
@@ -83,21 +151,44 @@ impl Lang2Decls {
         Ok(())
     }
 
-    /// Rejects any `args` struct whose name collides with an earlier `enum` or `newtype`.
+    /// Rejects any `args` struct whose name collides with an earlier `module`, `enum`, `newtype`, or `struct`.
     pub fn validate_against_args(
-        &self, path: &str, source: &str, index: &LineIndex, args_structs: &[ArgsStruct],
+        &self,
+        path: &str,
+        source: &str,
+        index: &LineIndex,
+        args_structs: &[ArgsStruct],
     ) -> Result<(), CompileError> {
         for a in args_structs {
-            if let Some((prev_kind, prev_line)) = self.enum_lines.get(&a.name).map(|l| ("enum", *l))
-                .or_else(|| self.newtype_lines.get(&a.name).map(|l| ("newtype", *l)))
-            {
+            if let Some((prev_kind, prev_line)) = self.prior_decl(&a.name) {
                 return Err(CompileError::from_diagnostic(Diagnostic::at(
-                    path, index.whole_line_span(source, a.line), "E-TYPEDEF",
-                    format!("args `{}` conflicts with {prev_kind} `{}` declared at line {prev_line}", a.name, a.name),
+                    path,
+                    index.whole_line_span(source, a.line),
+                    "E-TYPEDEF",
+                    format!(
+                        "args `{}` conflicts with {prev_kind} `{}` declared at line {prev_line}",
+                        a.name, a.name
+                    ),
                 )));
             }
         }
         Ok(())
+    }
+
+    /// `(StructName, method_name)` pairs for every declared struct method.
+    pub fn known_struct_methods(&self) -> BTreeSet<(String, String)> {
+        self.struct_methods
+            .iter()
+            .flat_map(|(name, defs)| defs.iter().map(move |d| (name.clone(), d.name.clone())))
+            .collect()
+    }
+
+    /// `(ModuleName, function_name)` pairs for every declared module function.
+    pub fn known_module_fns(&self) -> BTreeSet<(String, String)> {
+        self.parsed_modules
+            .iter()
+            .flat_map(|m| m.methods.iter().map(move |d| (m.name.clone(), d.name.clone())))
+            .collect()
     }
 
     pub fn tagged_enum_map(&self) -> BTreeMap<String, TaggedEnumSpec> {
@@ -108,6 +199,7 @@ impl Lang2Decls {
         self.newtypes.iter().map(|n| (n.name.clone(), n.clone())).collect()
     }
 
+    /// Resolves a declared type name, including `?`, `<Name>_list`, and struct forms.
     pub fn resolve_type(&self, raw: &str) -> Option<Type> {
         if let Some(base) = raw.strip_suffix('?') {
             return self.resolve_type(base).map(Type::opt);
@@ -115,8 +207,66 @@ impl Lang2Decls {
         if self.tagged_enums.iter().any(|e| e.name == raw) {
             return Some(Type::tagged_enum(raw));
         }
-        self.newtypes.iter().find(|n| n.name == raw).map(NewtypeSpec::ty)
+        if let Some(nt) = self.newtypes.iter().find(|n| n.name == raw) {
+            return Some(nt.ty());
+        }
+        if let Some(base) = raw.strip_suffix("_list") {
+            return self.resolve_struct(base).map(Type::list);
+        }
+        self.resolve_struct(raw)
     }
+
+    fn resolve_struct(&self, name: &str) -> Option<Type> {
+        self.structs
+            .iter()
+            .any(|s| s.name == name)
+            .then(|| Type::Struct(name.to_string()))
+    }
+}
+/// Direct children of a unit block split into DSL calls and Ruby `module` declarations.
+pub struct UnitChildren<'a> {
+    pub calls: Vec<(ruby_prism::CallNode<'a>, DslCall<'a>)>,
+    pub modules: Vec<ruby_prism::ModuleNode<'a>>,
+}
+
+/// Splits direct children of a unit block into DSL calls and Ruby `module` declarations.
+pub fn unit_children_with_raw<'a>(
+    block: &ruby_prism::BlockNode<'a>,
+    index: &LineIndex,
+    path: &str,
+    source: &str,
+) -> Result<UnitChildren<'a>, CompileError> {
+    let mut out = UnitChildren { calls: Vec::new(), modules: Vec::new() };
+    let Some(body) = block.body() else {
+        return Ok(out);
+    };
+    let Some(stmts) = body.as_statements_node() else {
+        let span = node_token_span(index, source, &body.location());
+        return Err(CompileError::from_diagnostic(Diagnostic::at(
+            path,
+            span,
+            "E-SYNTAX",
+            "expected a list of DSL calls inside block",
+        )));
+    };
+    for node in stmts.body().iter() {
+        if let Some(module) = node.as_module_node() {
+            out.modules.push(module);
+            continue;
+        }
+        let Some(call) = node.as_call_node() else {
+            let span = node_token_span(index, source, &node.location());
+            return Err(CompileError::from_diagnostic(Diagnostic::at(
+                path,
+                span,
+                "E-SYNTAX",
+                "expected a DSL call statement",
+            )));
+        };
+        let dsl = DslCall::from_call(&call, index, path, source)?;
+        out.calls.push((call, dsl));
+    }
+    Ok(out)
 }
 
 /// Extracts `(CallNode, DslCall)` pairs for direct children of `cli do ... end`.
@@ -140,13 +290,22 @@ pub fn cli_children_with_raw<'a>(
     Ok(out)
 }
 
-/// Parses a helper type symbol, accepting built-in helper types plus declared `enum`/`newtype` names.
+/// Parses a helper type, accepting built-in helpers, declared `enum`/`newtype`/`struct` names,
+/// and single-element array shorthands such as `[:RoiItem]` for lists.
 pub fn parse_helper_type(
     path: &str, source: &str, node: &ruby_prism::Node<'_>, allowed: &[&str], lang2: &Lang2Decls,
 ) -> Result<Type, CompileError> {
+    if let Some(arr) = node.as_array_node() {
+        let elems: Vec<ruby_prism::Node<'_>> = arr.elements().iter().collect();
+        let (start, end) = loc_byte_range(source, &node.location());
+        if elems.len() != 1 {
+            return Err(bad_err(path, source, start, end, "E-READER", "array type shorthand must have exactly one element type, e.g. `[:RoiItem]`"));
+        }
+        return Ok(Type::list(parse_helper_type(path, source, &elems[0], allowed, lang2)?));
+    }
     let (start, end) = loc_byte_range(source, &node.location());
-    let Some(s) = as_symbol(node) else {
-        return Err(bad_err(path, source, start, end, "E-READER", "expected a symbol"));
+    let Some(s) = as_symbol_or_string(node) else {
+        return Err(bad_err(path, source, start, end, "E-READER", "expected a symbol or string"));
     };
     if allowed.contains(&s.as_str()) {
         return Ok(HelperType::from_dsl(&s).expect("validated helper type"));
@@ -186,8 +345,8 @@ pub fn parse_optional_effects(
     }
 }
 
-/// Emits Rust `pub enum` and `#[repr(transparent)] pub struct` definitions when declared.
-/// Emits nothing when neither `tagged_enums` nor `newtypes` is present (preserving snapshots).
+/// Emits declared `enum`, `newtype`, and `struct` definitions.
+/// Emits nothing when no type declarations are present (preserving snapshots byte-for-byte).
 pub fn emit_type_defs(o: &mut Vec<String>, ir: &CliIr) {
     for en in &ir.tagged_enums {
         o.push(emit_tagged_enum_rust(en));
@@ -197,17 +356,24 @@ pub fn emit_type_defs(o: &mut Vec<String>, ir: &CliIr) {
         o.push(emit_newtype_rust(nt));
         o.push(String::new());
     }
+    for st in &ir.structs {
+        o.push(emit_struct_rust(st));
+        o.push(String::new());
+    }
 }
 
 /// Builds a [`ReflectionTable`] from [`CliIr`] with Lang-2 enums, newtypes, effects, and budget.
 pub fn build_reflection(ir: &CliIr) -> ReflectionTable {
     let mut table = crate::reflect::build_reflection(ir);
+    let has_inferred = ir.commands.iter().any(|c| !c.body.inferred_effects.is_pure())
+        || ir.helpers.iter().any(|h| !h.body.inferred_effects.is_pure());
     let has_lang2 = !ir.tagged_enums.is_empty()
         || !ir.newtypes.is_empty()
         || ir.resource_budget.is_some()
         || ir.commands.iter().any(|c| c.declared_effects.is_some())
         || ir.helpers.iter().any(|h| h.declared_effects.is_some())
-        || ir.externs.iter().any(|e| e.declared_effects.is_some());
+        || ir.externs.iter().any(|e| e.declared_effects.is_some())
+        || has_inferred;
     if !has_lang2 {
         return table;
     }
@@ -218,7 +384,7 @@ pub fn build_reflection(ir: &CliIr) -> ReflectionTable {
     for (rh, h) in table.helpers.iter_mut().zip(&ir.helpers) {
         rh.declared_effects = h.declared_effects.clone();
     }
-    if ir.externs.iter().any(|e| e.declared_effects.is_some()) {
+    if has_inferred || ir.externs.iter().any(|e| e.declared_effects.is_some()) {
         recompute_effects_with_extern_decls(ir, &mut table);
     }
     table.resource_budget = ir.resource_budget.clone();
@@ -288,6 +454,7 @@ fn recompute_effects_with_extern_decls(ir: &CliIr, table: &mut ReflectionTable) 
     let mut call_graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for h in &ir.helpers {
         let mut effs = Vec::new();
+        if !h.body.inferred_effects.is_pure() { effs.extend(r2r_core::mask_to_effects(h.body.inferred_effects)); }
         if h.body.fallible { effs.push(Effect::Fallible); }
         if h.body.uses_async { effs.push(Effect::Async); }
         for ext in &h.body.used_externs {
@@ -302,6 +469,7 @@ fn recompute_effects_with_extern_decls(ir: &CliIr, table: &mut ReflectionTable) 
     }
     for (ep, c) in table.entrypoints.iter_mut().zip(&ir.commands) {
         let mut effs = Vec::new();
+        if !c.body.inferred_effects.is_pure() { effs.extend(r2r_core::mask_to_effects(c.body.inferred_effects)); }
         if c.body.fallible { effs.push(Effect::Fallible); }
         if c.body.uses_async { effs.push(Effect::Async); }
         for ext in &c.body.used_externs {

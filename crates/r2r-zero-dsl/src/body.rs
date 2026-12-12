@@ -3,6 +3,8 @@ use r2r_core::prism_util::node_span;
 use r2r_core::{CompileError, Diagnostic, LineIndex};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) use r2r_core::emit_util::strip_outer_parens;
+
 pub(crate) const BINARY_OPS: &[&str] = &[
     "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>",
 ];
@@ -142,14 +144,14 @@ pub fn lower_block(
     ctx: &ZeroBodyCtx<'_>,
     block: &ruby_prism::BlockNode<'_>,
 ) -> Result<String, CompileError> {
-    lower_block_ex(ctx, block).map(|(code, _)| code)
+    lower_block_ex(ctx, block).map(|(code, _, _)| code)
 }
 
-/// Lower a Ruby Prism `BlockNode`, returning `(rust_code, uses_math)`.
+/// Lower a Ruby Prism `BlockNode`, returning `(rust_code, uses_math, uses_crypto)`.
 pub(crate) fn lower_block_ex(
     ctx: &ZeroBodyCtx<'_>,
     block: &ruby_prism::BlockNode<'_>,
-) -> Result<(String, bool), CompileError> {
+) -> Result<(String, bool, bool), CompileError> {
     let Some(body) = block.body() else {
         return Err(body_err(ctx.path, ctx.source, ctx.index, &block.location(), "empty body block"));
     };
@@ -179,9 +181,10 @@ pub(crate) fn lower_block_ex(
         mutated,
         declared_locals: BTreeSet::new(),
         uses_math: false,
+        uses_crypto: false,
     };
     let code = lowerer.lower_stmts_value(&stmts, &mut env)?;
-    Ok((code, lowerer.uses_math))
+    Ok((code, lowerer.uses_math, lowerer.uses_crypto))
 }
 
 fn scan_mutated_stmts(
@@ -272,6 +275,25 @@ fn scan_mutated_node(
             }
         }
     }
+    if let Some(case_node) = node.as_case_node() {
+        if let Some(pred) = case_node.predicate() {
+            scan_mutated_node(&pred, step_names, seen_locals, mutated);
+        }
+        let saved = seen_locals.clone();
+        for cond in case_node.conditions().iter() {
+            let Some(when_node) = cond.as_when_node() else { continue };
+            let mut arm_seen = saved.clone();
+            if let Some(s) = when_node.statements() {
+                scan_mutated_stmts(&s, step_names, &mut arm_seen, mutated);
+            }
+        }
+        if let Some(ec) = case_node.else_clause() {
+            let mut else_seen = saved;
+            if let Some(s) = ec.statements() {
+                scan_mutated_stmts(&s, step_names, &mut else_seen, mutated);
+            }
+        }
+    }
 }
 
 pub(crate) struct Lowerer<'a> {
@@ -279,6 +301,7 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) mutated: BTreeSet<String>,
     pub(crate) declared_locals: BTreeSet<String>,
     pub(crate) uses_math: bool,
+    pub(crate) uses_crypto: bool,
 }
 
 impl<'a> Lowerer<'a> {
@@ -515,29 +538,3 @@ pub(crate) fn body_err_code(
     CompileError::from_diagnostic(Diagnostic::at(path, span, code, msg))
 }
 
-pub(crate) fn strip_outer_parens(s: &str) -> &str {
-    let mut cur = s.trim();
-    while cur.starts_with('(') && cur.ends_with(')') {
-        let mut depth = 0usize;
-        let mut matches_end = true;
-        for (idx, ch) in cur.char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 && idx + 1 < cur.len() {
-                        matches_end = false;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if matches_end && depth == 0 {
-            cur = cur[1..cur.len() - 1].trim();
-        } else {
-            break;
-        }
-    }
-    cur
-}

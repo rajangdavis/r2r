@@ -1,4 +1,5 @@
 use crate::emit::handlers::params_is_checked;
+use crate::emit::otel::{emit_resource_otel_close, emit_resource_otel_open};
 use crate::ir::{McpIr, ResourceSpec};
 use crate::reader::body_ext::to_snake_case;
 use r2r_core::body::rust_string_literal;
@@ -285,7 +286,11 @@ pub fn emit_resource_handler_methods(
         out.push_str("            ],\n            ..Default::default()\n        })\n    }\n");
     }
 
-    out.push_str("\n    async fn read_resource(&self, request: ReadResourceRequestParams, _context: RequestContext<RoleServer>) -> Result<ReadResourceResponse, rmcp::ErrorData> {\n");
+    let ctx_arg = if ir.has_telemetry() { "context" } else { "_context" };
+    let _ = writeln!(out, "\n    async fn read_resource(&self, request: ReadResourceRequestParams, {ctx_arg}: RequestContext<RoleServer>) -> Result<ReadResourceResponse, rmcp::ErrorData> {{");
+    if ir.has_telemetry() {
+        emit_resource_otel_open(out);
+    }
     for (res, ct) in templates {
         let Some(ref pname) = res.params else {
             continue;
@@ -347,5 +352,9 @@ pub fn emit_resource_handler_methods(
         out.push_str("                Ok(contents) => Ok(ReadResourceResult::new(contents).into()),\n");
         out.push_str("                Err(e) => Err(rmcp::ErrorData::internal_error(e, None)),\n            },\n");
     }
-    out.push_str("            _ => Err(rmcp::ErrorData::resource_not_found(format!(\"unknown resource {}\", request.uri), Some(rmcp::serde_json::json!({ \"uri\": request.uri })))),\n        }\n    }\n");
+    out.push_str("            _ => Err(rmcp::ErrorData::resource_not_found(format!(\"unknown resource {}\", request.uri), Some(rmcp::serde_json::json!({ \"uri\": request.uri })))),\n        }\n");
+    if ir.has_telemetry() {
+        emit_resource_otel_close(out);
+    }
+    out.push_str("    }\n");
 }

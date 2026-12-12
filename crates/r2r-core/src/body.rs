@@ -1,15 +1,33 @@
 mod calls;
 mod collections;
 mod control;
+mod hash_ops;
 mod iter_emit;
 mod iter_pipeline;
 mod match_expr;
 mod match_patterns;
 mod match_sum;
 mod methods;
+mod narrow;
+#[cfg(test)]
+mod niceties_tests;
 mod result_enum;
+mod ruby_ergonomics;
+mod ruby_niceties;
+mod stdlib;
+mod stdlib_proc_json;
+mod stdlib_json_runtime;
+mod stdlib_runtime;
+mod stdlib_sqlite;
+mod struct_ops;
 mod stmts_expr;
 mod types;
+pub mod infer;
+pub mod struct_methods;
+
+pub use stdlib_runtime::emit_stdlib_runtime;
+pub use narrow::{extract_nil_check, unwrap_parens};
+pub use ruby_ergonomics::rust_string_literal;
 
 use crate::diagnostic::{CompileError, Diagnostic, LineIndex};
 use crate::domain::{BodyExtension, NoopExtension};
@@ -20,6 +38,8 @@ use crate::types::Type;
 use methods::format_block_parts;
 use std::collections::{BTreeMap, BTreeSet};
 pub(crate) use types::default_int_lit;
+use infer::InferredCallSite;
+use struct_methods::{MethodCompileCtx, MethodCompileState};
 
 /// Keyword parameter specification for a helper function.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,57 +131,33 @@ pub struct BodyConfig<'a, E: BodyExtension = NoopExtension> {
     pub structs: BTreeMap<String, Vec<(String, Type)>>,
     pub tagged_enums: BTreeMap<String, TaggedEnumSpec>,
     pub newtypes: BTreeMap<String, NewtypeSpec>,
+    pub embedded_files: BTreeMap<String, String>,
+    pub wrap_return_ok: bool,
     pub extension: &'a E,
+    pub method_ctx: MethodCompileCtx,
 }
 
 impl<'a, E: BodyExtension> BodyConfig<'a, E> {
     pub fn new(path: &'a str, source: &'a str, extension: &'a E) -> Self {
         Self {
-            path,
-            source,
-            params: Vec::new(),
-            expected_return: None,
-            helpers: BTreeMap::new(),
-            externs: BTreeMap::new(),
-            structs: BTreeMap::new(),
-            tagged_enums: BTreeMap::new(),
-            newtypes: BTreeMap::new(),
-            extension,
+            path, source, params: Vec::new(), expected_return: None,
+            helpers: BTreeMap::new(), externs: BTreeMap::new(), structs: BTreeMap::new(),
+            tagged_enums: BTreeMap::new(), newtypes: BTreeMap::new(),
+            embedded_files: BTreeMap::new(), wrap_return_ok: false, extension,
+            method_ctx: MethodCompileCtx::default(),
         }
     }
 
-    pub fn with_params(mut self, params: Vec<(String, Type)>) -> Self {
-        self.params = params;
-        self
-    }
-
-    pub fn with_expected_return(mut self, ty: Type) -> Self {
-        self.expected_return = Some(ty);
-        self
-    }
-
-    pub fn with_helpers(mut self, helpers: BTreeMap<String, HelperSig>) -> Self {
-        self.helpers = helpers;
-        self
-    }
-
-    pub fn with_externs(mut self, externs: BTreeMap<String, ExternSig>) -> Self {
-        self.externs = externs;
-        self
-    }
-
-    pub fn with_structs(mut self, structs: BTreeMap<String, Vec<(String, Type)>>) -> Self {
-        self.structs = structs;
-        self
-    }
-    pub fn with_tagged_enums(mut self, tagged_enums: BTreeMap<String, TaggedEnumSpec>) -> Self {
-        self.tagged_enums = tagged_enums;
-        self
-    }
-    pub fn with_newtypes(mut self, newtypes: BTreeMap<String, NewtypeSpec>) -> Self {
-        self.newtypes = newtypes;
-        self
-    }
+    pub fn with_params(mut self, params: Vec<(String, Type)>) -> Self { self.params = params; self }
+    pub fn with_expected_return(mut self, ty: Type) -> Self { self.expected_return = Some(ty); self }
+    pub fn with_helpers(mut self, helpers: BTreeMap<String, HelperSig>) -> Self { self.helpers = helpers; self }
+    pub fn with_externs(mut self, externs: BTreeMap<String, ExternSig>) -> Self { self.externs = externs; self }
+    pub fn with_structs(mut self, structs: BTreeMap<String, Vec<(String, Type)>>) -> Self { self.structs = structs; self }
+    pub fn with_tagged_enums(mut self, tagged_enums: BTreeMap<String, TaggedEnumSpec>) -> Self { self.tagged_enums = tagged_enums; self }
+    pub fn with_newtypes(mut self, newtypes: BTreeMap<String, NewtypeSpec>) -> Self { self.newtypes = newtypes; self }
+    pub fn with_embedded_files(mut self, embedded_files: BTreeMap<String, String>) -> Self { self.embedded_files = embedded_files; self }
+    pub fn with_wrap_return_ok(mut self, wrap: bool) -> Self { self.wrap_return_ok = wrap; self }
+    pub fn with_method_ctx(mut self, ctx: MethodCompileCtx) -> Self { self.method_ctx = ctx; self }
 }
 
 /// Result of lowering a Ruby* body into a Rust expression/block.
@@ -178,6 +174,14 @@ pub struct LoweredBody {
     pub used_helpers: BTreeSet<String>,
     pub used_externs: BTreeSet<String>,
     pub unused_locals: BTreeSet<String>,
+    pub inferred_effects: r2r_zero::EffectMask,
+    pub stdlib_runtime: BTreeSet<String>,
+    pub uses_sqlite_runtime: bool,
+    pub used_modules: BTreeSet<(String, String)>,
+    pub used_struct_methods: BTreeSet<(String, String)>,
+    pub self_mutated: bool,
+    pub mutated_params: BTreeSet<String>,
+    pub inferred_calls: Vec<InferredCallSite>,
 }
 
 /// Largest integer magnitude exactly representable in IEEE-754 `f64` (`2^53`).
@@ -269,29 +273,16 @@ pub struct BodyCompiler<'a, E: BodyExtension = NoopExtension> {
     pub(crate) used_externs: BTreeSet<String>,
     pub(crate) declared_locals: BTreeSet<String>,
     pub(crate) read_vars: BTreeSet<String>,
+    pub(crate) inferred_effects: r2r_zero::EffectMask,
+    pub(crate) stdlib_runtime: BTreeSet<String>,
+    pub(crate) uses_sqlite_runtime: bool,
     /// Monotonic counter incremented whenever lowering emits `?`, `return`, `raise`, or `.await`.
     /// Used by iterator/Option combinators to detect blocks that cannot live inside a Rust sync closure.
     pub(crate) escape_count: usize,
-}
-
-/// Escape an arbitrary UTF-8 string into a Rust string literal (including quotes).
-pub fn rust_string_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    pub(crate) mut_locals: BTreeSet<String>,
+    pub(crate) loop_depth: usize,
+    pub(crate) nav_counter: usize,
+    pub(crate) method_state: MethodCompileState,
 }
 
 impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
@@ -310,8 +301,21 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             used_externs: BTreeSet::new(),
             declared_locals: BTreeSet::new(),
             read_vars: BTreeSet::new(),
+            inferred_effects: r2r_zero::EffectMask::EMPTY,
+            stdlib_runtime: BTreeSet::new(),
+            uses_sqlite_runtime: false,
             escape_count: 0,
+            mut_locals: BTreeSet::new(),
+            loop_depth: 0,
+            nav_counter: 0,
+            method_state: MethodCompileState::default(),
         }
+    }
+    pub(crate) fn mark_effect(&mut self, mask: r2r_zero::EffectMask) {
+        self.inferred_effects = self.inferred_effects.union(mask);
+    }
+    pub(crate) fn require_runtime(&mut self, tag: &str) {
+        self.stdlib_runtime.insert(tag.to_string());
     }
 
     /// Parse `config.source` as Ruby statements and compile them into Rust.
@@ -353,6 +357,10 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         stmts: &ruby_prism::StatementsNode<'a>,
         env: &mut BTreeMap<String, Type>,
     ) -> Result<LoweredBody, CompileError> {
+        let params: BTreeSet<String> = env.keys().cloned().collect();
+        let recv_mutating = self.config.method_ctx.receiver_mutating();
+        let arg_mutating = self.config.method_ctx.mutating_arg_positions();
+        self.mut_locals = ruby_ergonomics::scan_mut_locals_with_methods(stmts, &params, &recv_mutating, &arg_mutating);
         let expected = self.config.expected_return.clone();
         let (lets, mut tail) = self.lower_stmts_in_scope(stmts, env, expected.as_ref())?;
         if tail.is_never {
@@ -371,19 +379,24 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             .difference(&self.read_vars)
             .cloned()
             .collect();
-        let code = format_block_parts(&lets, &tail.code);
+        let mut inferred_effects = self.inferred_effects;
+        if self.fallible { inferred_effects = inferred_effects.union(r2r_zero::EffectMask::FALLIBLE); }
+        if self.uses_async { inferred_effects = inferred_effects.union(r2r_zero::EffectMask::ASYNC); }
+        let raw_code = format_block_parts(&lets, &tail.code);
+        let code = if self.fallible || self.config.wrap_return_ok { raw_code.replace("__R2R_RET_OPEN__", "Ok(").replace("__R2R_RET_CLOSE__", ")") } else { raw_code.replace("__R2R_RET_OPEN__", "").replace("__R2R_RET_CLOSE__", "") };
         Ok(LoweredBody {
-            code,
-            ty: tail.ty,
-            checked_ops: self.checked_ops.clone(),
-            fallible: self.fallible,
-            uses_async: self.uses_async,
-            async_reason: self.async_reason.clone(),
-            uses_context: self.uses_context,
-            regexes: self.regexes.clone(),
-            used_helpers: self.used_helpers.clone(),
-            used_externs: self.used_externs.clone(),
-            unused_locals,
+            code, ty: tail.ty, checked_ops: self.checked_ops.clone(),
+            fallible: self.fallible, uses_async: self.uses_async,
+            async_reason: self.async_reason.clone(), uses_context: self.uses_context,
+            regexes: self.regexes.clone(), used_helpers: self.used_helpers.clone(),
+            used_externs: self.used_externs.clone(), unused_locals,
+            inferred_effects, stdlib_runtime: self.stdlib_runtime.clone(),
+            uses_sqlite_runtime: self.uses_sqlite_runtime,
+            used_modules: self.method_state.used_modules.clone(),
+            used_struct_methods: self.method_state.used_struct_methods.clone(),
+            self_mutated: self.method_state.self_mutated,
+            mutated_params: self.method_state.mutated_params.clone(),
+            inferred_calls: self.method_state.inferred_calls.clone(),
         })
     }
 

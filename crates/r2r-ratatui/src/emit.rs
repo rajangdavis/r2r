@@ -120,19 +120,27 @@ use ratatui_core::layout::{Alignment, Constraint, Direction, Layout, Rect};
 #[allow(unused_imports)]
 use ratatui_core::style::{Color, Modifier, Style};
 #[allow(unused_imports)]
+use ratatui_core::symbols::Marker;
+#[allow(unused_imports)]
 use ratatui_core::text::Line;
 #[allow(unused_imports)]
 use ratatui_core::widgets::{StatefulWidget, Widget};
 #[allow(unused_imports)]
+use ratatui_widgets::barchart::{Bar, BarChart, BarGroup};
+#[allow(unused_imports)]
 use ratatui_widgets::block::{Block, Padding};
 #[allow(unused_imports)]
 use ratatui_widgets::borders::{BorderType, Borders};
+#[allow(unused_imports)]
+use ratatui_widgets::canvas::{Canvas, Line as CanvasLine, Points as CanvasPoints};
 #[allow(unused_imports)]
 use ratatui_widgets::clear::Clear;
 #[allow(unused_imports)]
 use ratatui_widgets::list::{List, ListItem, ListState};
 #[allow(unused_imports)]
 use ratatui_widgets::paragraph::{Paragraph, Wrap};
+#[allow(unused_imports)]
+use ratatui_widgets::sparkline::Sparkline;
 #[allow(unused_imports)]
 use ratatui_widgets::table::{Cell, Row, Table, TableState};
 #[allow(unused_imports)]
@@ -514,10 +522,14 @@ pub(crate) fn state_rs(ir: &TuiIr) -> String {
     lines.push("        self.settle();".to_string());
     lines.push("    }".to_string());
 
-    let eff_methods = crate::emit_composed::state_effects_methods_rs(ir);
-    if !eff_methods.is_empty() {
-        lines.push(String::new());
-        lines.push(eff_methods);
+    for methods in [
+        crate::emit_composed::state_effects_methods_rs(ir),
+        crate::emit_composed::state_stream_events_rs(ir),
+    ] {
+        if !methods.is_empty() {
+            lines.push(String::new());
+            lines.push(methods);
+        }
     }
 
     lines.push(String::new());
@@ -985,8 +997,10 @@ pub fn run_from(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {{
         out.push_str("\n\n");
         out.push_str(crossterm_prelude_rs());
         out.push_str("\n\n");
+        let sse_client_mods = crate::emit_composed::sse_client_mods(ir, composed);
         out.push_str(&crate::emit_composed::run_terminal_rs(
             composed && !ir.used_effects.is_empty(),
+            &sse_client_mods,
         ));
     }
     out

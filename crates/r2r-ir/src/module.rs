@@ -21,11 +21,26 @@ pub struct IrConst {
     pub value: IrLit,
 }
 
-/// Typed function or law parameter.
+fn default_law_cases() -> u32 { 64 }
+
+/// Typed function or law parameter, with optional inclusive integer bounds.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IrParam {
     pub name: String,
     pub ty: IrType,
+    #[serde(default)]
+    pub min: Option<i128>,
+    #[serde(default)]
+    pub max: Option<i128>,
+}
+
+impl IrParam {
+    pub fn new(name: impl Into<String>, ty: IrType) -> Self {
+        Self { name: name.into(), ty, min: None, max: None }
+    }
+    pub fn bounded(name: impl Into<String>, ty: IrType, min: Option<i128>, max: Option<i128>) -> Self {
+        Self { name: name.into(), ty, min, max }
+    }
 }
 
 /// Typed, effect-annotated module function.
@@ -39,13 +54,25 @@ pub struct IrFn {
     pub effects: EffectMask,
     pub body: Vec<IrStmt>,
     pub doc: Option<String>,
+    #[serde(default)]
+    pub mut_self_state: Option<String>,
 }
 
-/// Named state container declaration.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Named state container declaration with optional field defaults and invariant fn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IrState {
     pub name: String,
     pub fields: Vec<IrField>,
+    #[serde(default)]
+    pub field_defaults: Vec<(String, IrExpr)>,
+    #[serde(default)]
+    pub invariant_fn: Option<String>,
+}
+
+impl IrState {
+    pub fn new(name: impl Into<String>, fields: Vec<IrField>) -> Self {
+        Self { name: name.into(), fields, field_defaults: Vec::new(), invariant_fn: None }
+    }
 }
 
 /// Deterministic behavioral law verified across execution tiers.
@@ -55,6 +82,8 @@ pub struct IrLaw {
     pub params: Vec<IrParam>,
     pub body: Vec<IrStmt>,
     pub doc: Option<String>,
+    #[serde(default = "default_law_cases")]
+    pub cases: u32,
 }
 
 /// Complete narrow-waist IR module.
@@ -192,15 +221,7 @@ fn check_unique_names(module: &IrModule, errors: &mut Vec<IrError>) {
                 format!("duplicate type declaration `{}`", nt.name),
             ));
         }
-        if let (Some(min), Some(max)) = (nt.min, nt.max) {
-            if min > max {
-                errors.push(IrError::new(
-                    ERR_NEWTYPE_BOUNDS,
-                    format!("newtype `{}`", nt.name),
-                    format!("newtype `{}` has min ({}) > max ({})", nt.name, min, max),
-                ));
-            }
-        }
+        validate_newtype_bounds(nt, errors);
     }
     for st in &module.structs {
         if !type_names.insert(st.name.as_str()) {
@@ -253,10 +274,43 @@ fn check_unique_names(module: &IrModule, errors: &mut Vec<IrError>) {
     }
 }
 
+fn validate_newtype_bounds(nt: &IrNewtype, errors: &mut Vec<IrError>) {
+    if nt.min.is_none() && nt.max.is_none() { return; }
+    let loc = format!("newtype `{}`", nt.name);
+    let (Some(ty_min), Some(ty_max)) = (nt.inner.min_i128(), nt.inner.max_i128()) else {
+        errors.push(IrError::new(ERR_NEWTYPE_BOUNDS, loc, format!("newtype `{}` sets bounds on non-integer type `{}`", nt.name, nt.inner.canonical_tag())));
+        return;
+    };
+    if let Some(min) = nt.min {
+        if nt.inner.is_unsigned() && min < 0 {
+            errors.push(IrError::new(ERR_NEWTYPE_BOUNDS, loc.clone(), format!("newtype `{}` has negative min ({min}) on unsigned type `{}`", nt.name, nt.inner.canonical_tag())));
+        } else if i128::from(min) < ty_min || i128::from(min) > ty_max {
+            errors.push(IrError::new(ERR_NEWTYPE_BOUNDS, loc.clone(), format!("newtype `{}` min ({min}) out of range for `{}`", nt.name, nt.inner.canonical_tag())));
+        }
+    }
+    if let Some(max) = nt.max {
+        if nt.inner.is_unsigned() && max < 0 {
+            errors.push(IrError::new(ERR_NEWTYPE_BOUNDS, loc.clone(), format!("newtype `{}` has negative max ({max}) on unsigned type `{}`", nt.name, nt.inner.canonical_tag())));
+        } else if i128::from(max) < ty_min || i128::from(max) > ty_max {
+            errors.push(IrError::new(ERR_NEWTYPE_BOUNDS, loc.clone(), format!("newtype `{}` max ({max}) out of range for `{}`", nt.name, nt.inner.canonical_tag())));
+        }
+    }
+    if let (Some(min), Some(max)) = (nt.min, nt.max) {
+        if min > max {
+            errors.push(IrError::new(ERR_NEWTYPE_BOUNDS, loc, format!("newtype `{}` has min ({min}) > max ({max})", nt.name)));
+        }
+    }
+}
+
 fn walk_stmts(stmts: &[IrStmt], ctx: &mut WalkCtx<'_>) {
     for stmt in stmts {
         match stmt {
-            IrStmt::Let { value, .. } | IrStmt::Assign { value, .. } | IrStmt::Expr(value) => {
+            IrStmt::Let { value, .. }
+            | IrStmt::Assign { value, .. }
+            | IrStmt::AssignField { value, .. }
+            | IrStmt::Expr(value) => walk_expr(value, ctx),
+            IrStmt::AssignIndex { index, value, .. } => {
+                walk_expr(index, ctx);
                 walk_expr(value, ctx);
             }
             IrStmt::If {
@@ -321,9 +375,28 @@ fn walk_stmts(stmts: &[IrStmt], ctx: &mut WalkCtx<'_>) {
 fn walk_expr(expr: &IrExpr, ctx: &mut WalkCtx<'_>) {
     match expr {
         IrExpr::Lit(_) | IrExpr::Var(_) => {}
-        IrExpr::Unary { expr, .. } | IrExpr::Field { base: expr, .. } | IrExpr::Try(expr) => {
-            walk_expr(expr, ctx);
+        IrExpr::Unary { expr, .. }
+        | IrExpr::Field { base: expr, .. }
+        | IrExpr::Try(expr)
+        | IrExpr::Cast { expr, .. }
+        | IrExpr::ArrayRepeat { value: expr, .. } => walk_expr(expr, ctx),
+        IrExpr::OptionLit(inner) => {
+            if let Some(e) = inner { walk_expr(e, ctx); }
         }
+        IrExpr::MethodCall { receiver, args, .. } => {
+            walk_expr(receiver, ctx);
+            for arg in args { walk_expr(arg, ctx); }
+        }
+        IrExpr::Fold { start, end, max_iters, init, body, .. } => {
+            if *max_iters == 0 {
+                ctx.errors.push(IrError::new(ERR_UNBOUNDED_LOOP, ctx.location.clone(), "fold expression requires max_iters > 0"));
+            }
+            walk_expr(start, ctx);
+            walk_expr(end, ctx);
+            walk_expr(init, ctx);
+            walk_stmts(body, ctx);
+        }
+        IrExpr::Block(stmts) => walk_stmts(stmts, ctx),
         IrExpr::Binary { lhs, rhs, .. }
         | IrExpr::Index {
             base: lhs,

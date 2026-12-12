@@ -423,9 +423,10 @@ pub fn strip_inner_crate_attrs(src: &str) -> String {
     out
 }
 
-/// Rewrite `crate::<mod>` references to `super::<mod>` for registered local
-/// sibling module prefixes, skipping comments and string literals.
-pub fn rewrite_crate_root_imports(src: &str, local_mods: &[&str]) -> String {
+/// Rewrite `crate::<mod>` references to `<replacement><mod>` for registered local
+/// sibling module prefixes, skipping line/block comments, char literals, normal
+/// strings, raw strings, and identifier suffixes such as `my_crate::`.
+pub fn rewrite_crate_imports(src: &str, local_mods: &[&str], replacement: &str) -> String {
     if local_mods.is_empty() { return src.to_string(); }
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -436,6 +437,38 @@ pub fn rewrite_crate_root_imports(src: &str, local_mods: &[&str]) -> String {
             while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
             out.push_str(&src[start..i]);
             continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' { depth += 1; i += 2; }
+                else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' { depth -= 1; i += 2; }
+                else { i += 1; }
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+        if !prev_is_ident {
+            if let Some(end) = scan_raw_string(bytes, i) {
+                out.push_str(&src[i..end]);
+                i = end;
+                continue;
+            }
+        }
+        if bytes[i] == b'\'' {
+            if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                out.push_str(&src[i..i + 4]);
+                i += 4;
+                continue;
+            }
+            if i + 2 < bytes.len() && bytes[i + 1] != b'\'' && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                out.push_str(&src[i..i + 3]);
+                i += 3;
+                continue;
+            }
         }
         if bytes[i] == b'"' {
             let start = i;
@@ -448,7 +481,6 @@ pub fn rewrite_crate_root_imports(src: &str, local_mods: &[&str]) -> String {
             out.push_str(&src[start..i]);
             continue;
         }
-        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
         if !prev_is_ident && src[i..].starts_with("crate::") {
             let after = &src[i + 7..];
             let rewrite = if let Some(rest) = after.strip_prefix('{') {
@@ -459,7 +491,7 @@ pub fn rewrite_crate_root_imports(src: &str, local_mods: &[&str]) -> String {
                 !ident.is_empty() && local_mods.contains(&ident)
             };
             if rewrite {
-                out.push_str("super::");
+                out.push_str(replacement);
                 i += 7;
                 continue;
             }
@@ -469,6 +501,42 @@ pub fn rewrite_crate_root_imports(src: &str, local_mods: &[&str]) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// Rewrite `crate::<mod>` references to `super::<mod>` for registered local
+/// sibling module prefixes, skipping comments and string literals.
+pub fn rewrite_crate_root_imports(src: &str, local_mods: &[&str]) -> String {
+    rewrite_crate_imports(src, local_mods, "super::")
+}
+
+/// Rewrite `crate::<mod>` references to `self::<mod>` for code living in a
+/// root module, skipping comments and string literals.
+pub fn rewrite_crate_to_self(src: &str, local_mods: &[&str]) -> String {
+    rewrite_crate_imports(src, local_mods, "self::")
+}
+
+fn scan_raw_string(bytes: &[u8], i: usize) -> Option<usize> {
+    let mut j = if bytes[i] == b'r' {
+        i + 1
+    } else if matches!(bytes[i], b'b' | b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
+        i + 2
+    } else {
+        return None;
+    };
+    let mut hashes = 0usize;
+    while j < bytes.len() && bytes[j] == b'#' { hashes += 1; j += 1; }
+    if j >= bytes.len() || bytes[j] != b'"' { return None; }
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'"' {
+            let mut k = j + 1;
+            let mut matched = 0usize;
+            while matched < hashes && k < bytes.len() && bytes[k] == b'#' { matched += 1; k += 1; }
+            if matched == hashes { return Some(k); }
+        }
+        j += 1;
+    }
+    Some(bytes.len())
 }
 
 fn is_ident_byte(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
@@ -485,4 +553,35 @@ fn braced_all_local(rest: &str, local_mods: &[&str]) -> bool {
         count += 1;
     }
     count > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{rewrite_crate_imports, rewrite_crate_root_imports, rewrite_crate_to_self};
+
+    #[test]
+    fn rewrite_crate_imports_handles_strings_raw_strings_comments_and_idents() {
+        let src = concat!(
+            "use crate::foo::A;\n",
+            "use crate::{foo, bar};\n",
+            "use my_crate::foo::B;\n",
+            "// crate::foo in line comment\n",
+            "/* crate::foo /* nested crate::foo */ */\n",
+            "let s = \"crate::foo\\\"still crate::foo\";\n",
+            "let r = r#\"crate::foo \"quote\"\"#;\n",
+            "let q = '\"'; use crate::foo::C;\n",
+        );
+        let to_self = rewrite_crate_to_self(src, &["foo", "bar"]);
+        assert!(to_self.contains("use self::foo::A;"));
+        assert!(to_self.contains("use self::{foo, bar};"));
+        assert!(to_self.contains("use my_crate::foo::B;"));
+        assert!(to_self.contains("// crate::foo in line comment"));
+        assert!(to_self.contains("/* crate::foo /* nested crate::foo */ */"));
+        assert!(to_self.contains("let s = \"crate::foo\\\"still crate::foo\";"));
+        assert!(to_self.contains("let r = r#\"crate::foo \"quote\"\"#;"));
+        assert!(to_self.contains("let q = '\"'; use self::foo::C;"));
+        let to_super = rewrite_crate_root_imports("use crate::foo::X;", &["foo"]);
+        assert_eq!(to_super, "use super::foo::X;");
+        assert_eq!(rewrite_crate_imports("use crate::foo::X;", &["foo"], "pkg::"), "use pkg::foo::X;");
+    }
 }

@@ -1,5 +1,6 @@
 use crate::reader::body_ext::escape_fmt;
 use crate::reader::body_lower::{format_braced, normalize_int, LExpr, McpBodyLowerer, UNRESOLVED_BINDING_TY};
+use r2r_core::body::rust_string_literal;
 use r2r_core::diagnostic::CompileError;
 use r2r_core::prism_util;
 use r2r_core::types::Type;
@@ -132,6 +133,112 @@ impl<'a> McpBodyLowerer<'a> {
         ))
     }
 
+    pub(super) fn lower_case_expr(
+        &mut self,
+        node: &ruby_prism::CaseNode<'a>,
+        env: &BTreeMap<String, Type>,
+        expected: Option<&Type>,
+    ) -> Result<LExpr, CompileError> {
+        let Some(pred_node) = node.predicate() else {
+            return Err(self.bad(&node.location(), "E-BODY", "`case` requires a subject expression"));
+        };
+        let Some(else_node) = node.else_clause() else {
+            return Err(self.bad(&node.location(), "E-BODY", "`case` requires an `else` branch"));
+        };
+        let subj = self.lower_expr(&pred_node, env, None)?;
+        let is_str = subj.ty == Type::string();
+        let is_int = subj.ty.is_int();
+        let is_bool = subj.ty == Type::bool();
+        if !is_str && !is_int && !is_bool {
+            return Err(self.bad(
+                &pred_node.location(),
+                "E-BODY",
+                format!(
+                    "`case` subject must be string, integer, or bool, got `{}`",
+                    subj.ty.rust_type()
+                ),
+            ));
+        }
+        let mut arms: Vec<String> = Vec::new();
+        let mut unified: Option<Type> = None;
+        for cond in node.conditions().iter() {
+            let Some(when_node) = cond.as_when_node() else {
+                return Err(self.bad(&cond.location(), "E-BODY", "expected `when` clause in `case`"));
+            };
+            let mut pats = Vec::new();
+            for c in when_node.conditions().iter() {
+                let pat = if is_str {
+                    let s = prism_util::as_string(&c).ok_or_else(|| {
+                        self.bad(&c.location(), "E-BODY", "`when` string branch must be a string literal")
+                    })?;
+                    rust_string_literal(&s)
+                } else if is_int {
+                    let n = prism_util::as_i64(&c).ok_or_else(|| {
+                        self.bad(&c.location(), "E-BODY", "`when` integer branch must be an integer literal")
+                    })?;
+                    if n < 0 { format!("({n})") } else { n.to_string() }
+                } else {
+                    let b = prism_util::as_bool(&c).ok_or_else(|| {
+                        self.bad(&c.location(), "E-BODY", "`when` bool branch must be `true` or `false`")
+                    })?;
+                    b.to_string()
+                };
+                pats.push(pat);
+            }
+            let Some(wst) = when_node.statements() else {
+                return Err(self.bad(&when_node.location(), "E-BODY", "empty `when` branch"));
+            };
+            let mut arm_env = env.clone();
+            let (lets, val) = self.lower_stmts(&wst, &mut arm_env, expected)?;
+            if !val.is_never {
+                let t = normalize_int(val.ty.clone());
+                unified = Some(self.unify_case_type(&when_node.location(), unified.take(), t)?);
+            }
+            arms.push(format!("{} => {}", pats.join(" | "), format_braced(&lets, &val.code)));
+        }
+        let Some(est) = else_node.statements() else {
+            return Err(self.bad(&else_node.location(), "E-BODY", "empty `else` branch in `case`"));
+        };
+        let mut else_env = env.clone();
+        let (else_lets, else_val) = self.lower_stmts(&est, &mut else_env, expected)?;
+        if !else_val.is_never {
+            let t = normalize_int(else_val.ty.clone());
+            unified = Some(self.unify_case_type(&else_node.location(), unified.take(), t)?);
+        }
+        let Some(final_ty) = unified else {
+            return Err(self.bad(&node.location(), "E-BODY", "all `case` branches diverge"));
+        };
+        let subject_code = if is_str { subj.as_str_ref() } else { subj.wrap() };
+        let body = arms
+            .into_iter()
+            .chain(std::iter::once(format!("_ => {}", format_braced(&else_lets, &else_val.code))))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(LExpr::new(format!("match {subject_code} {{ {body} }}"), final_ty, false))
+    }
+
+    fn unify_case_type(
+        &self,
+        loc: &ruby_prism::Location<'_>,
+        acc: Option<Type>,
+        next: Type,
+    ) -> Result<Type, CompileError> {
+        match acc {
+            None => Ok(next),
+            Some(prev) if prev == next => Ok(prev),
+            Some(prev) if prev.is_int() && next.is_int() => Ok(Type::i64()),
+            Some(prev) => Err(self.bad(
+                loc,
+                "E-BODY",
+                format!(
+                    "`case` branch type `{}` is incompatible with `{}`",
+                    next.rust_type(),
+                    prev.rust_type()
+                ),
+            )),
+        }
+    }
+
     pub(super) fn lower_array(
         &mut self,
         arr: &ruby_prism::ArrayNode<'a>,
@@ -157,7 +264,9 @@ impl<'a> McpBodyLowerer<'a> {
             if i == 0 {
                 elem_ty = normalize_int(e.ty.clone());
             }
-            parts.push(e.code);
+            let needs_clone = el.as_local_variable_read_node().is_some()
+                && !matches!(e.ty, Type::Scalar(r2r_core::types::ScalarType::I32 | r2r_core::types::ScalarType::I64 | r2r_core::types::ScalarType::F64 | r2r_core::types::ScalarType::Bool) | Type::IntLit | Type::Unit);
+            parts.push(if needs_clone { format!("({}).clone()", e.code) } else { e.code });
         }
         Ok(LExpr::new(
             format!("vec![{}]", parts.join(", ")),

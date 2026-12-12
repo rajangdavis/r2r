@@ -15,6 +15,9 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         name: &str,
         env: &BTreeMap<String, Type>,
     ) -> Result<Option<LoweredExpr>, CompileError> {
+        if let Some(res) = self.try_lower_pair_pipeline(call, name, env)? {
+            return Ok(Some(res));
+        }
         if !is_iter_pipeline_method(name) {
             return Ok(None);
         }
@@ -101,7 +104,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
 
     pub(super) fn lower_iter_pipeline(
         &mut self,
-        root: IterRoot,
+        mut root: IterRoot,
         lazy_calls: Vec<(ruby_prism::CallNode<'a>, String)>,
         outer_call: &ruby_prism::CallNode<'a>,
         outer_name: &str,
@@ -156,7 +159,20 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                         IterTerminal::CountAll
                     }
                 }
-                "any?" | "all?" | "find" => {
+                "none?" => {
+                    self.require_arity(&outer_loc, "none?", &outer_args, 0)?;
+                    if let Some(blk_raw) = outer_call.block() {
+                        let Some(blk) = blk_raw.as_block_node() else {
+                            return Err(self.bad(&blk_raw.location(), "unsupported block argument on `none?`"));
+                        };
+                        let (param, lets, tail_code, has_escape) = self.lower_pred_block(&blk, "none?", &cur_elem, env)?;
+                        any_escape |= has_escape;
+                        IterTerminal::NonePred { param, lets, tail_code }
+                    } else {
+                        IterTerminal::NoneNoBlock
+                    }
+                }
+                "any?" | "all?" | "one?" | "find" => {
                     self.require_arity(&outer_loc, outer_name, &outer_args, 0)?;
                     let Some(blk) = outer_call.block().and_then(|b| b.as_block_node()) else {
                         return Err(self.bad(&outer_loc, format!("method `{outer_name}` requires a block")));
@@ -170,11 +186,8 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                             lets,
                             tail_code,
                         },
-                        "all?" => IterTerminal::All {
-                            param,
-                            lets,
-                            tail_code,
-                        },
+                        "all?" => IterTerminal::All { param, lets, tail_code },
+                        "one?" => IterTerminal::OnePred { param, lets, tail_code },
                         "find" => IterTerminal::Find {
                             param,
                             lets,
@@ -200,21 +213,20 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                             format!("method `{outer_name}` requires a block `|acc, x|`"),
                         ));
                     };
-                    let init_raw = self.lower_expr(&outer_args[0], env, None)?;
-                    let acc_ty = default_int_lit(init_raw.ty.clone());
-                    if matches!(acc_ty, Type::Nil | Type::Unit) {
-                        return Err(self.bad(
-                            &outer_args[0].location(),
-                            format!("`{outer_name}` initial value must have a concrete type"),
-                        ));
-                    }
-                    let init_code = typed_if_int_lit(&init_raw);
                     let params = self.extract_block_params(&blk, outer_name, 2)?;
-                    let acc_param = params[0].clone();
-                    let item_param = params[1].clone();
+                    let (acc_param, item_param) = (params[0].clone(), params[1].clone());
                     let Some(body_stmts) = blk.body().and_then(|b| b.as_statements_node()) else {
                         return Err(self.bad(&blk.location(), format!("empty `{outer_name}` block")));
                     };
+                    let init_hint = if outer_args[0].as_array_node().is_some_and(|a| a.elements().is_empty()) {
+                        self.infer_reduce_empty_array(&acc_param, &item_param, &cur_elem, &body_stmts, env)
+                    } else { None };
+                    let init_raw = self.lower_expr(&outer_args[0], env, init_hint.as_ref())?;
+                    let acc_ty = default_int_lit(init_raw.ty.clone());
+                    if matches!(acc_ty, Type::Nil | Type::Unit) {
+                        return Err(self.bad(&outer_args[0].location(), format!("`{outer_name}` initial value must have a concrete type")));
+                    }
+                    let init_code = typed_if_int_lit(&init_raw);
                     let mut inner_env = env.clone();
                     inner_env.insert(acc_param.clone(), acc_ty.clone());
                     inner_env.insert(item_param.clone(), cur_elem.clone());
@@ -247,11 +259,20 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                     let Some(body_stmts) = blk.body().and_then(|b| b.as_statements_node()) else {
                         return Err(self.bad(&blk.location(), "empty `each` block"));
                     };
+                    let written = crate::body::ruby_ergonomics::scan_written_names(&body_stmts);
+                    if let IterRoot::List { code, .. } = &mut root {
+                        if let Some(base) = crate::body::ruby_ergonomics::first_ident(code) {
+                            if written.contains(base) {
+                                *code = format!("({code}).clone()");
+                            }
+                        }
+                    }
                     let mut inner_env = env.clone();
                     inner_env.insert(param.clone(), cur_elem.clone());
-                    // `each` always runs inside a `for` loop, so escapes inside `each` itself
-                    // do not prevent pure lazy stages before it from staying iterator adaptors.
-                    let stmts_code = self.lower_void_block_stmts(&body_stmts, &mut inner_env)?;
+                    self.loop_depth += 1;
+                    let stmts_code = self.lower_void_block_stmts(&body_stmts, &mut inner_env);
+                    self.loop_depth -= 1;
+                    let stmts_code = stmts_code?;
                     IterTerminal::Each { param, stmts_code }
                 }
                 _ => unreachable!(),
@@ -285,11 +306,12 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         if let (IterRoot::List { code: ref recv_code, .. }, true, IterTerminal::CountAll) =
             (&root, stages.is_empty(), &terminal)
         {
-            return Ok(LoweredExpr::new(
-                format!("({recv_code}.len() as i64)"),
-                Type::i64(),
-                true,
-            ));
+            return Ok(LoweredExpr::new(format!("({recv_code}.len() as i64)"), Type::i64(), true));
+        }
+        if let (IterRoot::List { code: ref recv_code, .. }, true, IterTerminal::NoneNoBlock) =
+            (&root, stages.is_empty(), &terminal)
+        {
+            return Ok(LoweredExpr::new(format!("{recv_code}.is_empty()"), Type::bool(), true));
         }
 
         if !any_escape {
@@ -451,11 +473,10 @@ pub(super) enum IterTerminal {
         lets: Vec<String>,
         tail_code: String,
     },
-    All {
-        param: String,
-        lets: Vec<String>,
-        tail_code: String,
-    },
+    All { param: String, lets: Vec<String>, tail_code: String },
+    NoneNoBlock,
+    NonePred { param: String, lets: Vec<String>, tail_code: String },
+    OnePred { param: String, lets: Vec<String>, tail_code: String },
     Find {
         param: String,
         lets: Vec<String>,
@@ -493,9 +514,7 @@ fn is_iter_pipeline_method(name: &str) -> bool {
             | "select"
             | "filter"
             | "reject"
-            | "any?"
-            | "all?"
-            | "find"
+            | "any?" | "all?" | "none?" | "one?" | "find"
             | "reduce"
             | "fold"
             | "count"

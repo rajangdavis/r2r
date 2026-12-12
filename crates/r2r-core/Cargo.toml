@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+r2r-laws = { path = "../r2r-laws" }
 r2r-zero = { path = "../r2r-zero" }
 ruby-prism.workspace = true
 serde.workspace = true

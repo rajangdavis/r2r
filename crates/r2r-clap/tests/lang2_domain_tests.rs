@@ -71,6 +71,7 @@ fn lang2_spec_compiles_reflects_manifests_and_niche_packs_port() {
         max_binary_kb: Some(4096),
         max_rss_mb: Some(16),
         max_p99_ms: Some(5),
+        ..Default::default()
     };
     assert_eq!(ir.resource_budget, Some(expected_budget.clone()));
 

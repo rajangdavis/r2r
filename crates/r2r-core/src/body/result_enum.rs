@@ -330,6 +330,16 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         let loc = call.location();
         let const_name = String::from_utf8_lossy(cr.name().as_slice()).into_owned();
 
+        if matches!(const_name.as_str(), "Fs" | "Path" | "Env" | "Crypto" | "Time" | "Base64" | "Stdin" | "Io") {
+            return self.lower_stdlib_call(call, &const_name, name, env).map(Some);
+        }
+        if matches!(const_name.as_str(), "Proc" | "Json" | "JSON") {
+            return self.lower_proc_json_call(call, &const_name, name, env).map(Some);
+        }
+        if const_name == "Sqlite" {
+            return self.lower_sqlite_call(call, name, env).map(Some);
+        }
+
         if const_name == "Math" {
             if let Some(blk) = call.block() {
                 return Err(self.bad(&blk.location(), format!("`Math.{name}` does not accept a block")));
@@ -400,6 +410,12 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             }
         }
 
+        if name == "new" {
+            if let Some(fields) = self.config.structs.get(&const_name).cloned() {
+                return self.lower_struct_new(&loc, &const_name, &fields, call, env).map(Some);
+            }
+        }
+
         if let Some(spec) = self.config.tagged_enums.get(&const_name).cloned() {
             if let Some(blk) = call.block() {
                 return Err(self.bad(&blk.location(), format!("enum constructor `{const_name}::{name}` does not accept a block")));
@@ -463,9 +479,14 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             }
         }
 
+        if let Some(res) = self.try_lower_module_call(call, &const_name, name, env)? {
+            return Ok(Some(res));
+        }
+
         let mut candidates: Vec<&str> = self.config.tagged_enums.keys().map(String::as_str).collect();
         candidates.extend(self.config.newtypes.keys().map(String::as_str));
-        Err(self.bad_suggest(&cr.location(), format!("unknown enum or newtype `{const_name}`"), &const_name, candidates))
+        candidates.extend(self.config.structs.keys().map(String::as_str));
+        Err(self.bad_suggest(&cr.location(), format!("unknown enum, newtype, or struct `{const_name}`"), &const_name, candidates))
     }
 
     pub(super) fn lower_tagged_enum_unit(&self, cp: &ruby_prism::ConstantPathNode<'a>) -> Result<LoweredExpr, CompileError> {

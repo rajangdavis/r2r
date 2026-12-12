@@ -28,6 +28,7 @@ pub const TOP_DECLS: &[&str] = &[
     "law",
     "use_bindings",
     "require_relative",
+    "on_event",
 ];
 
 const VALID_MODIFIERS: &[&str] = &["alt", "cmd", "ctrl", "shift"];
@@ -86,6 +87,14 @@ pub struct ParsedAction<'a> {
     pub params: Vec<ActionParam>,
     pub line: usize,
     pub body: Option<ruby_prism::Node<'a>>,
+    pub range: ByteRange,
+}
+
+/// One parsed `on_event` subscription before provider/action validation.
+pub struct ParsedEventSub {
+    /// Raw `from:` name (provider or connected module name); `None` subscribes to all.
+    pub provider: Option<String>,
+    pub action: String,
     pub range: ByteRange,
 }
 
@@ -152,6 +161,7 @@ pub struct ParsedApp<'a> {
     pub laws: Vec<ParsedLaw<'a>>,
     pub bindings: Vec<BindingSpec>,
     pub connected: Vec<ConnectedModule>,
+    pub event_subs: Vec<ParsedEventSub>,
     pub app_range: ByteRange,
 }
 
@@ -279,6 +289,12 @@ impl<'a, 'm> Reader<'a, 'm> {
                 code,
                 format!("{what} must be a symbol like `:name`"),
             )
+        })
+    }
+
+    fn expect_name(&self, node: &ruby_prism::Node<'a>, what: &str, code: &str) -> Result<String, CompileError> {
+        as_symbol(node).or_else(|| as_string(node)).ok_or_else(|| {
+            self.bad(&node.location(), code, format!("{what} must be a symbol like `:name` or a string"))
         })
     }
 
@@ -456,6 +472,7 @@ impl<'a, 'm> Reader<'a, 'm> {
             laws: Vec::new(),
             bindings: Vec::new(),
             connected: connected.to_vec(),
+            event_subs: Vec::new(),
             app_range: self.range(&call.loc),
         };
         let mut seen_set: BTreeSet<String> = BTreeSet::new();
@@ -479,6 +496,7 @@ impl<'a, 'm> Reader<'a, 'm> {
                 "theme" => self.read_theme(app, child)?,
                 "on_start" => self.read_on_start(app, child)?,
                 "on_tick" => self.read_on_tick(app, child)?,
+                "on_event" => self.read_on_event(app, child)?,
                 "action" => self.read_action(app, child)?,
                 "view" => self.read_view(app, child)?,
                 "root" => self.read_root(app, &child)?,
@@ -958,6 +976,29 @@ impl<'a, 'm> Reader<'a, 'm> {
             app.tick_ms = ms as u64;
         }
         app.on_tick = block.body().map(|b| (self.file_idx, b));
+        Ok(())
+    }
+
+
+    fn read_on_event(&self, app: &mut ParsedApp<'a>, call: DslCall<'a>) -> Result<(), CompileError> {
+        self.only_keys(&call, &["from", "call"], "E-TUI-EVENT")?;
+        let help = "`on_event call: :action` or `on_event from: :Provider, call: :action` takes keywords only, no arguments or block";
+        if !call.pos.is_empty() || call.block.is_some() {
+            return Err(self.bad(&call.loc, "E-TUI-EVENT", help));
+        }
+        let Some(call_node) = call.kw_get("call") else {
+            return Err(self.bad(
+                &call.loc,
+                "E-TUI-EVENT",
+                "`on_event` requires `call: :action` naming the State action that receives events",
+            ));
+        };
+        let action = self.expect_name(call_node, "call:", "E-TUI-EVENT")?;
+        let provider = match call.kw_get("from") {
+            Some(node) => Some(self.expect_name(node, "from:", "E-TUI-EVENT")?),
+            None => None,
+        };
+        app.event_subs.push(ParsedEventSub { provider, action, range: self.range(&call.loc) });
         Ok(())
     }
 

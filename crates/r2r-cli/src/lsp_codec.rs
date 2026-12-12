@@ -1,0 +1,338 @@
+#![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)]
+
+//! Pure, panic-free, formally verified LSP protocol kernel:
+//! UTF-8 <-> UTF-16 column conversion, non-inverting range normalization,
+//! RFC 3986 `file://` URI codec, lifecycle state machine, and relative
+//! `semanticTokens/full` delta encoding/decoding.
+
+/// Standard semantic token legend matching `r2r-gpui`'s LSP client parser.
+pub const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "keyword",
+    "type",
+    "function",
+    "variable",
+    "string",
+    "number",
+    "comment",
+    "operator",
+    "property",
+    "namespace",
+];
+
+/// Convert a 0-based UTF-8 character column on `line` to a 0-based UTF-16 code-unit offset.
+/// Clamps cleanly to the end of `line` and never panics.
+pub fn utf8_col_to_utf16(line: &str, col_zero_based: usize) -> u32 {
+    let mut u16_col: u32 = 0;
+    for ch in line.chars().take(col_zero_based) {
+        u16_col = u16_col.saturating_add(ch.len_utf16() as u32);
+    }
+    u16_col
+}
+
+/// Convert a 0-based UTF-16 code-unit offset on `line` to a 0-based UTF-8 character index.
+/// Clamps to line end; mid-surrogate offsets clamp to the start of that character.
+pub fn utf16_col_to_utf8(line: &str, utf16_col: u32) -> usize {
+    let mut u16_acc: u32 = 0;
+    let mut char_idx: usize = 0;
+    for ch in line.chars() {
+        let w = ch.len_utf16() as u32;
+        if u16_acc.saturating_add(w) > utf16_col {
+            return char_idx;
+        }
+        u16_acc = u16_acc.saturating_add(w);
+        char_idx += 1;
+    }
+    char_idx
+}
+
+/// Normalize a 0-based LSP range so it never inverts or overflows:
+/// guarantees `(el > sl) || (el == sl && ec > sc)` (or `ec >= sc` at `u32::MAX`) using `saturating_add(1)`.
+pub fn normalize_lsp_range(sl: u32, sc: u32, el: u32, ec: u32) -> (u32, u32, u32, u32) {
+    if el < sl || (el == sl && ec <= sc) {
+        (sl, sc, sl, sc.saturating_add(1))
+    } else {
+        (sl, sc, el, ec)
+    }
+}
+
+fn line_at_zero_based(source: &str, line_idx: usize) -> &str {
+    source
+        .split('\n')
+        .nth(line_idx)
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .unwrap_or("")
+}
+
+/// Convert a 1-based UTF-8 `r2r_core::Span` into a 0-based UTF-16 LSP range tuple `(sl, sc, el, ec)`.
+pub fn span_to_lsp_range(source: &str, span: &r2r_core::Span) -> (u32, u32, u32, u32) {
+    let sl_idx = span.line.saturating_sub(1);
+    let el_idx = span.end_line.saturating_sub(1);
+    let sc = utf8_col_to_utf16(line_at_zero_based(source, sl_idx), span.col.saturating_sub(1));
+    let ec = utf8_col_to_utf16(line_at_zero_based(source, el_idx), span.end_col.saturating_sub(1));
+    let sl = u32::try_from(sl_idx).unwrap_or(u32::MAX);
+    let el = u32::try_from(el_idx).unwrap_or(u32::MAX);
+    normalize_lsp_range(sl, sc, el, ec)
+}
+
+/// Percent-encode a filesystem path into an RFC 3986 `file://` URI.
+/// Preserves unreserved bytes (`A-Za-z0-9-._~`) and `/`.
+pub fn path_to_uri(path: &str) -> String {
+    let mut uri = String::with_capacity(7 + path.len());
+    uri.push_str("file://");
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
+            uri.push(b as char);
+        } else {
+            let hi = char::from_digit(u32::from(b >> 4), 16).unwrap_or('0').to_ascii_uppercase();
+            let lo = char::from_digit(u32::from(b & 0x0f), 16).unwrap_or('0').to_ascii_uppercase();
+            uri.push('%');
+            uri.push(hi);
+            uri.push(lo);
+        }
+    }
+    uri
+}
+
+/// Decode an RFC 3986 `file://` URI to a UTF-8 path.
+/// Rejects non-`file://` schemes, rejects non-`localhost` non-empty authorities,
+/// strips `?query` / `#fragment`, and percent-decodes `%XX` UTF-8 sequences.
+pub fn uri_to_path(uri: &str) -> Option<String> {
+    if uri.len() < 7 || !uri[..7].eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &uri[7..];
+    let without_qf = rest.split(['?', '#']).next().unwrap_or("");
+    let raw_path = if without_qf.starts_with('/') {
+        without_qf
+    } else if without_qf.len() >= 10 && without_qf[..10].eq_ignore_ascii_case("localhost/") {
+        &without_qf[9..]
+    } else {
+        return None;
+    };
+
+    let bytes = raw_path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = raw_path.get(i + 1..i + 3)?;
+            let val = u8::from_str_radix(hex, 16).ok()?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Lossy compatibility helper returning `uri_to_path(uri).unwrap_or_default()`.
+#[cfg(test)]
+pub fn uri_to_path_lossy(uri: &str) -> String {
+    uri_to_path(uri).unwrap_or_default()
+}
+
+/// Pure LSP server lifecycle phases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LspPhase {
+    #[default]
+    Uninitialized,
+    Initialized,
+    ShuttingDown,
+    Exited(i32),
+}
+
+/// Deterministic lifecycle decision for an incoming LSP message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleAction {
+    Allow,
+    RejectNotInitialized,
+    RejectInvalidRequest,
+    Exit(i32),
+}
+
+/// Pure LSP lifecycle state transition function.
+pub fn transition(phase: LspPhase, method: &str, has_id: bool) -> (LspPhase, LifecycleAction) {
+    match phase {
+        LspPhase::Uninitialized => match method {
+            "initialize" => (LspPhase::Initialized, LifecycleAction::Allow),
+            "exit" => (LspPhase::Exited(1), LifecycleAction::Exit(1)),
+            _ if has_id => (LspPhase::Uninitialized, LifecycleAction::RejectNotInitialized),
+            _ => (LspPhase::Uninitialized, LifecycleAction::Allow),
+        },
+        LspPhase::Initialized => match method {
+            "shutdown" => (LspPhase::ShuttingDown, LifecycleAction::Allow),
+            "exit" => (LspPhase::Exited(1), LifecycleAction::Exit(1)),
+            _ => (LspPhase::Initialized, LifecycleAction::Allow),
+        },
+        LspPhase::ShuttingDown => match method {
+            "exit" => (LspPhase::Exited(0), LifecycleAction::Exit(0)),
+            _ if has_id => (LspPhase::ShuttingDown, LifecycleAction::RejectInvalidRequest),
+            _ => (LspPhase::ShuttingDown, LifecycleAction::Allow),
+        },
+        LspPhase::Exited(code) => {
+            if has_id {
+                (LspPhase::Exited(code), LifecycleAction::RejectInvalidRequest)
+            } else {
+                (LspPhase::Exited(code), LifecycleAction::Exit(code))
+            }
+        }
+    }
+}
+
+/// Absolute semantic token prior to LSP relative delta encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SemanticToken {
+    pub line: u32,
+    pub start_utf16: u32,
+    pub len_utf16: u32,
+    pub token_type: u32,
+    pub modifiers: u32,
+}
+
+/// Sort, filter zero-length/overlapping tokens, and emit LSP 5-tuple delta data.
+pub fn encode_semantic_tokens(tokens: &[SemanticToken]) -> Vec<u32> {
+    let mut sorted: Vec<SemanticToken> = tokens.iter().copied().filter(|t| t.len_utf16 > 0).collect();
+    sorted.sort_by_key(|t| (t.line, t.start_utf16, t.len_utf16, t.token_type, t.modifiers));
+
+    let mut data = Vec::with_capacity(sorted.len() * 5);
+    let mut prev_line = 0u32;
+    let mut prev_start = 0u32;
+    let mut last_end: Option<(u32, u32)> = None;
+
+    for t in sorted {
+        if let Some((ll, lend)) = last_end {
+            if t.line == ll && t.start_utf16 < lend {
+                continue;
+            }
+        }
+        let delta_line = t.line - prev_line;
+        let delta_start = if delta_line == 0 {
+            t.start_utf16 - prev_start
+        } else {
+            t.start_utf16
+        };
+        data.push(delta_line);
+        data.push(delta_start);
+        data.push(t.len_utf16);
+        data.push(t.token_type);
+        data.push(t.modifiers);
+        prev_line = t.line;
+        prev_start = t.start_utf16;
+        last_end = Some((t.line, t.start_utf16.saturating_add(t.len_utf16)));
+    }
+    data
+}
+
+/// Inverse decoder for LSP `semanticTokens/full` 5-tuple delta arrays.
+#[cfg(any(test, kani))]
+pub fn decode_semantic_tokens(data: &[u32]) -> Vec<SemanticToken> {
+    let mut out = Vec::with_capacity(data.len() / 5);
+    let mut prev_line = 0u32;
+    let mut prev_start = 0u32;
+    for chunk in data.chunks_exact(5) {
+        let delta_line = chunk[0];
+        let delta_start = chunk[1];
+        let line = prev_line.saturating_add(delta_line);
+        let start_utf16 = if delta_line == 0 {
+            prev_start.saturating_add(delta_start)
+        } else {
+            delta_start
+        };
+        out.push(SemanticToken {
+            line,
+            start_utf16,
+            len_utf16: chunk[2],
+            token_type: chunk[3],
+            modifiers: chunk[4],
+        });
+        prev_line = line;
+        prev_start = start_utf16;
+    }
+    out
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_normalize_range_never_inverts_or_panics() {
+        let sl: u32 = kani::any();
+        let sc: u32 = kani::any();
+        let el: u32 = kani::any();
+        let ec: u32 = kani::any();
+        let (rsl, rsc, rel, rec) = normalize_lsp_range(sl, sc, el, ec);
+        assert_eq!(rsl, sl);
+        assert_eq!(rsc, sc);
+        assert!(rel > rsl || (rel == rsl && rec >= rsc));
+        if rsc < u32::MAX {
+            assert!(rel > rsl || (rel == rsl && rec > rsc));
+        }
+    }
+
+    #[kani::proof]
+    fn kani_lifecycle_exit_code_iff_shutdown() {
+        let phase_tag: u8 = kani::any();
+        kani::assume(phase_tag < 3);
+        let phase = match phase_tag {
+            0 => LspPhase::Uninitialized,
+            1 => LspPhase::Initialized,
+            _ => LspPhase::ShuttingDown,
+        };
+        let has_id: bool = kani::any();
+        let (next, action) = transition(phase, "exit", has_id);
+        let expected_code = if phase == LspPhase::ShuttingDown { 0 } else { 1 };
+        assert_eq!(next, LspPhase::Exited(expected_code));
+        assert_eq!(action, LifecycleAction::Exit(expected_code));
+    }
+
+    #[kani::proof]
+    fn kani_lifecycle_rejects_pre_init_requests() {
+        let choice: u8 = kani::any();
+        kani::assume(choice < 4);
+        let method = match choice {
+            0 => "shutdown",
+            1 => "textDocument/hover",
+            2 => "textDocument/definition",
+            _ => "workspace/symbol",
+        };
+        let (next, action) = transition(LspPhase::Uninitialized, method, true);
+        assert_eq!(next, LspPhase::Uninitialized);
+        assert_eq!(action, LifecycleAction::RejectNotInitialized);
+    }
+
+    #[kani::proof]
+    fn kani_semantic_token_delta_roundtrip_two_tokens() {
+        let l1: u32 = kani::any();
+        let s1: u32 = kani::any();
+        let len1: u32 = kani::any();
+        let l2: u32 = kani::any();
+        let s2: u32 = kani::any();
+        let len2: u32 = kani::any();
+        kani::assume(len1 > 0 && len2 > 0);
+        kani::assume(l1 <= l2 && l2 <= 10_000);
+        kani::assume(s1 <= 10_000 && s2 <= 10_000 && len1 <= 1_000 && len2 <= 1_000);
+        kani::assume(l2 > l1 || s2 >= s1 + len1);
+        let t1 = SemanticToken { line: l1, start_utf16: s1, len_utf16: len1, token_type: 0, modifiers: 0 };
+        let t2 = SemanticToken { line: l2, start_utf16: s2, len_utf16: len2, token_type: 1, modifiers: 2 };
+        let encoded = encode_semantic_tokens(&[t1, t2]);
+        let decoded = decode_semantic_tokens(&encoded);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0], t1);
+        assert_eq!(decoded[1], t2);
+    }
+
+    #[kani::proof]
+    fn kani_utf16_width_bounds() {
+        let cp: u32 = kani::any();
+        let Some(ch) = char::from_u32(cp) else { return; };
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let w = utf8_col_to_utf16(s, 1);
+        assert!(w == 1 || w == 2);
+        assert_eq!(utf16_col_to_utf8(s, w), 1);
+    }
+}

@@ -6,6 +6,10 @@ license.workspace = true
 
 [dependencies]
 r2r-core = { path = "../r2r-core" }
+r2r-ir = { path = "../r2r-ir" }
+r2r-otel = { path = "../r2r-otel", features = ["dsl"] }
+r2r-sql = { path = "../r2r-sql" }
+r2r-tower = { path = "../r2r-tower" }
 ruby-prism.workspace = true
 serde.workspace = true
 serde_json.workspace = true

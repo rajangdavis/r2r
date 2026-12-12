@@ -6,6 +6,8 @@
 //! uniqueness, runs `canvas` prepaint callbacks, and dispatches live pointer
 //! and keyboard events through `Context::listener`.
 
+mod common;
+
 use r2r_core::runtime_check::{run_tests_with_stubs, StubCrate};
 use r2r_gpui::compile;
 use r2r_gpui::emit::{self, invariants::verify_gpui_invariants};
@@ -13,30 +15,7 @@ use std::collections::BTreeMap;
 
 fn instrumented_stubs() -> Vec<StubCrate> {
     let gpui = StubCrate::new("gpui", INSTRUMENTED_GPUI_STUB);
-    let serde_json = StubCrate::new(
-        "serde_json",
-        r#"
-use std::collections::BTreeMap;
-pub type Map<K, V> = BTreeMap<K, V>;
-#[derive(Debug, Clone)]
-pub enum Value { Object(Map<String, Value>), Int(i64), Float(f64), Bool(bool), Str(String) }
-impl Value {
-    pub fn as_object(&self) -> Option<&Map<String, Value>> { match self { Self::Object(m) => Some(m), _ => None } }
-    pub fn as_i64(&self) -> Option<i64> { match self { Self::Int(v) => Some(*v), _ => None } }
-    pub fn as_f64(&self) -> Option<f64> { match self { Self::Float(v) => Some(*v), _ => None } }
-    pub fn as_bool(&self) -> Option<bool> { match self { Self::Bool(v) => Some(*v), _ => None } }
-    pub fn as_str(&self) -> Option<&str> { match self { Self::Str(v) => Some(v), _ => None } }
-}
-impl From<i64> for Value { fn from(v: i64) -> Self { Self::Int(v) } }
-impl From<i32> for Value { fn from(v: i32) -> Self { Self::Int(v as i64) } }
-impl From<f64> for Value { fn from(v: f64) -> Self { Self::Float(v) } }
-impl From<bool> for Value { fn from(v: bool) -> Self { Self::Bool(v) } }
-impl From<String> for Value { fn from(v: String) -> Self { Self::Str(v) } }
-pub fn from_str(_s: &str) -> Result<Value, String> { Ok(Value::Object(Map::new())) }
-pub fn to_string_pretty(_v: &Value) -> Result<String, String> { Ok("{}".to_string()) }
-"#,
-    );
-    vec![gpui, serde_json]
+    vec![gpui, common::serde_json_stub()]
 }
 
 const INSTRUMENTED_GPUI_STUB: &str = r##"

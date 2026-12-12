@@ -84,6 +84,7 @@ pub fn compile_mcp_body(
         used_bindings: BTreeSet::new(),
     };
     let (lets, tail) = lowerer.lower_stmts(&stmts, &mut env, expected_return.as_ref())?;
+    let tail = crate::reader::body_sql::coerce_serialized_tail(tail);
     let raw_code = if lets.is_empty() {
         tail.code
     } else {
@@ -153,8 +154,16 @@ impl<'a> McpBodyLowerer<'a> {
         env: &mut BTreeMap<String, Type>,
         expected: Option<&Type>,
     ) -> Result<(Vec<String>, LExpr), CompileError> {
-        let nodes: Vec<_> = stmts.body().iter().collect();
+        let raw_empty = stmts.body().is_empty();
+        let nodes: Vec<_> = stmts
+            .body()
+            .iter()
+            .filter(|n| !crate::reader::packs::is_pack_annotation_node(n))
+            .collect();
         if nodes.is_empty() {
+            if !raw_empty {
+                return Ok((Vec::new(), LExpr::str_lit(String::new())));
+            }
             return Err(self.bad(&stmts.location(), "E-BODY", "empty MCP body"));
         }
         let mut lets = Vec::new();
@@ -380,6 +389,9 @@ impl<'a> McpBodyLowerer<'a> {
         if let Some(unless_node) = node.as_unless_node() {
             return self.lower_unless_expr(&unless_node, env, expected);
         }
+        if let Some(case_node) = node.as_case_node() {
+            return self.lower_case_expr(&case_node, env, expected);
+        }
         if let Some(arr) = node.as_array_node() {
             return self.lower_array(&arr, env, expected);
         }
@@ -411,6 +423,19 @@ impl<'a> McpBodyLowerer<'a> {
                 env.keys().map(String::as_str),
             ))
         }
+    }
+
+    pub(super) fn register_regex(
+        &self,
+        re: &ruby_prism::RegularExpressionNode<'a>,
+    ) -> Result<String, CompileError> {
+        let raw = std::str::from_utf8(re.unescaped())
+            .map_err(|_| self.bad(&re.location(), "E-REGEX", "regex literal is not valid UTF-8"))?;
+        let flags = r2r_core::regex_translate::RegexFlags::from_closing_slice(re.closing_loc().as_slice());
+        let index = r2r_core::diagnostic::LineIndex::new(self.ctx.source);
+        let span = prism_util::node_span(&index, self.ctx.source, &re.location());
+        let translated = r2r_core::regex_translate::translate_with_span(raw, flags, self.ctx.path, span)?;
+        Ok(crate::reader::body_ext::intern_body_regex(self.ctx.body_regexes, translated))
     }
 
 }

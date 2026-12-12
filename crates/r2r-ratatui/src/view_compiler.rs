@@ -1,16 +1,18 @@
 use crate::expr::{ExprCompiler, ExprConfig, Local};
 use crate::ir::{indent, SlotKind, Ty, ViewKind};
 use crate::reader::{ParsedApp, ParsedView};
+use crate::responsive::{responsive_constraint, responsive_render, ResponsiveGuard};
 use r2r_core::diagnostic::{CompileError, Diagnostic};
 use r2r_core::prism_util::{as_bool, as_i64, as_symbol, loc_byte_range, DslCall, ParsedFile};
 use std::collections::{BTreeMap, BTreeSet};
 
 const WIDGETS: &[&str] = &[
-    "vstack", "hstack", "pane", "text", "spacer", "list", "table", "tabs", "popup",
+    "vstack", "hstack", "pane", "text", "spacer", "list", "table", "tabs", "popup", "bar_chart", "sparkline",
+    "canvas",
 ];
 
-const CONSTRAINT_KEYS: &[&str] = &["len", "fill", "pct", "percent", "min", "max", "h", "w"];
-const STYLE_KEYS: &[&str] = &[
+pub(crate) const CONSTRAINT_KEYS: &[&str] = &["len", "fill", "pct", "percent", "min", "max", "h", "w", "min_width", "min_height"];
+pub(crate) const STYLE_KEYS: &[&str] = &[
     "fg",
     "color",
     "bg",
@@ -20,7 +22,7 @@ const STYLE_KEYS: &[&str] = &[
     "underlined",
     "reversed",
 ];
-const BLOCK_KEYS: &[&str] = &["title", "borders", "border_type", "border_color", "padding"];
+pub(crate) const BLOCK_KEYS: &[&str] = &["title", "borders", "border_type", "border_color", "padding"];
 
 const ANSI_COLORS: &[(&str, &str)] = &[
     ("black", "Color::Black"),
@@ -65,7 +67,7 @@ const ALIGNMENTS: &[(&str, &str)] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Direction {
+pub(crate) enum Direction {
     Vertical,
     Horizontal,
 }
@@ -83,7 +85,7 @@ pub struct ViewCompiler<'a, 'b> {
     view: &'b ParsedView<'a>,
     children: Vec<String>,
     tmp: usize,
-    expr: ExprCompiler<'a, 'b>,
+    pub(crate) expr: ExprCompiler<'a, 'b>,
 }
 
 impl<'a, 'b> ViewCompiler<'a, 'b> {
@@ -143,12 +145,12 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         })
     }
 
-    fn fresh(&mut self, base: &str) -> String {
+    pub(crate) fn fresh(&mut self, base: &str) -> String {
         self.tmp += 1;
         format!("__{base}_{}", self.tmp)
     }
 
-    fn bad(&self, loc: &ruby_prism::Location<'_>, code: &str, message: impl Into<String>) -> CompileError {
+    pub(crate) fn bad(&self, loc: &ruby_prism::Location<'_>, code: &str, message: impl Into<String>) -> CompileError {
         let (start, end) = loc_byte_range(self.parsed.source, loc);
         Diagnostic::bad(
             &self.parsed.path,
@@ -162,7 +164,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         )
     }
 
-    fn bad_suggest<I, S>(
+    pub(crate) fn bad_suggest<I, S>(
         &self,
         loc: &ruby_prism::Location<'_>,
         code: &str,
@@ -187,7 +189,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         )
     }
 
-    fn parse_call(&self, call: &ruby_prism::CallNode<'a>) -> Result<DslCall<'a>, CompileError> {
+    pub(crate) fn parse_call(&self, call: &ruby_prism::CallNode<'a>) -> Result<DslCall<'a>, CompileError> {
         if call.receiver().is_some() {
             return Err(self.bad(
                 &call.location(),
@@ -203,7 +205,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         )
     }
 
-    fn only_keys(&self, call: &DslCall<'a>, allowed: &[&str]) -> Result<(), CompileError> {
+    pub(crate) fn only_keys(&self, call: &DslCall<'a>, allowed: &[&str]) -> Result<(), CompileError> {
         for (k, _, v) in &call.kw {
             if !allowed.contains(&k.as_str()) {
                 return Err(self.bad_suggest(
@@ -218,20 +220,14 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         Ok(())
     }
 
-    fn expect_sym(&self, node: &ruby_prism::Node<'a>, what: &str) -> Result<String, CompileError> {
-        as_symbol(node).ok_or_else(|| {
-            self.bad(&node.location(), "E-TUI-VIEW", format!("{what} must be a symbol"))
-        })
+    pub(crate) fn expect_sym(&self, node: &ruby_prism::Node<'a>, what: &str) -> Result<String, CompileError> {
+        as_symbol(node)
+            .ok_or_else(|| self.bad(&node.location(), "E-TUI-VIEW", format!("{what} must be a symbol")))
     }
 
     fn expect_bool(&self, node: &ruby_prism::Node<'a>, what: &str) -> Result<bool, CompileError> {
-        as_bool(node).ok_or_else(|| {
-            self.bad(
-                &node.location(),
-                "E-TUI-VIEW",
-                format!("{what} must be `true` or `false`"),
-            )
-        })
+        as_bool(node)
+            .ok_or_else(|| self.bad(&node.location(), "E-TUI-VIEW", format!("{what} must be `true` or `false`")))
     }
 
     fn is_overlay_stmt(&self, node: &ruby_prism::Node<'a>, seen: &BTreeSet<String>) -> bool {
@@ -355,10 +351,11 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         }
         let mut parts = Vec::new();
         if main.len() == 1 {
-            parts.push(self.compile_node(main[0], area_var)?);
+            let code = self.compile_node(main[0], area_var)?;
+            parts.push(self.guard_top_level(main[0], code, area_var)?);
         } else if main.len() > 1 {
             let owned: Vec<&ruby_prism::Node<'a>> = main;
-            parts.push(self.compile_stack_refs(Direction::Vertical, &owned, None, area_var)?);
+            parts.push(self.compile_stack_refs("Direction::Vertical", &owned, None, area_var)?);
         }
         for ov in overlays {
             parts.push(self.compile_node(ov, area_var)?);
@@ -442,44 +439,17 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
             "table" => self.compile_table(&call, area_var),
             "tabs" => self.compile_tabs(&call, area_var),
             "popup" => self.compile_popup(&call, area_var),
+            // chart widgets live in charts.rs; this stays a thin dispatch
+            "bar_chart" => self.compile_bar_chart(&call, area_var),
+            "sparkline" => self.compile_sparkline(&call, area_var),
+            "canvas" => self.compile_canvas(&call, area_var),
             _ => self.compile_child_view(&call, area_var),
         }
     }
 
-    fn compile_box_stack(
+    pub(crate) fn compile_stack_refs(
         &mut self,
-        dir: Direction,
-        call: &DslCall<'a>,
-        area_var: &str,
-    ) -> Result<String, CompileError> {
-        let mut allowed: Vec<&str> = CONSTRAINT_KEYS.to_vec();
-        allowed.push("gap");
-        self.only_keys(call, &allowed)?;
-        let Some(block) = call.block.as_ref() else {
-            return Err(self.bad(
-                &call.loc,
-                "E-TUI-VIEW",
-                format!("`{} do ... end` takes a block of child widgets", call.name),
-            ));
-        };
-        if !call.pos.is_empty() {
-            return Err(self.bad(
-                &call.loc,
-                "E-TUI-VIEW",
-                format!("`{} do ... end` takes a block of child widgets", call.name),
-            ));
-        }
-        let stmts = collect_stmts_opt(block.body().as_ref());
-        if stmts.is_empty() {
-            return Ok(String::new());
-        }
-        let refs: Vec<&ruby_prism::Node<'a>> = stmts.iter().collect();
-        self.compile_stack_refs(dir, &refs, call.kw_get("gap"), area_var)
-    }
-
-    fn compile_stack_refs(
-        &mut self,
-        dir: Direction,
+        direction_code: &str,
         stmts: &[&ruby_prism::Node<'a>],
         gap_node: Option<&ruby_prism::Node<'a>>,
         area_var: &str,
@@ -505,10 +475,6 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
             return Ok(rendered.join("\n"));
         }
 
-        let direction = match dir {
-            Direction::Vertical => "Direction::Vertical",
-            Direction::Horizontal => "Direction::Horizontal",
-        };
         let gap_code = match gap_node {
             Some(g) => {
                 let gv = self.expr.recv_typed(g, &Ty::I64)?;
@@ -526,11 +492,11 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         let mut nested_overlay_lines = Vec::new();
 
         for &child in &children {
-            let c = self.emit_constraint_collect(child, &cs_var)?;
+            let c = self.emit_constraint_collect(child, &cs_var, area_var)?;
             if !c.is_empty() {
                 collect_lines.push(c);
             }
-            let r = self.emit_child_render(child, &iter_var)?;
+            let r = self.emit_child_render(child, &iter_var, area_var)?;
             if !r.is_empty() {
                 render_lines.push(r);
             }
@@ -544,7 +510,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         out.push("{".to_string());
         out.push(indent(&collect_lines.join("\n"), 4));
         out.push(format!(
-            "    let {chunks_var} = Layout::default().direction({direction}).constraints({cs_var}){gap_code}.split({area_var});"
+            "    let {chunks_var} = Layout::default().direction({direction_code}).constraints({cs_var}){gap_code}.split({area_var});"
         ));
         out.push(indent(&render_lines.join("\n"), 4));
         for ov in nested_overlay_lines {
@@ -652,6 +618,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         &mut self,
         node: &ruby_prism::Node<'a>,
         cs_var: &str,
+        area_var: &str,
     ) -> Result<String, CompileError> {
         let empty = BTreeSet::new();
         if self.is_overlay_stmt(node, &empty) {
@@ -662,7 +629,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
             let then_stmts = collect_stmts_node(if_node.statements());
             let mut inner_parts = Vec::new();
             for s in &then_stmts {
-                let p = self.emit_constraint_collect(s, cs_var)?;
+                let p = self.emit_constraint_collect(s, cs_var, area_var)?;
                 if !p.is_empty() {
                     inner_parts.push(p);
                 }
@@ -673,14 +640,14 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
                     let else_stmts = collect_stmts_node(els.statements());
                     let mut ep = Vec::new();
                     for s in &else_stmts {
-                        let p = self.emit_constraint_collect(s, cs_var)?;
+                        let p = self.emit_constraint_collect(s, cs_var, area_var)?;
                         if !p.is_empty() {
                             ep.push(p);
                         }
                     }
                     out.push_str(&format!(" else {{\n{}\n}}", indent(&ep.join("\n"), 4)));
                 } else if sub.as_if_node().is_some() {
-                    let ec = self.emit_constraint_collect(&sub, cs_var)?;
+                    let ec = self.emit_constraint_collect(&sub, cs_var, area_var)?;
                     out.push_str(&format!(" else {ec}"));
                 }
             }
@@ -691,7 +658,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
             let then_stmts = collect_stmts_node(unless_node.statements());
             let mut inner_parts = Vec::new();
             for s in &then_stmts {
-                let p = self.emit_constraint_collect(s, cs_var)?;
+                let p = self.emit_constraint_collect(s, cs_var, area_var)?;
                 if !p.is_empty() {
                     inner_parts.push(p);
                 }
@@ -704,7 +671,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
                 let else_stmts = collect_stmts_node(els.statements());
                 let mut ep = Vec::new();
                 for s in &else_stmts {
-                    let p = self.emit_constraint_collect(s, cs_var)?;
+                    let p = self.emit_constraint_collect(s, cs_var, area_var)?;
                     if !p.is_empty() {
                         ep.push(p);
                     }
@@ -714,8 +681,8 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
             return Ok(out);
         }
         if let Some(call) = node.as_call_node() {
-            let c = self.constraint_of(&call)?;
-            return Ok(format!("{cs_var}.push({c});"));
+            let (constraint, guard) = self.constraint_of(&call)?;
+            return Ok(responsive_constraint(cs_var, &constraint, guard.as_ref(), area_var));
         }
         Err(self.bad(
             &node.location(),
@@ -728,6 +695,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         &mut self,
         node: &ruby_prism::Node<'a>,
         iter_var: &str,
+        area_var: &str,
     ) -> Result<String, CompileError> {
         let empty = BTreeSet::new();
         if self.is_overlay_stmt(node, &empty) {
@@ -738,7 +706,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
             let then_stmts = collect_stmts_node(if_node.statements());
             let mut inner_parts = Vec::new();
             for s in &then_stmts {
-                let p = self.emit_child_render(s, iter_var)?;
+                let p = self.emit_child_render(s, iter_var, area_var)?;
                 if !p.is_empty() {
                     inner_parts.push(p);
                 }
@@ -749,14 +717,14 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
                     let else_stmts = collect_stmts_node(els.statements());
                     let mut ep = Vec::new();
                     for s in &else_stmts {
-                        let p = self.emit_child_render(s, iter_var)?;
+                        let p = self.emit_child_render(s, iter_var, area_var)?;
                         if !p.is_empty() {
                             ep.push(p);
                         }
                     }
                     out.push_str(&format!(" else {{\n{}\n}}", indent(&ep.join("\n"), 4)));
                 } else if sub.as_if_node().is_some() {
-                    let ec = self.emit_child_render(&sub, iter_var)?;
+                    let ec = self.emit_child_render(&sub, iter_var, area_var)?;
                     out.push_str(&format!(" else {ec}"));
                 }
             }
@@ -767,7 +735,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
             let then_stmts = collect_stmts_node(unless_node.statements());
             let mut inner_parts = Vec::new();
             for s in &then_stmts {
-                let p = self.emit_child_render(s, iter_var)?;
+                let p = self.emit_child_render(s, iter_var, area_var)?;
                 if !p.is_empty() {
                     inner_parts.push(p);
                 }
@@ -780,7 +748,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
                 let else_stmts = collect_stmts_node(els.statements());
                 let mut ep = Vec::new();
                 for s in &else_stmts {
-                    let p = self.emit_child_render(s, iter_var)?;
+                    let p = self.emit_child_render(s, iter_var, area_var)?;
                     if !p.is_empty() {
                         ep.push(p);
                     }
@@ -789,12 +757,14 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
             }
             return Ok(out);
         }
-        if node.as_call_node().is_some() {
+        if let Some(call_node) = node.as_call_node() {
             let slot_var = self.fresh("slot");
             let body = self.compile_node(node, &slot_var)?;
             if body.is_empty() {
                 return Ok(format!("let _ = {iter_var}.next();"));
             }
+            let guard = self.responsive_guard(&self.parse_call(&call_node)?)?;
+            let body = responsive_render(body, guard.as_ref(), area_var);
             return Ok(format!(
                 "if let Some({slot_var}) = {iter_var}.next() {{\n{}\n}}",
                 indent(&body, 4)
@@ -807,11 +777,16 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         ))
     }
 
-    fn constraint_of(&mut self, call_node: &ruby_prism::CallNode<'a>) -> Result<String, CompileError> {
+    fn constraint_of(
+        &mut self,
+        call_node: &ruby_prism::CallNode<'a>,
+    ) -> Result<(String, Option<ResponsiveGuard>), CompileError> {
         let call = self.parse_call(call_node)?;
+        let guard = self.responsive_guard(&call)?;
         let present: Vec<&str> = CONSTRAINT_KEYS
             .iter()
             .copied()
+            .filter(|k| !matches!(*k, "min_width" | "min_height"))
             .filter(|k| call.kw_get(k).is_some())
             .collect();
         if present.len() > 1 {
@@ -825,28 +800,31 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
                 ),
             ));
         }
-        let Some(&k) = present.first() else {
-            return Ok("Constraint::Fill(1)".to_string());
-        };
-        let node = call.kw_get(k).expect("checked");
-        let val = format!(
-            "{}.clamp(0, u16::MAX as i64) as u16",
-            self.expr.recv_typed(node, &Ty::I64)?
-        );
-        match k {
-            "len" | "h" | "w" => Ok(format!("Constraint::Length({val})")),
-            "fill" => Ok(format!("Constraint::Fill({val})")),
-            "pct" | "percent" => {
-                let p = format!(
-                    "{}.clamp(0, 100) as u16",
+        let constraint = match present.first() {
+            None => "Constraint::Fill(1)".to_string(),
+            Some(&k) => {
+                let node = call.kw_get(k).expect("checked");
+                let val = format!(
+                    "{}.clamp(0, u16::MAX as i64) as u16",
                     self.expr.recv_typed(node, &Ty::I64)?
                 );
-                Ok(format!("Constraint::Percentage({p})"))
+                match k {
+                    "len" | "h" | "w" => format!("Constraint::Length({val})"),
+                    "fill" => format!("Constraint::Fill({val})"),
+                    "pct" | "percent" => {
+                        let p = format!(
+                            "{}.clamp(0, 100) as u16",
+                            self.expr.recv_typed(node, &Ty::I64)?
+                        );
+                        format!("Constraint::Percentage({p})")
+                    }
+                    "min" => format!("Constraint::Min({val})"),
+                    "max" => format!("Constraint::Max({val})"),
+                    _ => unreachable!(),
+                }
             }
-            "min" => Ok(format!("Constraint::Min({val})")),
-            "max" => Ok(format!("Constraint::Max({val})")),
-            _ => unreachable!(),
-        }
+        };
+        Ok((constraint, guard))
     }
 
     fn compile_pane(&mut self, call: &DslCall<'a>, area_var: &str) -> Result<String, CompileError> {
@@ -1431,7 +1409,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         ))
     }
 
-    fn compile_items_source(
+    pub(crate) fn compile_items_source(
         &mut self,
         node: &ruby_prism::Node<'a>,
     ) -> Result<(String, String), CompileError> {
@@ -1602,7 +1580,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         Ok((format!("vec![{}]", parts.join(", ")), parts.len()))
     }
 
-    fn build_block(
+    pub(crate) fn build_block(
         &mut self,
         call: &DslCall<'a>,
         default_borders: &str,
@@ -1659,7 +1637,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         Ok(chain)
     }
 
-    fn build_style(&mut self, call: &DslCall<'a>) -> Result<Option<String>, CompileError> {
+    pub(crate) fn build_style(&mut self, call: &DslCall<'a>) -> Result<Option<String>, CompileError> {
         let mut parts = Vec::new();
         if let Some(fg_node) = call.kw_get("fg").or_else(|| call.kw_get("color")) {
             let col = self.compile_color(fg_node)?;
@@ -1732,7 +1710,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
         Ok(format!("Style::default(){}", parts.join("")))
     }
 
-    fn compile_color(&mut self, node: &ruby_prism::Node<'a>) -> Result<String, CompileError> {
+    pub(crate) fn compile_color(&mut self, node: &ruby_prism::Node<'a>) -> Result<String, CompileError> {
         if let Some(name) = as_symbol(node) {
             if let Some(&(_, ansi)) = ANSI_COLORS.iter().find(|(k, _)| *k == name.as_str()) {
                 return Ok(ansi.to_string());
@@ -1757,7 +1735,7 @@ impl<'a, 'b> ViewCompiler<'a, 'b> {
     }
 }
 
-fn collect_stmts_opt<'a>(body: Option<&ruby_prism::Node<'a>>) -> Vec<ruby_prism::Node<'a>> {
+pub(crate) fn collect_stmts_opt<'a>(body: Option<&ruby_prism::Node<'a>>) -> Vec<ruby_prism::Node<'a>> {
     let Some(node) = body else {
         return Vec::new();
     };
@@ -1775,11 +1753,11 @@ fn collect_stmts_node<'a>(stmts: Option<ruby_prism::StatementsNode<'a>>) -> Vec<
     }
 }
 
-fn has_any_key(call: &DslCall<'_>, keys: &[&str]) -> bool {
+pub(crate) fn has_any_key(call: &DslCall<'_>, keys: &[&str]) -> bool {
     call.kw.iter().any(|(k, _, _)| keys.contains(&k.as_str()))
 }
 
-fn concat_slices<'a>(slices: &[&[&'a str]]) -> Vec<&'a str> {
+pub(crate) fn concat_slices<'a>(slices: &[&[&'a str]]) -> Vec<&'a str> {
     let mut out = Vec::new();
     for s in slices {
         out.extend_from_slice(s);

@@ -1,0 +1,258 @@
+core "lsp_protocol", version: "0.1.0" do
+  set :profile, :no_std_core
+  set :rust, :none
+
+  const :MAX_LSP_FRAME_BYTES, :u64, 16_777_216
+  const :PHASE_UNINITIALIZED, :u64, 0
+  const :PHASE_INITIALIZED, :u64, 1
+  const :PHASE_SHUTTING_DOWN, :u64, 2
+  const :PHASE_EXITED_OK, :u64, 3
+  const :PHASE_EXITED_ERR, :u64, 4
+
+  const :METHOD_INITIALIZE, :u64, 1
+  const :METHOD_SHUTDOWN, :u64, 2
+  const :METHOD_EXIT, :u64, 3
+  const :METHOD_OTHER_REQ, :u64, 4
+
+  const :ERR_NOT_INITIALIZED, :i64, -32_002
+  const :ERR_INVALID_REQUEST, :i64, -32_600
+
+  state :LspSession do
+    field :phase, :u64, default: 0, min: 0, max: 4
+    invariant :valid_phase do |s|
+      s.phase <= PHASE_EXITED_ERR
+    end
+  end
+
+  fn :next_phase, returns: :u64 do
+    param :phase, :u64
+    param :method, :u64
+    body do |phase, method|
+      if phase == PHASE_UNINITIALIZED
+        if method == METHOD_INITIALIZE
+          PHASE_INITIALIZED
+        elsif method == METHOD_EXIT
+          PHASE_EXITED_ERR
+        else
+          PHASE_UNINITIALIZED
+        end
+      elsif phase == PHASE_INITIALIZED
+        if method == METHOD_SHUTDOWN
+          PHASE_SHUTTING_DOWN
+        elsif method == METHOD_EXIT
+          PHASE_EXITED_ERR
+        else
+          PHASE_INITIALIZED
+        end
+      elsif phase == PHASE_SHUTTING_DOWN
+        if method == METHOD_EXIT
+          PHASE_EXITED_OK
+        else
+          PHASE_SHUTTING_DOWN
+        end
+      else
+        phase
+      end
+    end
+  end
+
+  fn :exit_code_for_phase, returns: :u64 do
+    param :phase, :u64
+    body do |phase|
+      if phase == PHASE_SHUTTING_DOWN
+        0
+      else
+        1
+      end
+    end
+  end
+
+  fn :request_error_code, returns: :i64 do
+    param :phase, :u64
+    param :method, :u64
+    body do |phase, method|
+      if phase == PHASE_UNINITIALIZED
+        if method == METHOD_INITIALIZE || method == METHOD_EXIT
+          0
+        else
+          ERR_NOT_INITIALIZED
+        end
+      elsif phase == PHASE_SHUTTING_DOWN
+        if method == METHOD_EXIT
+          0
+        else
+          ERR_INVALID_REQUEST
+        end
+      elsif phase == PHASE_INITIALIZED
+        0
+      else
+        ERR_INVALID_REQUEST
+      end
+    end
+  end
+
+  fn :utf16_units_for_codepoint, returns: :u64 do
+    param :cp, :u64
+    body do |cp|
+      if cp <= 65_535
+        1
+      else
+        2
+      end
+    end
+  end
+
+  fn :norm_end_line, returns: :u32 do
+    param :sl, :u32
+    param :sc, :u32
+    param :el, :u32
+    param :ec, :u32
+    body do |sl, sc, el, ec|
+      if el < sl || (el == sl && ec <= sc)
+        sl
+      else
+        el
+      end
+    end
+  end
+
+  fn :norm_end_col, returns: :u32 do
+    param :sl, :u32
+    param :sc, :u32
+    param :el, :u32
+    param :ec, :u32
+    body do |sl, sc, el, ec|
+      if el < sl || (el == sl && ec <= sc)
+        sc.saturating_add(1)
+      else
+        ec
+      end
+    end
+  end
+
+  fn :frame_len_allowed, returns: :bool do
+    param :len, :u64
+    body do |len|
+      len <= MAX_LSP_FRAME_BYTES
+    end
+  end
+
+  fn :token_delta_line, returns: :u32 do
+    param :prev_line, :u32
+    param :next_line, :u32
+    body do |prev_line, next_line|
+      next_line.saturating_sub(prev_line)
+    end
+  end
+
+  fn :token_delta_start, returns: :u32 do
+    param :prev_line, :u32
+    param :prev_col, :u32
+    param :next_line, :u32
+    param :next_col, :u32
+    body do |prev_line, prev_col, next_line, next_col|
+      if next_line == prev_line
+        next_col.saturating_sub(prev_col)
+      else
+        next_col
+      end
+    end
+  end
+
+  fn :token_delta_reconstruct_line, returns: :u32 do
+    param :prev_line, :u32
+    param :delta_line, :u32
+    body do |prev_line, delta_line|
+      prev_line.saturating_add(delta_line)
+    end
+  end
+
+  fn :token_delta_reconstruct_col, returns: :u32 do
+    param :prev_col, :u32
+    param :delta_line, :u32
+    param :delta_start, :u32
+    body do |prev_col, delta_line, delta_start|
+      if delta_line == 0
+        prev_col.saturating_add(delta_start)
+      else
+        delta_start
+      end
+    end
+  end
+
+  law :lifecycle_exit_zero_iff_shutdown, cases: 64 do
+    forall :phase, :u64, min: 0, max: 2
+    body do |phase|
+      nxt = next_phase(phase, METHOD_EXIT)
+      code = exit_code_for_phase(phase)
+      if phase == PHASE_SHUTTING_DOWN
+        nxt == PHASE_EXITED_OK && code == 0
+      else
+        nxt == PHASE_EXITED_ERR && code == 1
+      end
+    end
+  end
+
+  law :lifecycle_pre_init_rejects_requests, cases: 64 do
+    forall :method, :u64, min: 2, max: 8
+    body do |method|
+      code = request_error_code(PHASE_UNINITIALIZED, method)
+      if method == METHOD_EXIT
+        code == 0
+      else
+        code == ERR_NOT_INITIALIZED
+      end
+    end
+  end
+
+  law :utf16_codepoint_width, cases: 128 do
+    forall :cp, :u64, min: 0, max: 1_114_111
+    body do |cp|
+      w = utf16_units_for_codepoint(cp)
+      if cp <= 65_535
+        w == 1
+      else
+        w == 2
+      end
+    end
+  end
+
+  law :range_non_inversion, cases: 128 do
+    forall :sl, :u32, min: 0, max: 10_000
+    forall :sc, :u32, min: 0, max: 10_000
+    forall :el, :u32, min: 0, max: 10_000
+    forall :ec, :u32, min: 0, max: 10_000
+    body do |sl, sc, el, ec|
+      nl = norm_end_line(sl, sc, el, ec)
+      nc = norm_end_col(sl, sc, el, ec)
+      nl > sl || (nl == sl && nc >= sc)
+    end
+  end
+
+  law :frame_len_bounded, cases: 128 do
+    forall :len, :u64, min: 0, max: 33_554_432
+    body do |len|
+      frame_len_allowed(len) == (len <= MAX_LSP_FRAME_BYTES)
+    end
+  end
+
+  law :token_delta_reconstruct, cases: 128 do
+    forall :prev_line, :u32, min: 0, max: 1_000
+    forall :prev_col, :u32, min: 0, max: 1_000
+    forall :d_line, :u32, min: 0, max: 500
+    forall :d_col, :u32, min: 0, max: 500
+    body do |prev_line, prev_col, d_line, d_col|
+      next_line = prev_line.saturating_add(d_line)
+      next_col = if d_line == 0
+        prev_col.saturating_add(d_col)
+      else
+        d_col
+      end
+      dl = token_delta_line(prev_line, next_line)
+      ds = token_delta_start(prev_line, prev_col, next_line, next_col)
+      rec_line = token_delta_reconstruct_line(prev_line, dl)
+      rec_col = token_delta_reconstruct_col(prev_col, dl, ds)
+      rec_line == next_line && rec_col == next_col
+    end
+  end
+end

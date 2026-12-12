@@ -30,7 +30,8 @@ pub fn render(manifest: &BuildManifest) -> String {
     let unverified = !manifest.policy.pure_dsl
         || effs.contains(&Effect::Extern)
         || manifest.lockfile_audit.as_ref().is_some_and(|a| !a.passed)
-        || manifest.pqc_lockfile_audit.as_ref().is_some_and(|a| !a.passed);
+        || manifest.pqc_lockfile_audit.as_ref().is_some_and(|a| !a.passed)
+        || manifest.pcc_ledger.as_ref().is_some_and(|l| l.has_unverified_anneal_failure());
     let badge_label = if unverified { "UNVERIFIED" } else { "VERIFIED" };
     let badge_class = if unverified { "badge unverified" } else { "badge verified" };
     let flag = |present: bool| if present { "YES" } else if unverified { "UNVERIFIED" } else { "NO" };
@@ -64,11 +65,18 @@ pub fn render(manifest: &BuildManifest) -> String {
     let _ = writeln!(html, ".grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; background: var(--panel); border: 1px solid var(--border); padding: 12px; border-radius: 6px; }}");
     let _ = writeln!(html, ".kv dt {{ font-size: 0.78rem; color: var(--muted); text-transform: uppercase; }}");
     let _ = writeln!(html, ".kv dd {{ margin: 0; font-weight: 600; word-break: break-word; }}");
+    let _ = writeln!(html, ".pcc-ledger {{ margin-top: 20px; }}");
+    let _ = writeln!(html, ".pcc-block {{ background: var(--panel); border: 1px solid var(--border); padding: 12px; margin-top: 10px; border-radius: 6px; }}");
+    let _ = writeln!(html, ".pcc-block h3 {{ margin: 0 0 8px; font-size: 0.95rem; display: flex; align-items: center; gap: 8px; }}");
+    let _ = writeln!(html, ".pcc-badge {{ display: inline-block; padding: 2px 8px; font-weight: 700; font-size: 0.78rem; border-radius: 4px; letter-spacing: 0.04em; }}");
+    let _ = writeln!(html, ".pcc-block dl {{ display: grid; grid-template-columns: minmax(160px, 220px) 1fr; gap: 6px 14px; margin: 0; }}");
+    let _ = writeln!(html, ".pcc-block dt {{ font-size: 0.78rem; color: var(--muted); text-transform: uppercase; }}");
+    let _ = writeln!(html, ".pcc-block dd {{ margin: 0; font-weight: 600; word-break: break-word; }}");
     let _ = writeln!(html, "table {{ width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.9rem; }}");
     let _ = writeln!(html, "th, td {{ border: 1px solid var(--border); padding: 6px 8px; text-align: left; vertical-align: top; }}");
     let _ = writeln!(html, "th {{ background: var(--panel); font-weight: 700; }}");
     let _ = writeln!(html, "code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85em; word-break: break-all; }}");
-    let _ = writeln!(html, "@media print {{ body {{ padding: 0; }} main {{ max-width: none; }} .badge {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }} }}");
+    let _ = writeln!(html, "@media print {{ body {{ padding: 0; }} main {{ max-width: none; }} .badge, .pcc-badge {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }} }}");
     let _ = writeln!(html, "</style>");
     let _ = writeln!(html, "</head>");
     let _ = writeln!(html, "<body><main>");
@@ -104,6 +112,7 @@ pub fn render(manifest: &BuildManifest) -> String {
         ("filesystem_io", flag(effs.contains(&Effect::Io)).to_string()),
         ("db_write", flag(effs.contains(&Effect::DbWrite)).to_string()),
         ("crypto", flag(effs.contains(&Effect::Crypto)).to_string()),
+        ("proc", flag(effs.contains(&Effect::Proc)).to_string()),
         ("unvetted_rust_escapes", escapes_text.to_string()),
         ("invariants_passed", passes_text),
     ];
@@ -121,6 +130,10 @@ pub fn render(manifest: &BuildManifest) -> String {
     let _ = writeln!(html, "<div class=\"kv\"><dt>Total Cases</dt><dd>{}</dd></div>", manifest.laws_witness.total_cases);
     let _ = writeln!(html, "<div class=\"kv\"><dt>Non-Vacuous</dt><dd>{}</dd></div>", manifest.laws_witness.non_vacuous);
     let _ = writeln!(html, "</dl></section>");
+
+    if let Some(ledger) = &manifest.pcc_ledger {
+        html.push_str(&ledger.render_html_section());
+    }
 
     if let Some(budget) = &manifest.resource_budget {
         let _ = writeln!(html, "<section><h2>Resource Budget</h2><dl class=\"grid\">");

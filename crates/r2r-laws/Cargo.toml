@@ -1,0 +1,11 @@
+[package]
+name = "r2r-laws"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone, dialect-neutral property testing, Kani harness emission, Anneal proof bundles, and PCC ledgers"
+
+[dependencies]
+r2r-zero = { path = "../r2r-zero" }
+serde.workspace = true
+serde_json.workspace = true

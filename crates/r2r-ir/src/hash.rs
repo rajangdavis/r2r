@@ -12,6 +12,7 @@ use crate::module::{IrConst, IrFn, IrLaw, IrModule, IrParam, IrState};
 use crate::types::{ArithMode, IrEnum, IrField, IrNewtype, IrStruct, IrType, VariantPayload};
 
 const CANON_MAGIC: &[u8] = b"R2R-IR-CANON-V1\0";
+const CANON_QNAN_F32_BITS: u32 = 0x7fc0_0000;
 const CANON_QNAN_BITS: u64 = 0x7ff8_0000_0000_0000;
 
 /// Cryptographic digest receipt of a canonically encoded [`IrModule`].
@@ -93,6 +94,12 @@ pub fn canonical_encode(module: &IrModule) -> Vec<u8> {
     for st in states {
         buf.write_str(&st.name);
         encode_fields(&st.fields, &mut buf);
+        buf.write_uleb(st.field_defaults.len() as u64);
+        for (fname, expr) in &st.field_defaults {
+            buf.write_str(fname);
+            encode_expr(expr, &mut buf);
+        }
+        buf.write_opt_str(st.invariant_fn.as_deref());
     }
 
     let mut caps: Vec<&CapabilityDecl> = module.capabilities.iter().collect();
@@ -119,6 +126,7 @@ pub fn canonical_encode(module: &IrModule) -> Vec<u8> {
         encode_params(&func.params, &mut buf);
         encode_type(&func.ret, &mut buf);
         buf.write_uleb(u64::from(func.effects.bits()));
+        buf.write_opt_str(func.mut_self_state.as_deref());
         encode_stmts(&func.body, &mut buf);
     }
 
@@ -127,6 +135,7 @@ pub fn canonical_encode(module: &IrModule) -> Vec<u8> {
     buf.write_uleb(laws.len() as u64);
     for law in laws {
         buf.write_str(&law.name);
+        buf.write_u32(law.cases);
         encode_params(&law.params, &mut buf);
         encode_stmts(&law.body, &mut buf);
     }
@@ -173,10 +182,16 @@ impl CanonBuf {
         let n = encode_uleb128(value, &mut tmp).expect("10-byte uleb128 scratch");
         self.out.extend_from_slice(&tmp[..n]);
     }
+    fn write_u16(&mut self, v: u16) { self.out.extend_from_slice(&v.to_le_bytes()); }
     fn write_i32(&mut self, v: i32) { self.out.extend_from_slice(&v.to_le_bytes()); }
     fn write_i64(&mut self, v: i64) { self.out.extend_from_slice(&v.to_le_bytes()); }
+    fn write_i128(&mut self, v: i128) { self.out.extend_from_slice(&v.to_le_bytes()); }
     fn write_u32(&mut self, v: u32) { self.out.extend_from_slice(&v.to_le_bytes()); }
     fn write_u64(&mut self, v: u64) { self.out.extend_from_slice(&v.to_le_bytes()); }
+    fn write_f32(&mut self, v: f32) {
+        let bits = if v.is_nan() { CANON_QNAN_F32_BITS } else if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
+        self.out.extend_from_slice(&bits.to_le_bytes());
+    }
     fn write_f64(&mut self, v: f64) {
         let bits = if v.is_nan() {
             CANON_QNAN_BITS
@@ -191,6 +206,18 @@ impl CanonBuf {
         match v {
             None => self.write_u8(0),
             Some(n) => { self.write_u8(1); self.write_i64(n); }
+        }
+    }
+    fn write_opt_i128(&mut self, v: Option<i128>) {
+        match v {
+            None => self.write_u8(0),
+            Some(n) => { self.write_u8(1); self.write_i128(n); }
+        }
+    }
+    fn write_opt_str(&mut self, v: Option<&str>) {
+        match v {
+            None => self.write_u8(0),
+            Some(s) => { self.write_u8(1); self.write_str(s); }
         }
     }
     fn write_str(&mut self, s: &str) {
@@ -210,7 +237,12 @@ fn encode_fields(fields: &[IrField], buf: &mut CanonBuf) {
 
 fn encode_params(params: &[IrParam], buf: &mut CanonBuf) {
     buf.write_uleb(params.len() as u64);
-    for p in params { buf.write_str(&p.name); encode_type(&p.ty, buf); }
+    for p in params {
+        buf.write_str(&p.name);
+        encode_type(&p.ty, buf);
+        buf.write_opt_i128(p.min);
+        buf.write_opt_i128(p.max);
+    }
 }
 
 fn encode_arith_mode(mode: ArithMode, buf: &mut CanonBuf) {
@@ -238,6 +270,10 @@ fn encode_type(ty: &IrType, buf: &mut CanonBuf) {
         IrType::Option(inner) => { buf.write_u8(12); encode_type(inner, buf); }
         IrType::Result { ok, err } => { buf.write_u8(13); encode_type(ok, buf); encode_type(err, buf); }
         IrType::Named(name) => { buf.write_u8(14); buf.write_str(name); }
+        IrType::U8 => buf.write_u8(15),
+        IrType::U16 => buf.write_u8(16),
+        IrType::Usize => buf.write_u8(17),
+        IrType::F32 => buf.write_u8(18),
     }
 }
 
@@ -252,6 +288,10 @@ fn encode_lit(lit: &IrLit, buf: &mut CanonBuf) {
         IrLit::F64(v) => { buf.write_u8(6); buf.write_f64(*v); }
         IrLit::Str(s) => { buf.write_u8(7); buf.write_str(s); }
         IrLit::Bytes(b) => { buf.write_u8(8); buf.write_bytes(b); }
+        IrLit::U8(v) => { buf.write_u8(9); buf.write_u8(*v); }
+        IrLit::U16(v) => { buf.write_u8(10); buf.write_u16(*v); }
+        IrLit::Usize(v) => { buf.write_u8(11); buf.write_u64(*v as u64); }
+        IrLit::F32(v) => { buf.write_u8(12); buf.write_f32(*v); }
     }
 }
 
@@ -298,6 +338,12 @@ fn encode_stmts(stmts: &[IrStmt], buf: &mut CanonBuf) {
                 }
             }
             IrStmt::Expr(expr) => { buf.write_u8(6); encode_expr(expr, buf); }
+            IrStmt::AssignField { target, field, value } => {
+                buf.write_u8(7); buf.write_str(target); buf.write_str(field); encode_expr(value, buf);
+            }
+            IrStmt::AssignIndex { target, index, value } => {
+                buf.write_u8(8); buf.write_str(target); encode_expr(index, buf); encode_expr(value, buf);
+            }
         }
     }
 }
@@ -361,6 +407,22 @@ fn encode_expr(expr: &IrExpr, buf: &mut CanonBuf) {
             encode_expr(else_expr, buf);
         }
         IrExpr::Try(inner) => { buf.write_u8(12); encode_expr(inner, buf); }
+        IrExpr::Cast { expr, ty } => { buf.write_u8(13); encode_expr(expr, buf); encode_type(ty, buf); }
+        IrExpr::MethodCall { receiver, method, args } => {
+            buf.write_u8(14); encode_expr(receiver, buf); buf.write_str(method); encode_exprs(args, buf);
+        }
+        IrExpr::OptionLit(inner) => {
+            buf.write_u8(15);
+            match inner { None => buf.write_u8(0), Some(e) => { buf.write_u8(1); encode_expr(e, buf); } }
+        }
+        IrExpr::ArrayRepeat { value, len } => { buf.write_u8(16); encode_expr(value, buf); buf.write_uleb(*len as u64); }
+        IrExpr::Fold { start, end, inclusive, max_iters, init, acc_var, item_var, body } => {
+            buf.write_u8(17);
+            encode_expr(start, buf); encode_expr(end, buf); buf.write_bool(*inclusive);
+            buf.write_u64(*max_iters); encode_expr(init, buf);
+            buf.write_str(acc_var); buf.write_str(item_var); encode_stmts(body, buf);
+        }
+        IrExpr::Block(stmts) => { buf.write_u8(18); encode_stmts(stmts, buf); }
     }
 }
 

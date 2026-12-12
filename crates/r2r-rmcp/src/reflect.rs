@@ -119,6 +119,64 @@ pub fn build_reflection(ir: &McpIr) -> ReflectionTable {
         });
     }
 
+    for spec in &ir.structs {
+        let fields = spec
+            .fields
+            .iter()
+            .map(|(fname, ty)| ReflectField {
+                name: fname.clone(),
+                kind: "field".to_string(),
+                dsl_type: ty.rust_type(),
+                rust_type: ty.rust_type(),
+                optional: false,
+                constraints: ConstraintSummary::default(),
+            })
+            .collect();
+        types.push(ReflectType {
+            name: spec.name.clone(),
+            kind: "struct".to_string(),
+            line: spec.line,
+            fields,
+        });
+    }
+
+    for pack in &ir.packs {
+        let mut fields = Vec::new();
+        let meta = [
+            ("owns_tables", &pack.owns_tables),
+            ("depends_on", &pack.depends_on),
+            ("exports", &pack.exports),
+        ];
+        for (label, items) in meta {
+            if !items.is_empty() {
+                fields.push(ReflectField {
+                    name: label.to_string(),
+                    kind: "pack_meta".to_string(),
+                    dsl_type: items.join("|"),
+                    rust_type: format!("[{}]", items.join(", ")),
+                    optional: false,
+                    constraints: ConstraintSummary::default(),
+                });
+            }
+        }
+        if let Some(ref prefix) = pack.mount_prefix {
+            fields.push(ReflectField {
+                name: "mount_prefix".to_string(),
+                kind: "pack_meta".to_string(),
+                dsl_type: prefix.clone(),
+                rust_type: prefix.clone(),
+                optional: false,
+                constraints: ConstraintSummary::default(),
+            });
+        }
+        types.push(ReflectType {
+            name: format!("pack::{}", pack.name),
+            kind: "pack".to_string(),
+            line: pack.line,
+            fields,
+        });
+    }
+
     let mut entrypoints = Vec::new();
     for tool in &ir.tools {
         entrypoints.push(ReflectEntrypoint {
@@ -187,7 +245,7 @@ pub fn build_reflection(ir: &McpIr) -> ReflectionTable {
         }))
         .collect();
 
-    let helpers = ir
+    let mut helpers: Vec<ReflectHelper> = ir
         .helpers
         .iter()
         .map(|h| ReflectHelper {
@@ -202,6 +260,7 @@ pub fn build_reflection(ir: &McpIr) -> ReflectionTable {
             declared_effects: h.declared_effects.clone(),
         })
         .collect();
+    helpers.extend(r2r_core::type_defs::reflect_module_methods(&ir.modules, &ir.struct_impls));
 
     let externs = ir
         .externs

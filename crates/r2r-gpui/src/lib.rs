@@ -17,7 +17,7 @@ pub use emit::files as emit_files;
 pub use ir::UiIr;
 pub use reflect::build_reflection;
 
-use fragments::{LoadedSources, ParsedSources};
+use fragments::ParsedSources;
 use r2r_core::{CompileError, Domain, Profiler, ReflectionTable};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -33,7 +33,7 @@ pub fn compile_with_links(
     source: &str,
     links: &[ConnectedModule],
 ) -> Result<UiIr, CompileError> {
-    let loaded = LoadedSources::load(path, source)?;
+    let loaded = fragments::load(path, source)?;
     let parsed = ParsedSources::parse(&loaded)?;
     let raw = reader::read_sources(&parsed)?;
     analyzer::analyze_sources(&parsed, raw, links)
@@ -56,7 +56,7 @@ pub fn compile_with_links_profiled(
     profiler: &mut Profiler,
 ) -> Result<UiIr, CompileError> {
     let t0 = Instant::now();
-    let loaded = LoadedSources::load(path, source)?;
+    let loaded = fragments::load(path, source)?;
     let parsed = ParsedSources::parse(&loaded)?;
     let raw = reader::read_sources(&parsed)?;
     let micros = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);

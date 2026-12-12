@@ -280,6 +280,7 @@ end
             file: "app.rbst".to_string(),
             resolved_path: "app.rbst".to_string(),
         },
+        optional: false,
         line: 1,
     };
     let nsh_art = super::super::NativePartProvider
@@ -308,6 +309,7 @@ end
             file: "desk.rbst".to_string(),
             resolved_path: "desk.rbst".to_string(),
         },
+        optional: false,
         line: 1,
     };
     let gpui_art = super::super::NativePartProvider
@@ -377,4 +379,77 @@ end
         "Cargo.toml missing midir dep:\n{}",
         files["Cargo.toml"]
     );
+}
+
+#[test]
+fn compile_gpui_part_wires_lsp_link_from_provider_command() {
+    let ui_src = r#"ui "editor_ui" do
+  connected :language
+
+  record :Problem, key: :id do
+    field :id, :i64
+    field :path, :string
+    field :line, :i64
+    field :col, :i64
+    field :end_line, :i64
+    field :end_col, :i64
+    field :severity, :string
+    field :message, :string
+  end
+
+  state do
+    field :status, :string, default: "idle"
+    list :problems, of: :Problem
+  end
+
+  init do
+    Language.start
+  end
+
+  action :open_doc, path: :string, text: :string do
+    @status = path
+    Language.opened(path, text)
+  end
+
+  view :Main do
+    column :size_full do
+      text @status
+    end
+  end
+end
+"#;
+    let lsp_link = AnalyzedLink {
+        consumer: "editor".to_string(),
+        provider: "language".to_string(),
+        over: Transport::Lsp,
+        operations: Vec::new(),
+        provider_command: vec!["r2r".to_string(), "lsp".to_string()],
+        events_route: None,
+        line: 5,
+    };
+    let art = compile_gpui_part("editor.rbst", ui_src, &[lsp_link])
+        .expect("compile_gpui_part with Transport::Lsp link must succeed");
+    assert!(
+        art.extra_files.contains_key("lsp.rs"),
+        "composed GPUI part with LSP link must emit lsp.rs"
+    );
+    assert!(
+        art.module_rs.contains("pub mod lsp;"),
+        "mod.rs must declare pub mod lsp;:\n{}",
+        art.module_rs
+    );
+    assert!(
+        art.extra_files["state.rs"].contains("pub fn __language_published("),
+        "state.rs missing LSP diagnostic plumbing"
+    );
+    assert!(
+        art.extra_files["runtime.rs"].contains("pub fn drain_lsp("),
+        "runtime.rs missing drain_lsp plumbing"
+    );
+    assert!(
+        art.extra_files["runtime.rs"].contains(r#"&["r2r", "lsp"]"#),
+        "runtime.rs missing forwarded provider_command:\n{}",
+        art.extra_files["runtime.rs"]
+    );
+    assert!(art.deps.contains_key("serde_json"), "deps must include serde_json for LSP");
 }

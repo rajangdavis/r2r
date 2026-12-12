@@ -1,7 +1,12 @@
 use r2r_core::{CompilePolicy, Domain, InvariantSuite, Profiler};
 use r2r_tower::{
-    axum_layers_needs_gzip, compile, emit_axum_layers_rs, emit_files, emit_layers_rs,
-    validate_layers, LayerKind, TowerDomain, TowerLayerSpec,
+    axum_layers_has_csrf, axum_layers_needs_base64, axum_layers_needs_bytes,
+    axum_layers_needs_gzip, axum_layers_needs_outer_method_override, axum_layers_needs_ring,
+    axum_layers_needs_tower, compile, emit_axum_gzip_front_fn, emit_axum_layers_rs,
+    emit_axum_layers_rs_with_otel,
+    emit_files, emit_layers_rs, emit_trace_module, emit_trace_module_with_service,
+    otel_needs_ring_hex, validate_layers, LayerKind, TowerDomain,
+    TowerLayerSpec,
 };
 use std::collections::BTreeMap;
 
@@ -177,6 +182,16 @@ fn emit_axum_layers_wires_security_headers_sameorigin_and_outermost_gzip() {
     assert!(code.contains("axum::http::Method::HEAD"));
     assert!(code.contains("bytes.is_empty()"));
     assert!(code.contains("too_large"));
+    let sse_pos = code.find("text/event-stream").expect("apply_gzip_front must detect SSE");
+    let buf_pos = code.find("axum::body::to_bytes").expect("gzip body buffering present");
+    assert!(sse_pos < buf_pos, "SSE guard must short-circuit before body buffering");
+    assert!(code.contains("|| is_sse"));
+
+    let mut standalone_gz = String::new();
+    emit_axum_gzip_front_fn(&mut standalone_gz);
+    assert!(standalone_gz.contains("async fn apply_gzip_front("));
+    assert!(standalone_gz.contains("text/event-stream"));
+    assert!(standalone_gz.contains("|| is_sse"));
 
     let no_gzip = emit_axum_layers_rs(&layers[..1], false);
     assert!(no_gzip.contains("apply_security_headers"));
@@ -254,4 +269,318 @@ fn canonical_host_compile_time_refusals() {
             err.diagnostics
         );
     }
+}
+
+#[test]
+fn fetch_metadata_csrf_and_method_override_parse_and_predicates() {
+    let src = r##"
+middleware "secure_app" do
+  use_layer :fetch_metadata, skip_paths: "/webhooks,/up"
+  use_layer :csrf, cookie: "_app_csrf", header: "X-CSRF-Token", skip_paths: "/webhooks", secret_env: "APP_SECRET"
+  use_layer :method_override
+end
+"##;
+    let ir = compile("sec_app.rbst", src).unwrap();
+    assert_eq!(ir.layers.len(), 3);
+    assert_eq!(ir.layers[0].kind, LayerKind::FetchMetadata);
+    assert!(LayerKind::FetchMetadata.inferred_effects().is_empty());
+    assert_eq!(ir.layers[1].kind, LayerKind::Csrf);
+    assert_eq!(ir.layers[2].kind, LayerKind::MethodOverride);
+
+    // Full security stack predicates
+    assert!(!axum_layers_needs_gzip(&ir.layers));
+    assert!(axum_layers_has_csrf(&ir.layers));
+    assert!(axum_layers_needs_ring(&ir.layers));
+    assert!(axum_layers_needs_base64(&ir.layers));
+    assert!(axum_layers_needs_bytes(&ir.layers));
+    assert!(axum_layers_needs_tower(&ir.layers));
+    assert!(axum_layers_needs_outer_method_override(&ir.layers));
+
+    // FetchMetadata-only requires zero extra crates
+    let fm_only = &ir.layers[0..1];
+    assert!(!axum_layers_has_csrf(fm_only));
+    assert!(!axum_layers_needs_ring(fm_only));
+    assert!(!axum_layers_needs_base64(fm_only));
+    assert!(!axum_layers_needs_bytes(fm_only));
+    assert!(!axum_layers_needs_tower(fm_only));
+    assert!(!axum_layers_needs_outer_method_override(fm_only));
+
+    // CSRF-only needs ring + base64 + bytes, not tower/outer
+    let csrf_only = &ir.layers[1..2];
+    assert!(axum_layers_has_csrf(csrf_only));
+    assert!(axum_layers_needs_ring(csrf_only));
+    assert!(axum_layers_needs_base64(csrf_only));
+    assert!(axum_layers_needs_bytes(csrf_only));
+    assert!(!axum_layers_needs_tower(csrf_only));
+    assert!(!axum_layers_needs_outer_method_override(csrf_only));
+
+    // MethodOverride-only needs bytes + tower + outer, not ring/base64/csrf
+    let mo_only = &ir.layers[2..3];
+    assert!(!axum_layers_has_csrf(mo_only));
+    assert!(!axum_layers_needs_ring(mo_only));
+    assert!(!axum_layers_needs_base64(mo_only));
+    assert!(axum_layers_needs_bytes(mo_only));
+    assert!(axum_layers_needs_tower(mo_only));
+    assert!(axum_layers_needs_outer_method_override(mo_only));
+}
+
+#[test]
+fn fetch_metadata_csrf_and_method_override_refusals() {
+    let opt_cases = [
+        ("fm_empty_skip", r#"middleware "a" do use_layer :fetch_metadata, skip_paths: " , " end"#),
+        ("fm_bad_skip", r#"middleware "a" do fetch_metadata skip_paths: "/up,webhooks" end"#),
+        ("fm_int_skip", r#"middleware "a" do use_layer :fetch_metadata, skip_paths: 42 end"#),
+        ("fm_secret_env", r#"middleware "a" do use_layer :fetch_metadata, secret_env: "FOO" end"#),
+        ("csrf_empty_skip", r#"middleware "a" do use_layer :csrf, skip_paths: "" end"#),
+        ("csrf_bad_skip", r#"middleware "a" do use_layer :csrf, skip_paths: "webhooks" end"#),
+        ("csrf_empty_env", r#"middleware "a" do use_layer :csrf, secret_env: "   " end"#),
+    ];
+    for (name, src) in opt_cases {
+        let err = compile(&format!("{name}.rbst"), src)
+            .expect_err(&format!("expected failure for {name}"));
+        assert_eq!(err.diagnostics[0].code.as_deref(), Some("E-LAYER-OPT"), "case {name}");
+    }
+
+    let dup_cases = [
+        ("dup_fm", r#"middleware "a" do use_layer :fetch_metadata; fetch_metadata end"#),
+        ("dup_csrf", r#"middleware "a" do use_layer :csrf; csrf end"#),
+        ("dup_mo", r#"middleware "a" do use_layer :method_override; method_override end"#),
+    ];
+    for (name, src) in dup_cases {
+        let err = compile(&format!("{name}.rbst"), src)
+            .expect_err(&format!("expected duplicate refusal for {name}"));
+        assert_eq!(err.diagnostics[0].code.as_deref(), Some("E-DUP-LAYER"), "case {name}");
+    }
+}
+
+#[test]
+fn emit_axum_layers_security_and_method_override_code_shape_and_zero_diff() {
+    // Non-security stack emits zero CSRF / FetchMetadata / MethodOverride symbols
+    let plain_ir = compile(
+        "plain.rbst",
+        r##"middleware "plain" do rack_defaults security_headers: true; front cache_mb: 0 end"##,
+    )
+    .unwrap();
+    let plain_code = emit_axum_layers_rs(&plain_ir.layers, false);
+    for forbidden in [
+        "apply_fetch_metadata",
+        "apply_csrf",
+        "CsrfToken",
+        "init_csrf_key",
+        "MethodOverrideService",
+        "apply_outer_layers",
+        "ring::",
+        "base64::",
+        "tower::Service",
+    ] {
+        assert!(!plain_code.contains(forbidden), "unexpected `{forbidden}` in plain stack");
+    }
+
+    // Default CSRF constants
+    let def_csrf = compile("def_csrf.rbst", r##"middleware "d" do use_layer :csrf end"##).unwrap();
+    let def_code = emit_axum_layers_rs(&def_csrf.layers, false);
+    assert!(def_code.contains(r#"pub const CSRF_COOKIE_NAME: &str = "_trax_csrf";"#));
+    assert!(def_code.contains(r#"pub const CSRF_HEADER_NAME: &str = "x-csrf-token";"#));
+    assert!(def_code.contains(r#"pub const CSRF_SECRET_ENV: &str = "SECRET_KEY_BASE";"#));
+    assert!(def_code.contains("pub const CSRF_SKIP_PATHS: &[&str] = &[];"));
+    assert!(!def_code.contains("apply_fetch_metadata"));
+    assert!(!def_code.contains("MethodOverrideService"));
+
+    // Full combined stack
+    let full_src = r##"
+middleware "full_sec" do
+  set :force_ssl, true
+  rack_defaults security_headers: true
+  front cache_mb: 0
+  canonical_host host: "example.org"
+  use_layer :fetch_metadata, skip_paths: "/webhooks,/up"
+  use_layer :csrf, cookie: "_sid_csrf", header: "x-app-csrf", skip_paths: "/webhooks", secret_env: "MY_SECRET"
+  use_layer :method_override
+end
+"##;
+    let full_ir = compile("full_sec.rbst", full_src).unwrap();
+    let code = emit_axum_layers_rs(&full_ir.layers, full_ir.force_ssl);
+    assert!(!code.contains("unsafe"), "emitted middleware must contain zero unsafe");
+    assert!(code.contains(r#"pub const FETCH_METADATA_SKIP_PATHS: &[&str] = &["/webhooks", "/up"];"#));
+    assert!(code.contains(r#"pub const CSRF_COOKIE_NAME: &str = "_sid_csrf";"#));
+    assert!(code.contains(r#"pub const CSRF_HEADER_NAME: &str = "x-app-csrf";"#));
+    assert!(code.contains(r#"pub const CSRF_SECRET_ENV: &str = "MY_SECRET";"#));
+    assert!(code.contains(r#"pub const CSRF_SKIP_PATHS: &[&str] = &["/webhooks"];"#));
+    assert!(code.contains("pub struct CsrfToken(pub String);"));
+    assert!(code.contains("pub fn init_csrf_key() -> Result<(), String>"));
+    assert!(code.contains("pub fn init_csrf_key_from_bytes(secret: &[u8]) -> Result<(), String>"));
+    assert!(code.contains("ring::hkdf::HKDF_SHA256"));
+    assert!(code.contains(r#"b"trax:csrf:v1""#));
+    assert!(code.contains(r#"b"cookie-hmac""#));
+    assert!(code.contains("fn ct_eq("));
+    assert!(!code.contains("verify_slices_are_equal"));
+    assert!(code.contains("URL_SAFE_NO_PAD"));
+    assert!(code.contains("cross-site request blocked"));
+    assert!(code.contains("authenticity_token"));
+    assert!(code.contains("pub struct MethodOverrideService<S>"));
+    assert!(code.contains("pub fn apply_outer_layers(router: axum::Router) -> MethodOverrideService<axum::Router>"));
+    assert!(code.contains("x-http-method-override"));
+    assert!(code.contains(r#""_method""#));
+    assert!(code.contains("axum::body::to_bytes(body, 2 * 1024 * 1024)"));
+
+    // Layer attachment order in apply_layers (innermost to outermost)
+    let csrf_pos = code.find(".layer(axum::middleware::from_fn(apply_csrf))").unwrap();
+    let fm_pos = code.find(".layer(axum::middleware::from_fn(apply_fetch_metadata))").unwrap();
+    let sec_pos = code.find(".layer(axum::middleware::from_fn(apply_security_headers))").unwrap();
+    let gz_pos = code.find(".layer(axum::middleware::from_fn(apply_gzip_front))").unwrap();
+    let ch_pos = code.find(".layer(axum::middleware::from_fn(apply_canonical_host))").unwrap();
+    assert!(csrf_pos < fm_pos && fm_pos < sec_pos && sec_pos < gz_pos && gz_pos < ch_pos);
+
+    // Shared helpers emitted once (no duplicate fn definitions)
+    assert_eq!(code.matches("fn sec_fetch_site_allowed(").count(), 1);
+    assert_eq!(code.matches("fn extract_form_field(").count(), 1);
+    assert_eq!(code.matches("fn extract_multipart_field(").count(), 1);
+}
+
+#[test]
+fn emit_trace_and_request_id_layers_otel_w3c_and_zero_unsafe() {
+    assert!(emit_trace_module(false, false).is_empty());
+
+    let plain_ir = compile("plain_tr.rbst", r##"middleware "p" do use_layer :compression end"##).unwrap();
+    assert!(!otel_needs_ring_hex(&plain_ir.layers));
+    assert!(!axum_layers_needs_ring(&plain_ir.layers));
+    let plain_code = emit_axum_layers_rs(&plain_ir.layers, false);
+    assert!(!plain_code.contains("apply_trace"));
+    assert!(!plain_code.contains("apply_request_id"));
+
+    let trace_only = compile("tr.rbst", r##"middleware "t" do use_layer :trace end"##).unwrap();
+    assert!(otel_needs_ring_hex(&trace_only.layers));
+    assert!(axum_layers_needs_ring(&trace_only.layers));
+    let tr_code = emit_axum_layers_rs(&trace_only.layers, false);
+    assert!(!tr_code.contains("unsafe"));
+    assert!(tr_code.contains(".layer(axum::middleware::from_fn(apply_trace))"));
+    assert!(!tr_code.contains("apply_request_id"));
+    assert!(!tr_code.contains("pub struct RequestId"));
+    assert!(tr_code.contains("pub fn parse_traceparent("));
+    assert!(tr_code.contains("pub fn format_traceparent("));
+    assert!(tr_code.contains("OTEL_EXPORTER_OTLP_ENDPOINT"));
+    assert!(tr_code.contains("resourceSpans"));
+
+    let rid_only = compile("rid.rbst", r##"middleware "r" do use_layer :request_id end"##).unwrap();
+    assert!(otel_needs_ring_hex(&rid_only.layers));
+    assert!(axum_layers_needs_ring(&rid_only.layers));
+    let rid_code = emit_axum_layers_rs(&rid_only.layers, false);
+    assert!(!rid_code.contains("unsafe"));
+    assert!(rid_code.contains(".layer(axum::middleware::from_fn(apply_request_id))"));
+    assert!(rid_code.contains("pub struct RequestId(pub String);"));
+    assert!(!rid_code.contains("apply_trace"));
+    assert!(!rid_code.contains("parse_traceparent"));
+
+    let both_ir = compile(
+        "both.rbst",
+        r##"middleware "b" do
+  use_layer :security_headers
+  use_layer :trace
+  use_layer :request_id
+end"##,
+    )
+    .unwrap();
+    let both_code = emit_axum_layers_rs(&both_ir.layers, false);
+    assert!(!both_code.contains("unsafe"));
+    let sec_pos = both_code.find(".layer(axum::middleware::from_fn(apply_security_headers))").unwrap();
+    let tr_pos = both_code.find(".layer(axum::middleware::from_fn(apply_trace))").unwrap();
+    let rid_pos = both_code.find(".layer(axum::middleware::from_fn(apply_request_id))").unwrap();
+    assert!(sec_pos < tr_pos && tr_pos < rid_pos, "request_id must wrap outermost around trace");
+    assert!(both_code.contains("OTEL_SERVICE_NAME"));
+    assert!(both_code.contains("TRAX_OTEL_LOG"));
+    assert!(both_code.contains("x-request-id"));
+    assert!(both_code.contains("traceparent"));
+
+    // Extract and execute the emitted pure W3C traceparent / request_id / OTLP helpers via rustc.
+    let emitted = emit_trace_module(true, true);
+    let sanitize_start = emitted.find("pub fn sanitize_request_id(").unwrap();
+    let sanitize_end = emitted.find("#[derive(Debug, Clone, PartialEq, Eq)]\npub struct RequestId").unwrap();
+    let parse_start = emitted.find("fn is_lower_hex(").unwrap();
+    let parse_end = emitted.find("pub async fn export_otlp_span_http(").unwrap();
+    let harness = format!(
+        "#![forbid(unsafe_code)]\n{}\n{}\nfn main() {{\n\
+         assert_eq!(parse_traceparent(\"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\"),\n\
+             Some((\"4bf92f3577b34da6a3ce929d0e0e4736\".to_string(), \"00f067aa0ba902b7\".to_string(), \"01\".to_string())));\n\
+         assert_eq!(parse_traceparent(\"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\"), None);\n\
+         assert_eq!(parse_traceparent(\"00-00000000000000000000000000000000-00f067aa0ba902b7-01\"), None);\n\
+         assert_eq!(parse_traceparent(\"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01\"), None);\n\
+         assert_eq!(parse_traceparent(\"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01\"), None);\n\
+         assert_eq!(format_traceparent(\"4bf92f3577b34da6a3ce929d0e0e4736\", \"00f067aa0ba902b7\", \"01\"),\n\
+             \"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\");\n\
+         assert_eq!(sanitize_request_id(\"req-123_abc\"), Some(\"req-123_abc\".to_string()));\n\
+         assert_eq!(sanitize_request_id(\"bad\\r\\nid\"), None);\n\
+         assert_eq!(sanitize_request_id(\"\"), None);\n\
+         assert_eq!(sanitize_request_id(&\"a\".repeat(129)), None);\n\
+         assert_eq!(parse_otlp_http_endpoint(\"http://127.0.0.1:4318/v1/traces\"),\n\
+             Some((\"127.0.0.1:4318\".to_string(), \"127.0.0.1:4318\".to_string(), \"/v1/traces\".to_string())));\n\
+         assert_eq!(parse_otlp_http_endpoint(\"http://collector.local\"),\n\
+             Some((\"collector.local:80\".to_string(), \"collector.local\".to_string(), \"/v1/traces\".to_string())));\n\
+         assert_eq!(parse_otlp_http_endpoint(\"https://unsupported\"), None);\n\
+         let _ = unix_time_nanos();\n\
+        }}\n",
+        &emitted[sanitize_start..sanitize_end],
+        &emitted[parse_start..parse_end],
+    );
+    let tmp = std::env::temp_dir().join(format!("r2r_tower_trace_test_{}", std::process::id()));
+    let src_path = tmp.with_extension("rs");
+    let bin_path = tmp.with_extension("bin");
+    std::fs::write(&src_path, harness).unwrap();
+    let status = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "-D", "warnings", "-o"])
+        .arg(&bin_path)
+        .arg(&src_path)
+        .status()
+        .expect("invoke rustc");
+    assert!(status.success(), "emitted trace helpers failed to compile");
+    let run = std::process::Command::new(&bin_path).status().expect("run harness");
+    assert!(run.success(), "emitted trace helpers failed runtime assertions");
+    let _ = std::fs::remove_file(&src_path);
+    let _ = std::fs::remove_file(&bin_path);
+}
+
+#[test]
+fn emit_axum_layers_rs_with_otel_delegates_and_inlines_service_name() {
+    let both_ir = compile(
+        "both_otel.rbst",
+        r##"middleware "b" do
+  use_layer :security_headers
+  use_layer :trace
+  use_layer :request_id
+end"##,
+    )
+    .unwrap();
+
+    // When use_crate_otel == true, layers.rs delegates to crate::otel::apply_trace / apply_request_id
+    // and does NOT inline a duplicate trace module or task-local.
+    let delegated = emit_axum_layers_rs_with_otel(&both_ir.layers, false, true, Some("my-svc"));
+    assert!(!delegated.contains("unsafe"));
+    assert!(delegated.contains(".layer(axum::middleware::from_fn(crate::otel::apply_trace))"));
+    assert!(delegated.contains(".layer(axum::middleware::from_fn(crate::otel::apply_request_id))"));
+    assert!(!delegated.contains("CURRENT_TRACE"));
+    assert!(!delegated.contains("pub fn parse_traceparent("));
+    assert!(!delegated.contains("pub struct RequestId"));
+
+    // Even without explicit :trace layer, use_crate_otel == true attaches crate::otel::apply_trace.
+    let sec_only = compile(
+        "sec_only.rbst",
+        r##"middleware "s" do
+  use_layer :security_headers
+end"##,
+    )
+    .unwrap();
+    let delegated_sec =
+        emit_axum_layers_rs_with_otel(&sec_only.layers, false, true, Some("my-svc"));
+    assert!(delegated_sec.contains(".layer(axum::middleware::from_fn(crate::otel::apply_trace))"));
+    assert!(!delegated_sec.contains("crate::otel::apply_request_id"));
+
+    // When use_crate_otel == false, inline trace module is emitted with the custom service_name.
+    let inlined = emit_axum_layers_rs_with_otel(&both_ir.layers, false, false, Some("my-svc"));
+    assert!(!inlined.contains("unsafe"));
+    assert!(inlined.contains(".layer(axum::middleware::from_fn(apply_trace))"));
+    assert!(inlined.contains(".layer(axum::middleware::from_fn(apply_request_id))"));
+    assert!(inlined.contains(r#"DEFAULT_SERVICE_NAME: &str = "my-svc""#));
+    assert!(inlined.contains("pub fn parse_traceparent("));
+
+    let compat_svc = emit_trace_module_with_service(true, false, Some("custom-svc"));
+    assert!(compat_svc.contains(r#"DEFAULT_SERVICE_NAME: &str = "custom-svc""#));
 }

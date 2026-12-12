@@ -198,6 +198,7 @@ end
             max_binary_kb: Some(4096),
             max_rss_mb: Some(32),
             max_p99_ms: Some(15),
+            ..Default::default()
         })
     );
     assert!(table.types.iter().any(|t| t.name == "Status" && t.kind == "enum"));

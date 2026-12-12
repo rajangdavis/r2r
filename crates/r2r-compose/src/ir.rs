@@ -1,4 +1,4 @@
-use r2r_core::{CompileError, Effect};
+use r2r_core::{CompileError, Effect, ReflectionTable};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -155,6 +155,8 @@ impl Default for PartKind {
 pub struct PartSpec {
     pub name: String,
     pub kind: PartKind,
+    #[serde(default)]
+    pub optional: bool,
     pub line: usize,
 }
 
@@ -173,19 +175,21 @@ impl PartSpec {
                 dsl: dsl.into(),
                 crate_name: None,
             },
+            optional: false,
             line: 1,
         }
     }
     pub fn contract(name: impl Into<String>, operations: Vec<ContractOp>) -> Self {
-        Self { name: name.into(), kind: PartKind::Contract { operations }, line: 1 }
+        Self { name: name.into(), kind: PartKind::Contract { operations }, optional: false, line: 1 }
     }
     pub fn program(name: impl Into<String>, command: Vec<String>) -> Self {
-        Self { name: name.into(), kind: PartKind::Program { command }, line: 1 }
+        Self { name: name.into(), kind: PartKind::Program { command }, optional: false, line: 1 }
     }
+    pub fn optional(mut self, optional: bool) -> Self { self.optional = optional; self }
     pub fn is_contract(&self) -> bool { matches!(self.kind, PartKind::Contract { .. }) }
     pub fn is_program(&self) -> bool { matches!(self.kind, PartKind::Program { .. }) }
     pub fn dsl(&self) -> Option<&str> {
-        match &self.kind { PartKind::DomainFile { dsl, .. } => Some(dsl.as_str()), _ => None }
+        match &self.kind { PartKind::DomainFile { dsl, .. } => Some(normalize_dsl(dsl.as_str())), _ => None }
     }
     pub fn resolved_path(&self) -> Option<&str> {
         match &self.kind { PartKind::DomainFile { resolved_path, .. } => Some(resolved_path.as_str()), _ => None }
@@ -278,9 +282,109 @@ impl ConnectSpec {
 pub struct OutputSpec {
     pub kind: String,
     pub serves: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub serve_aliases: BTreeMap<String, String>,
     pub entry: Option<String>,
     pub connects: Vec<ConnectSpec>,
     pub line: usize,
+}
+
+/// Declared pack boundary and optional Cargo workspace member settings inside `compose`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposePackSpec {
+    pub manifest: r2r_core::packs::PackManifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crate_name: Option<String>,
+    #[serde(default)]
+    pub workspace: bool,
+}
+
+/// Scalar domain supported by executable composition property laws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LawScalar {
+    I64,
+    Bool,
+}
+
+impl LawScalar {
+    pub const fn rust_type(self) -> &'static str {
+        match self {
+            Self::I64 => "i64",
+            Self::Bool => "bool",
+        }
+    }
+    pub const fn as_dsl(self) -> &'static str {
+        match self {
+            Self::I64 => "i64",
+            Self::Bool => "bool",
+        }
+    }
+}
+
+/// Inclusive or exclusive integer sampling range for a forall binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LawRange {
+    pub start: i64,
+    pub end: i64,
+    pub inclusive: bool,
+}
+
+impl LawRange {
+    /// Number of distinct integer values covered by this range (always >= 1).
+    pub fn span(self) -> u64 {
+        let width = i128::from(self.end) - i128::from(self.start);
+        let count = if self.inclusive { width + 1 } else { width };
+        u64::try_from(count.max(1)).unwrap_or(u64::MAX)
+    }
+}
+
+/// One forall binding in a property law.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LawForall {
+    pub name: String,
+    pub scalar: LawScalar,
+    pub range: Option<LawRange>,
+    pub line: usize,
+}
+
+/// Declarative structural assertion inside a law block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LawAssertionKind {
+    RequireAcyclic { over: Transport },
+    RequirePure { over: Transport },
+    ForbidExternal,
+    RequireDirect { consumer: String, provider: String, ops: Vec<String> },
+    SharedProvider { provider: String, consumers: Vec<String>, over: Transport },
+    RequireOptional { part: String },
+}
+
+/// Structural law assertion with its source line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LawAssertion {
+    pub kind: LawAssertionKind,
+    pub line: usize,
+}
+
+/// Executable cross-boundary property body (forall bindings + assertion expression).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PropertyLaw {
+    pub foralls: Vec<LawForall>,
+    pub expr: String,
+    pub line: usize,
+}
+
+/// Declarative structural law or executable property law.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LawSpec {
+    pub name: String,
+    pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cases: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assertions: Vec<LawAssertion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property: Option<PropertyLaw>,
 }
 
 /// Top-level parsed IR for a compose unit.
@@ -291,6 +395,14 @@ pub struct ComposeIr {
     pub source: String,
     pub parts: Vec<PartSpec>,
     pub shapes: BTreeMap<String, ShapeSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packs: Vec<ComposePackSpec>,
+    #[serde(default)]
+    pub packs_workspace: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub laws: Vec<LawSpec>,
+    #[serde(default)]
+    pub pure_dsl: bool,
     pub output: OutputSpec,
     pub line: usize,
 }
@@ -354,7 +466,7 @@ pub trait PartProvider: Send + Sync {
         source: &str,
     ) -> Result<Option<PartArtifact>, CompileError>;
 
-    /// Optional hook receiving validated outgoing transport links (e.g. `over: :mcp`) for this consumer part.
+    /// Optional hook receiving validated outgoing transport links (`over: :mcp`, `over: :lsp`, and `over: :direct`) for this consumer part.
     fn compile_part_with_links(
         &self,
         part: &PartSpec,
@@ -375,6 +487,19 @@ pub trait PartProvider: Send + Sync {
     ) -> Result<Option<McpClientArtifact>, CompileError> {
         Ok(None)
     }
+
+    /// Optional hook returning the domain-neutral reflection table for a part.
+    ///
+    /// `r2r-compose` uses this to enforce transitive `set :rust, :none` across
+    /// every composed part (rust items, externs, and external crate escapes).
+    fn part_reflection(
+        &self,
+        _part: &PartSpec,
+        _resolved_path: &str,
+        _source: &str,
+    ) -> Result<Option<ReflectionTable>, CompileError> {
+        Ok(None)
+    }
 }
 
 /// Default provider used by ComposeDomain::standalone(); emits valid stub modules.
@@ -389,6 +514,16 @@ impl PartProvider for NoopPartProvider {
         _source: &str,
     ) -> Result<Option<PartArtifact>, CompileError> {
         Ok(None)
+    }
+}
+
+/// Normalize DSL aliases (`:axum` -> `"web"`, `:rmcp` -> `"mcp"`) to canonical compose DSL names.
+pub fn normalize_dsl(dsl: &str) -> &str {
+    match dsl {
+        "axum" => "web",
+        "rmcp" => "mcp",
+        "model" | "r2r-slm" | "slm_dsl" => "slm",
+        other => other,
     }
 }
 

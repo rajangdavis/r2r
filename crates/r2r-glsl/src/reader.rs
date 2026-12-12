@@ -1,6 +1,7 @@
 use crate::ir::{
-    FieldSpec, ParamSpec, StructSpec, UniformRange, UniformSpec, UniformValue, VaryingSpec,
+    FieldSpec, ParamSpec, StructSpec, UniformRange, UniformSpec, UniformValue, VaryingSpec, WorkgroupSpec,
 };
+pub use crate::reader_compute::{RawCompute, RawStorage};
 use crate::types::{GlslType, Precision, Target};
 use r2r_core::diagnostic::{CompileError, Diagnostic, LineIndex, Span};
 use r2r_core::prism_util;
@@ -8,34 +9,15 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 const SHADER_DECLS: &[&str] = &[
-    "set",
-    "precision",
-    "target",
-    "use",
-    "uniform",
-    "const",
-    "varying",
-    "struct",
-    "fn",
-    "vertex",
-    "fragment",
+    "set", "precision", "target", "use", "uniform", "storage", "workgroup",
+    "const", "varying", "struct", "fn", "vertex", "fragment", "compute",
 ];
-
 const FRAGMENT_DECLS: &[&str] = &[
-    "set",
-    "precision",
-    "target",
-    "use",
-    "uniform",
-    "const",
-    "varying",
-    "struct",
-    "fn",
+    "set", "precision", "target", "use", "uniform", "const", "varying", "struct", "fn",
 ];
-
 const UNIFORM_KWARGS: &[&str] = &["default", "range", "label"];
 const VALID_PRECISIONS: &[&str] = &["highp", "mediump"];
-const VALID_TARGETS: &[&str] = &["glsl_es300", "wgsl", "sksl"];
+const VALID_TARGETS: &[&str] = &["glsl_es300", "wgsl", "sksl", "msl"];
 
 /// Source location attached to untyped reader AST nodes.
 #[derive(Debug, Clone)]
@@ -83,8 +65,12 @@ pub struct RawShader {
     pub pqc_strict: bool,
     pub precision: Precision,
     pub targets: Vec<Target>,
+    pub has_explicit_targets: bool,
     pub uniforms: Vec<UniformSpec>,
     pub uniform_locs: Vec<RawLoc>,
+    pub storages: Vec<RawStorage>,
+    pub workgroups: Vec<WorkgroupSpec>,
+    pub workgroup_locs: Vec<RawLoc>,
     pub consts: Vec<RawConst>,
     pub varyings: Vec<VaryingSpec>,
     pub varying_locs: Vec<RawLoc>,
@@ -94,6 +80,7 @@ pub struct RawShader {
     pub fns: Vec<RawFnDef>,
     pub vertex: Option<RawStage>,
     pub fragment: Option<RawStage>,
+    pub compute: Option<RawCompute>,
     pub default_vertex: bool,
     pub root_loc: RawLoc,
 }
@@ -332,7 +319,7 @@ fn normalize_path(p: &Path) -> PathBuf {
     out
 }
 
-struct FileReader<'a> {
+pub(crate) struct FileReader<'a> {
     path: &'a str,
     source: &'a str,
     index: LineIndex,
@@ -340,7 +327,7 @@ struct FileReader<'a> {
 }
 
 impl<'a> FileReader<'a> {
-    fn loc(&self, loc: &ruby_prism::Location<'_>) -> RawLoc {
+    pub(crate) fn loc(&self, loc: &ruby_prism::Location<'_>) -> RawLoc {
         let (byte_start, byte_end) = prism_util::loc_byte_range(self.source, loc);
         let span = prism_util::node_span(&self.index, self.source, loc);
         RawLoc {
@@ -351,7 +338,7 @@ impl<'a> FileReader<'a> {
         }
     }
 
-    fn bad(
+    pub(crate) fn bad(
         &self,
         loc: &ruby_prism::Location<'_>,
         code: &str,
@@ -361,7 +348,7 @@ impl<'a> FileReader<'a> {
         CompileError::from_diagnostic(Diagnostic::at(self.path, span, code, message))
     }
 
-    fn bad_suggest<I, S>(
+    pub(crate) fn bad_suggest<I, S>(
         &self,
         loc: &ruby_prism::Location<'_>,
         code: &str,
@@ -522,6 +509,7 @@ fn read_file(
     let mut fns: Vec<RawFnDef> = Vec::new();
     let mut vertex: Option<RawStage> = None;
     let mut fragment: Option<RawStage> = None;
+    let mut comp = crate::reader_compute::ComputeDecls::default();
 
     let mut seen_uniforms = BTreeSet::new();
     let mut seen_consts = BTreeSet::new();
@@ -741,6 +729,9 @@ fn read_file(
                     }
                     fragment = Some(parse_stage(&fr, &call, "fragment")?);
                 }
+                "storage" | "workgroup" | "compute" => {
+                    comp.handle_decl(&fr, &call, decl_name.as_str(), is_fragment)?;
+                }
                 other => {
                     return Err(fr.bad_suggest(
                         &call.location(),
@@ -754,55 +745,25 @@ fn read_file(
         }
     }
 
-    if !is_fragment && fragment.is_none() {
-        return Err(fr.bad(
-            &root.location(),
-            "E-GLSL-NO-FRAGMENT",
-            format!("shader `{name}` must define a `fragment do ... end` block"),
-        ));
+    if !is_fragment && fragment.is_none() && comp.compute.is_none() {
+        return Err(fr.bad(&root.location(), "E-GLSL-NO-FRAGMENT", format!("shader `{name}` must define a `fragment do ... end` or `compute` block")));
     }
-
     let root_loc = fr.loc(&root.location());
-    let default_vertex = !is_fragment && vertex.is_none();
+    let default_vertex = !is_fragment && comp.compute.is_none() && vertex.is_none();
     if default_vertex && varyings.is_empty() {
-        varyings.push(VaryingSpec {
-            name: "v_uv".to_string(),
-            ty: GlslType::Vec2,
-            line: root_loc.span.line,
-        });
+        varyings.push(VaryingSpec { name: "v_uv".to_string(), ty: GlslType::Vec2, line: root_loc.span.line });
         varying_locs.push(root_loc.clone());
     }
-
-    let out_sources = if file_idx == 0 {
-        std::mem::take(sources)
-    } else {
-        Vec::new()
-    };
-
+    let out_sources = if file_idx == 0 { std::mem::take(sources) } else { Vec::new() };
+    let has_explicit_targets = targets.is_some();
+    let targets = targets.unwrap_or_else(|| if comp.compute.is_some() { vec![Target::Wgsl] } else { vec![Target::GlslEs300, Target::Wgsl] });
     Ok(RawShader {
-        name,
-        version,
-        path: path.to_string(),
-        sources: out_sources,
-        is_fragment,
-        pure_dsl,
-        fips_strict,
-        pqc_strict,
-        precision: precision.unwrap_or(Precision::Highp),
-        targets: targets.unwrap_or_else(|| vec![Target::GlslEs300, Target::Wgsl]),
-        uniforms,
-        uniform_locs,
-        consts,
-        varyings,
-        varying_locs,
-        structs,
-        struct_locs,
-        struct_field_locs,
-        fns,
-        vertex,
-        fragment,
-        default_vertex,
-        root_loc,
+        name, version, path: path.to_string(), sources: out_sources, is_fragment, pure_dsl,
+        fips_strict, pqc_strict, precision: precision.unwrap_or(Precision::Highp), targets,
+        has_explicit_targets, uniforms, uniform_locs, storages: comp.storages,
+        workgroups: comp.workgroups, workgroup_locs: comp.workgroup_locs, consts, varyings,
+        varying_locs, structs, struct_locs, struct_field_locs, fns, vertex, fragment,
+        compute: comp.compute, default_vertex, root_loc,
     })
 }
 
@@ -812,12 +773,12 @@ fn call_args<'a>(call: &ruby_prism::CallNode<'a>) -> Vec<ruby_prism::Node<'a>> {
         .unwrap_or_default()
 }
 
-type SplitArgs<'a> = (
+pub(crate) type SplitArgs<'a> = (
     Vec<ruby_prism::Node<'a>>,
     Vec<(String, ruby_prism::Location<'a>, ruby_prism::Node<'a>)>,
 );
 
-fn split_pos_kw<'a>(
+pub(crate) fn split_pos_kw<'a>(
     fr: &FileReader<'_>,
     call: &ruby_prism::CallNode<'a>,
 ) -> Result<SplitArgs<'a>, CompileError> {
@@ -1852,19 +1813,18 @@ fn parse_stage(
     })
 }
 
-fn parse_type(fr: &FileReader<'_>, node: &ruby_prism::Node<'_>) -> Result<GlslType, CompileError> {
+pub(crate) fn parse_type(fr: &FileReader<'_>, node: &ruby_prism::Node<'_>) -> Result<GlslType, CompileError> {
     if let Some(sym) = prism_util::as_symbol(node) {
         return Ok(GlslType::from_builtin(&sym).unwrap_or(GlslType::Struct(sym)));
     }
     if let Some(call) = node.as_call_node() {
         if call.receiver().is_none() && call.name().as_slice() == b"array" {
             let aargs = call_args(&call);
+            if aargs.len() == 1 {
+                return Ok(GlslType::RuntimeArray(Box::new(parse_type(fr, &aargs[0])?)));
+            }
             if aargs.len() != 2 {
-                return Err(fr.bad(
-                    &node.location(),
-                    "E-GLSL-TYPE",
-                    "`array` expects (element_type, positive_integer_size)",
-                ));
+                return Err(fr.bad(&node.location(), "E-GLSL-TYPE", "`array` expects (element_type) or (element_type, positive_integer_size)"));
             }
             let Some(sz) = prism_util::as_i64(&aargs[1]) else {
                 return Err(fr.bad(
@@ -1897,7 +1857,7 @@ fn parse_type(fr: &FileReader<'_>, node: &ruby_prism::Node<'_>) -> Result<GlslTy
     ))
 }
 
-fn extract_ident_sym(
+pub(crate) fn extract_ident_sym(
     fr: &FileReader<'_>,
     node: &ruby_prism::Node<'_>,
     label: &str,
@@ -1916,7 +1876,7 @@ fn extract_ident_sym(
     Ok(name)
 }
 
-fn lower_block_body(
+pub(crate) fn lower_block_body(
     fr: &FileReader<'_>,
     block: &ruby_prism::BlockNode<'_>,
 ) -> Result<Vec<RawStmt>, CompileError> {

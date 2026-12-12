@@ -2,7 +2,8 @@ use crate::connected::{merge_used_effects, UsedEffect};
 use crate::expr::{ExprCompiler, ExprConfig, Local};
 use crate::fragments::ParsedSources;
 use crate::ir::{
-    ActionSpec, KeyScope, LawParam, LawSpec, SlotKind, SlotSpec, TuiIr, Ty, ViewKind, ViewSpec,
+    ActionSpec, EventSubSpec, KeyScope, LawParam, LawSpec, SlotKind, SlotSpec, TuiIr, Ty, ViewKind,
+    ViewSpec,
 };
 use crate::reader::{ByteRange, ParsedAction, ParsedApp, ParsedLaw};
 use crate::view_compiler::ViewCompiler;
@@ -154,6 +155,7 @@ impl<'a, 'b> Analyzer<'a, 'b> {
 
         self.check_action_cycles()?;
         self.check_keys()?;
+        let event_subs = self.compile_event_subs()?;
 
         let mut compiled_views = Vec::with_capacity(self.app.views.len());
         for v in &self.app.views {
@@ -211,7 +213,47 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             bindings: self.app.bindings.clone(),
             connected: self.app.connected.clone(),
             used_effects: used_effects.into_values().collect(),
+            event_subs,
         })
+    }
+
+    /// Validate `on_event` subscriptions against connected providers and action signatures.
+    fn compile_event_subs(&self) -> Result<Vec<EventSubSpec>, CompileError> {
+        let mut out: Vec<EventSubSpec> = Vec::new();
+        for sub in &self.app.event_subs {
+            let Some(act) = self.app.action(&sub.action) else {
+                let names: Vec<&str> = self.app.actions.iter().map(|a| a.name.as_str()).collect();
+                return Err(self.bad_range_suggest(sub.range, "E-TUI-EVENT", format!("unknown action '{}' in `on_event call:`", sub.action), &sub.action, names));
+            };
+            let provider = match &sub.provider {
+                None => {
+                    if act.params.len() != 3 || act.params.iter().any(|p| p.ty != Ty::String) {
+                        return Err(self.bad_range(sub.range, "E-TUI-EVENT", format!("`on_event call: :{}` sees every provider's stream: it must take three :string parameters (source, kind, data)", sub.action)));
+                    }
+                    None
+                }
+                Some(name) => {
+                    let found = self.app.connected.iter().find(|m| m.module_name.eq_ignore_ascii_case(name) || m.provider.eq_ignore_ascii_case(name));
+                    let Some(cmod) = found else {
+                        let mut candidates: Vec<&str> = Vec::new();
+                        for m in &self.app.connected {
+                            candidates.push(m.module_name.as_str());
+                            candidates.push(m.provider.as_str());
+                        }
+                        return Err(self.bad_range_suggest(sub.range, "E-TUI-EVENT", format!("unknown provider '{name}' in `on_event from:`: connect it in the sibling compose.rbst"), name, candidates));
+                    };
+                    if !cmod.has_events {
+                        return Err(self.bad_range(sub.range, "E-TUI-EVENT", format!("{} does not declare `events_route:` in its compose.rbst, so it has no event stream to subscribe to", cmod.module_name)));
+                    }
+                    if act.params.len() != 2 || act.params.iter().any(|p| p.ty != Ty::String) {
+                        return Err(self.bad_range(sub.range, "E-TUI-EVENT", format!("`on_event from: :{}, call: :{}` hands it one event: `{}` must take two :string parameters (kind, data)", cmod.module_name, sub.action, sub.action)));
+                    }
+                    Some(cmod.provider.clone())
+                }
+            };
+            out.push(EventSubSpec { provider, action: sub.action.clone() });
+        }
+        Ok(out)
     }
 
     fn check_collisions(&self) -> Result<(), CompileError> {

@@ -1,4 +1,4 @@
-use crate::ir::{is_valid_rust_ident, is_valid_semver_str, to_pascal_case, ZeroCoreIr, ZeroEnum, ZeroType, ZeroValue};
+use crate::ir::{is_valid_rust_ident, is_valid_semver_str, to_pascal_case, to_screaming_snake_case, ZeroBitflags, ZeroCoreIr, ZeroEnum, ZeroType, ZeroValue};
 use r2r_core::{CompileError, Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -6,12 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn analyze(ir: &ZeroCoreIr) -> Result<(), CompileError> {
     let mut diags = Vec::new();
 
-    if ir.states.is_empty() && ir.fns.is_empty() && ir.steps.is_empty() && ir.consts.is_empty() {
+    if ir.states.is_empty() && ir.fns.is_empty() && ir.steps.is_empty() && ir.consts.is_empty() && ir.bitflags.is_empty() && ir.frames.is_empty() {
         diags.push(diag(
             ir,
             ir.span,
             "E-ZERO-EMPTY-CORE",
-            "core unit must declare at least one `state`, `fn`, `step`, or `const`",
+            "core unit must declare at least one `state`, `frame`, `fn`, `step`, or `const`",
         ));
     }
 
@@ -40,6 +40,12 @@ pub fn analyze(ir: &ZeroCoreIr) -> Result<(), CompileError> {
         check_ident("enum", &en.name, en.span);
         for v in &en.variants {
             check_ident("enum variant", v, en.span);
+        }
+    }
+    for bf in &ir.bitflags {
+        check_ident("bitflags", &bf.name, bf.span);
+        for fl in &bf.flags {
+            check_ident("bitflag", &fl.name, fl.span);
         }
     }
     for st in &ir.states {
@@ -98,6 +104,28 @@ pub fn analyze(ir: &ZeroCoreIr) -> Result<(), CompileError> {
         }
     }
 
+    let mut bitflags_map: BTreeMap<&str, &ZeroBitflags> = BTreeMap::new();
+    for bf in &ir.bitflags {
+        if !type_names.insert(bf.name.as_str()) {
+            diags.push(diag(ir, bf.span, "E-ZERO-DUP-DECL", format!("duplicate bitflags or type `{}`", bf.name)));
+        }
+        bitflags_map.insert(bf.name.as_str(), bf);
+        let mut seen_flags = BTreeSet::new();
+        let mut seen_bits = BTreeSet::new();
+        for fl in &bf.flags {
+            if fl.bit >= 64 {
+                diags.push(diag(ir, fl.span, "E-ZERO-BITFLAG-RANGE", format!("bitflag `{}` in `{}` has bit {} >= 64", fl.name, bf.name, fl.bit)));
+            }
+            let upper = to_screaming_snake_case(&fl.name);
+            if matches!(upper.as_str(), "EMPTY" | "ALL") || !seen_flags.insert(upper) {
+                diags.push(diag(ir, fl.span, "E-ZERO-DUP-BITFLAG", format!("duplicate or reserved flag `{}` in bitflags `{}`", fl.name, bf.name)));
+            }
+            if !seen_bits.insert(fl.bit) {
+                diags.push(diag(ir, fl.span, "E-ZERO-DUP-BITFLAG", format!("duplicate bit position {} in bitflags `{}`", fl.bit, bf.name)));
+            }
+        }
+    }
+
     let mut state_names = BTreeSet::new();
     for st in &ir.states {
         if !state_names.insert(st.name.as_str()) || !type_names.insert(st.name.as_str()) {
@@ -115,7 +143,7 @@ pub fn analyze(ir: &ZeroCoreIr) -> Result<(), CompileError> {
             }
             check_named_type(ir, &f.ty, f.span, &type_names, &mut diags);
             check_bounds(ir, &f.name, &f.ty, f.min, f.max, f.span, &mut diags);
-            check_field_default(ir, &f.name, &f.ty, f.default.as_ref(), f.min, f.max, f.span, &enum_map, &mut diags);
+            check_field_default(ir, &f.name, &f.ty, f.default.as_ref(), f.min, f.max, f.span, &enum_map, &bitflags_map, &mut diags);
         }
         let mut inv_names = BTreeSet::new();
         for inv in &st.invariants {
@@ -132,7 +160,7 @@ pub fn analyze(ir: &ZeroCoreIr) -> Result<(), CompileError> {
 
     for c in &ir.consts {
         check_named_type(ir, &c.ty, c.span, &type_names, &mut diags);
-        check_const_value(ir, &c.name, &c.ty, &c.value, c.span, &enum_map, &mut diags);
+        check_const_value(ir, &c.name, &c.ty, &c.value, c.span, &enum_map, &bitflags_map, &mut diags);
     }
 
     let mut step_keys = BTreeSet::new();
@@ -246,6 +274,8 @@ pub fn analyze(ir: &ZeroCoreIr) -> Result<(), CompileError> {
         }
     }
 
+    crate::reader_frame::validate_frames(ir, &mut diags);
+
     if diags.is_empty() {
         Ok(())
     } else {
@@ -349,6 +379,7 @@ fn check_field_default(
     max: Option<i128>,
     span: Span,
     enums: &BTreeMap<&str, &ZeroEnum>,
+    bitflags: &BTreeMap<&str, &ZeroBitflags>,
     diags: &mut Vec<Diagnostic>,
 ) {
     match default {
@@ -385,10 +416,10 @@ fn check_field_default(
             }
         }
         Some(ZeroValue::Array(items)) => {
-            check_array_value(ir, name, ty, items, span, enums, diags);
+            check_array_value(ir, name, ty, items, span, enums, bitflags, diags);
         }
         Some(ZeroValue::EnumVariant { enum_name, variant }) => {
-            check_enum_variant(ir, enum_name, variant, span, enums, diags);
+            check_enum_variant(ir, enum_name, variant, span, enums, bitflags, diags);
         }
         None if ty.is_int() => {
             if min.is_some_and(|lo| 0 < lo) || max.is_some_and(|hi| 0 > hi) {
@@ -404,6 +435,7 @@ fn check_field_default(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_const_value(
     ir: &ZeroCoreIr,
     name: &str,
@@ -411,6 +443,7 @@ fn check_const_value(
     val: &ZeroValue,
     span: Span,
     enums: &BTreeMap<&str, &ZeroEnum>,
+    bitflags: &BTreeMap<&str, &ZeroBitflags>,
     diags: &mut Vec<Diagnostic>,
 ) {
     match val {
@@ -427,15 +460,16 @@ fn check_const_value(
             }
         }
         ZeroValue::Array(items) => {
-            check_array_value(ir, name, ty, items, span, enums, diags);
+            check_array_value(ir, name, ty, items, span, enums, bitflags, diags);
         }
         ZeroValue::EnumVariant { enum_name, variant } => {
-            check_enum_variant(ir, enum_name, variant, span, enums, diags);
+            check_enum_variant(ir, enum_name, variant, span, enums, bitflags, diags);
         }
         _ => {}
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_array_value(
     ir: &ZeroCoreIr,
     name: &str,
@@ -443,6 +477,7 @@ fn check_array_value(
     items: &[ZeroValue],
     span: Span,
     enums: &BTreeMap<&str, &ZeroEnum>,
+    bitflags: &BTreeMap<&str, &ZeroBitflags>,
     diags: &mut Vec<Diagnostic>,
 ) {
     let ZeroType::Array(elem_ty, expected) = ty else { return };
@@ -455,7 +490,7 @@ fn check_array_value(
         ));
     }
     for item in items {
-        check_const_value(ir, name, elem_ty, item, span, enums, diags);
+        check_const_value(ir, name, elem_ty, item, span, enums, bitflags, diags);
     }
 }
 
@@ -465,8 +500,19 @@ fn check_enum_variant(
     variant: &str,
     span: Span,
     enums: &BTreeMap<&str, &ZeroEnum>,
+    bitflags: &BTreeMap<&str, &ZeroBitflags>,
     diags: &mut Vec<Diagnostic>,
 ) {
+    if let Some(bf) = bitflags.get(enum_name) {
+        let upper = to_screaming_snake_case(variant);
+        if matches!(upper.as_str(), "EMPTY" | "ALL")
+            || bf.flags.iter().any(|f| to_screaming_snake_case(&f.name) == upper)
+        {
+            return;
+        }
+        diags.push(diag(ir, span, "E-ZERO-BAD-BOUNDS", format!("unknown flag `{variant}` for bitflags `{enum_name}`")));
+        return;
+    }
     let Some(en) = enums.get(enum_name) else {
         return;
     };

@@ -15,6 +15,7 @@ const ORDERED_NON_PURE_EFFECTS: [(EffectMask, Effect); r2r_zero::EFFECT_COUNT] =
     (EffectMask::CLOCK, Effect::Clock),
     (EffectMask::ELICIT, Effect::Elicit),
     (EffectMask::CRYPTO, Effect::Crypto),
+    (EffectMask::PROC, Effect::Proc),
 ];
 
 /// Unpacks a compact `EffectMask` into a deterministically ordered `Vec<Effect>`.

@@ -109,6 +109,9 @@ pub fn pin_for_rmcp(
     is_http: bool,
     uses_elicit: bool,
 ) -> Option<String> {
+    if dep_names.contains(&"rusqlite") {
+        return None;
+    }
     let mut all = parse_vetted_packages();
     const HTTP_ONLY_RMCP_DEPS: &[&str] = &[
         "async-trait",
@@ -130,8 +133,13 @@ pub fn pin_for_rmcp(
             if !uses_elicit {
                 pkg.dependencies.retain(|(d, _)| d != "url");
             }
-        } else if pkg.name == "getrandom" && !is_http && !dep_names.contains(&"rand") {
-            pkg.dependencies.retain(|(d, _)| d != "rand_core");
+        } else if pkg.name == "getrandom" {
+            if !is_http && !dep_names.contains(&"rand") {
+                pkg.dependencies.retain(|(d, _)| d != "rand_core");
+            }
+            if pkg.version.starts_with("0.2.") && !dep_names.contains(&"jsonwebtoken") {
+                pkg.dependencies.retain(|(d, _)| d != "js-sys" && d != "wasm-bindgen");
+            }
         }
     }
     let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -160,7 +168,8 @@ pub fn pin_for_rmcp(
     let mut resolved_root_deps: Vec<(String, Option<String>)> = Vec::new();
 
     for &dname in dep_names {
-        let idx = resolve(dname, None)?;
+        let preferred_ver = if dname == "base64" { Some("0.22.1") } else { None };
+        let idx = resolve(dname, preferred_ver)?;
         resolved_root_deps.push((all[idx].name.clone(), Some(all[idx].version.clone())));
         if visited.insert(idx) {
             queue.push_back(idx);

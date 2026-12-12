@@ -1,3 +1,12 @@
+use crate::emit_method_override::emit_axum_method_override_fn;
+use crate::emit_rack_defaults::{emit_axum_rack_defaults_for_layers, rack_defaults_buffers, rack_defaults_needs_full_middleware};
+use crate::emit_security::{
+    emit_axum_csrf_fn, emit_axum_fetch_metadata_fn, emit_csrf_consts, emit_fetch_metadata_consts,
+    emit_shared_form_helpers, emit_shared_security_helpers,
+};
+use crate::emit_trace::{
+    emit_trace_layer_attachments, emit_trace_module_with_service, otel_needs_ring_hex,
+};
 use crate::ir::{LayerKind, TowerIr, TowerLayerSpec};
 use r2r_core::emit_util::escape_rust_str;
 use std::collections::BTreeMap;
@@ -9,6 +18,40 @@ pub fn axum_layers_needs_gzip(layers: &[TowerLayerSpec]) -> bool {
     layers
         .iter()
         .any(|l| matches!(l.kind, LayerKind::Front | LayerKind::Compression))
+}
+
+/// Returns `true` when the middleware stack enables `:csrf`.
+pub fn axum_layers_has_csrf(layers: &[TowerLayerSpec]) -> bool {
+    layers.iter().any(|l| l.kind == LayerKind::Csrf)
+}
+
+/// Returns `true` when generated Axum layers require the `ring` crate.
+pub fn axum_layers_needs_ring(layers: &[TowerLayerSpec]) -> bool {
+    axum_layers_has_csrf(layers) || otel_needs_ring_hex(layers)
+}
+
+/// Returns `true` when generated Axum layers require the `base64` crate.
+pub fn axum_layers_needs_base64(layers: &[TowerLayerSpec]) -> bool {
+    axum_layers_has_csrf(layers)
+}
+
+/// Returns `true` when generated Axum layers require the `bytes` crate.
+pub fn axum_layers_needs_bytes(layers: &[TowerLayerSpec]) -> bool {
+    layers.iter().any(|l| {
+        matches!(l.kind, LayerKind::Csrf | LayerKind::MethodOverride)
+            || (l.kind == LayerKind::RackDefaults && rack_defaults_buffers(l))
+    })
+}
+
+/// Returns `true` when generated Axum layers require the `tower` crate.
+pub fn axum_layers_needs_tower(layers: &[TowerLayerSpec]) -> bool {
+    axum_layers_needs_outer_method_override(layers)
+}
+
+/// Returns `true` when the router must be wrapped in outer `apply_outer_layers`
+/// (`MethodOverrideService`) before routing.
+pub fn axum_layers_needs_outer_method_override(layers: &[TowerLayerSpec]) -> bool {
+    layers.iter().any(|l| l.kind == LayerKind::MethodOverride)
 }
 
 fn emit_layers_prefix(out: &mut String, layers: &[TowerLayerSpec], force_ssl: bool) -> bool {
@@ -97,7 +140,8 @@ fn emit_layers_prefix(out: &mut String, layers: &[TowerLayerSpec], force_ssl: bo
                     .collect();
                 let _ = writeln!(out, "pub const CORS_ORIGINS: &[&str] = &[{}];", items.join(", "));
             }
-            LayerKind::Csrf => out.push_str("pub const CSRF_ENABLED: bool = true;\n"),
+            LayerKind::FetchMetadata => emit_fetch_metadata_consts(out, layer),
+            LayerKind::Csrf => emit_csrf_consts(out, layer),
             LayerKind::MethodOverride => {
                 out.push_str("pub const METHOD_OVERRIDE_ENABLED: bool = true;\n");
             }
@@ -175,30 +219,53 @@ pub fn emit_layers_rs(layers: &[TowerLayerSpec], force_ssl: bool) -> String {
     out
 }
 
-/// Emit `src/layers.rs` wired with live Axum security headers and gzip compression middleware.
+/// Emit `src/layers.rs` wired with live Axum middleware layers.
 pub fn emit_axum_layers_rs(layers: &[TowerLayerSpec], force_ssl: bool) -> String {
+    emit_axum_layers_rs_with_otel(layers, force_ssl, false, None)
+}
+
+/// Emit `src/layers.rs` wired with live Axum middleware layers, optionally delegating
+/// tracing and request-ID middleware to a shared `crate::otel` module.
+pub fn emit_axum_layers_rs_with_otel(
+    layers: &[TowerLayerSpec],
+    force_ssl: bool,
+    use_crate_otel: bool,
+    service_name: Option<&str>,
+) -> String {
     let mut out = String::new();
     let sec_enabled = emit_layers_prefix(&mut out, layers, force_ssl);
     let needs_gzip = axum_layers_needs_gzip(layers);
     let has_canonical_host = layers.iter().any(|l| l.kind == LayerKind::CanonicalHost);
+    let has_fetch_metadata = layers.iter().any(|l| l.kind == LayerKind::FetchMetadata);
+    let has_csrf = axum_layers_has_csrf(layers);
+    let has_method_override = axum_layers_needs_outer_method_override(layers);
+    let has_trace = layers.iter().any(|l| l.kind == LayerKind::Trace);
+    let has_request_id = layers.iter().any(|l| l.kind == LayerKind::RequestId);
+    let full_rack = rack_defaults_needs_full_middleware(layers);
 
     out.push_str("/// Apply the configured live Axum middleware stack to a router.\n");
     out.push_str("pub fn apply_layers(router: axum::Router) -> axum::Router {\n");
     out.push_str("    let _pipeline = LAYER_PIPELINE;\n");
     out.push_str("    let _headers = security_headers();\n");
     out.push_str("    router");
-    if sec_enabled {
-        out.push_str("\n        .layer(axum::middleware::from_fn(apply_security_headers))");
+    for &(on, name) in &[
+        (has_csrf, "apply_csrf"),
+        (has_fetch_metadata, "apply_fetch_metadata"),
+        (full_rack, "r2r_rack_defaults"),
+        (!full_rack && sec_enabled, "apply_security_headers"),
+        (needs_gzip, "apply_gzip_front"),
+        (has_canonical_host, "apply_canonical_host"),
+    ] {
+        if on {
+            let _ = write!(out, "\n        .layer(axum::middleware::from_fn({name}))");
+        }
     }
-    if needs_gzip {
-        out.push_str("\n        .layer(axum::middleware::from_fn(apply_gzip_front))");
-    }
-    if has_canonical_host {
-        out.push_str("\n        .layer(axum::middleware::from_fn(apply_canonical_host))");
-    }
+    emit_trace_layer_attachments(&mut out, has_trace, has_request_id, use_crate_otel);
     out.push_str("\n}\n");
 
-    if sec_enabled {
+    if full_rack {
+        emit_axum_rack_defaults_for_layers(&mut out, layers, force_ssl);
+    } else if sec_enabled {
         emit_axum_security_headers_fn(&mut out);
     }
     if needs_gzip {
@@ -206,6 +273,24 @@ pub fn emit_axum_layers_rs(layers: &[TowerLayerSpec], force_ssl: bool) -> String
     }
     if has_canonical_host {
         emit_axum_canonical_host_fn(&mut out);
+    }
+    if has_fetch_metadata || has_csrf {
+        emit_shared_security_helpers(&mut out);
+    }
+    if has_csrf || has_method_override {
+        emit_shared_form_helpers(&mut out);
+    }
+    if has_fetch_metadata {
+        emit_axum_fetch_metadata_fn(&mut out);
+    }
+    if has_csrf {
+        emit_axum_csrf_fn(&mut out);
+    }
+    if has_method_override {
+        emit_axum_method_override_fn(&mut out);
+    }
+    if !use_crate_otel && (has_trace || has_request_id) {
+        out.push_str(&emit_trace_module_with_service(has_trace, has_request_id, service_name));
     }
     out
 }
@@ -272,7 +357,8 @@ async fn apply_security_headers(
 "##);
 }
 
-fn emit_axum_gzip_front_fn(out: &mut String) {
+/// Emit the standalone Axum gzip response middleware (`apply_gzip_front`) with SSE bypass.
+pub fn emit_axum_gzip_front_fn(out: &mut String) {
     out.push_str(r##"
 fn accepts_gzip(header: &str) -> bool {
     header.split(',').any(|item| {
@@ -336,6 +422,12 @@ async fn apply_gzip_front(
         .and_then(|s| s.trim().parse::<usize>().ok())
         .map(|n| n > 16 * 1024 * 1024)
         .unwrap_or(false);
+    let is_sse = res
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().starts_with("text/event-stream"))
+        .unwrap_or(false);
     if is_head
         || !client_accepts_gzip
         || status.is_informational()
@@ -344,6 +436,7 @@ async fn apply_gzip_front(
         || has_ce
         || no_transform
         || too_large
+        || is_sse
     {
         return res;
     }

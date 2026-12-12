@@ -1,8 +1,8 @@
-//! Compact 10-bit static effect lattice and zero-allocation fixed-point
+//! Compact 11-bit static effect lattice and zero-allocation fixed-point
 //! call-graph effect propagation.
 
 /// Number of non-pure effect bits represented in [`EffectMask`].
-pub const EFFECT_COUNT: usize = 10;
+pub const EFFECT_COUNT: usize = 11;
 
 /// Compact bitmask of static entrypoint effects.
 ///
@@ -22,6 +22,7 @@ impl EffectMask {
     pub const CLOCK: Self = Self(1 << 7);
     pub const ELICIT: Self = Self(1 << 8);
     pub const CRYPTO: Self = Self(1 << 9);
+    pub const PROC: Self = Self(1 << 10);
     pub const ALL_VALID: Self = Self((1 << EFFECT_COUNT) - 1);
 
     const SIDE_EFFECT_BITS: u16 = Self::IO.0
@@ -31,16 +32,18 @@ impl EffectMask {
         | Self::CLOCK.0
         | Self::ELICIT.0
         | Self::CRYPTO.0
+        | Self::PROC.0
         | Self::EXTERN.0;
 
-    const IMPURE_FOR_LAW_BITS: u16 = Self::IO.0 | Self::DB_WRITE.0 | Self::NET.0 | Self::ELICIT.0;
+    const IMPURE_FOR_LAW_BITS: u16 =
+        Self::IO.0 | Self::DB_WRITE.0 | Self::NET.0 | Self::ELICIT.0 | Self::PROC.0;
 
     /// Constructs a mask by truncating any reserved bits above [`Self::ALL_VALID`].
     pub const fn from_bits_truncate(bits: u16) -> Self {
         Self(bits & Self::ALL_VALID.0)
     }
 
-    /// Returns the raw underlying 10-bit mask value.
+    /// Returns the raw underlying 11-bit mask value.
     pub const fn bits(self) -> u16 {
         self.0
     }

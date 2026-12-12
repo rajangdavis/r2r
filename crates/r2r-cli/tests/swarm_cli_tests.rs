@@ -50,7 +50,7 @@ fn run_r2r(args: &[&str], envs: &[(&str, &str)], remove_envs: &[&str]) -> (i32, 
 fn doctor_reports_all_native_domains_and_pqc_flags() {
     let no_rb = [("R2R_NO_RUBY_FALLBACK", "1")];
 
-    // Default doctor JSON: omits fips/pqc, lists all 13/13 native domain compilers
+    // Default doctor JSON: omits fips/pqc, lists all 15/15 native domain compilers
     let (code, plain_json, err) = run_r2r(&["doctor", "--format", "json"], &no_rb, &[]);
     assert_eq!(code, 0, "stderr={err}");
     let plain_doc: serde_json::Value =
@@ -65,7 +65,7 @@ fn doctor_reports_all_native_domains_and_pqc_flags() {
         let engine = d["engine"].as_str().expect("engine").to_string();
         engines.insert(gem, engine);
     }
-    assert_eq!(engines.len(), 13);
+    assert_eq!(engines.len(), 15);
     for native_gem in [
         "clap_dsl",
         "jiff_dsl",
@@ -75,11 +75,13 @@ fn doctor_reports_all_native_domains_and_pqc_flags() {
         "r2r-midir",
         "r2r-audio",
         "r2r-dsp",
+        "r2r-slm",
         "ratatui_dsl",
         "rmcp_dsl",
         "gpui_dsl",
         "r2r-nsh",
         "axum_dsl",
+        "r2r-compose",
     ] {
         assert_eq!(
             engines.get(native_gem).map(String::as_str),
@@ -473,7 +475,7 @@ fn newly_native_jiff_glsl_and_ratatui_domains_work_end_to_end() {
         glsl_direct_out.display()
     );
 
-    // Dynamic inspect error hint lists all 13 registered native domain compiler crates
+    // Dynamic inspect error hint lists all 14 registered native domain compiler crates
     let dir = temp_dir("inspect-non-native");
     let model = dir.join("demo_model.rbst");
     fs::write(&model, "model \"DemoModel\" do\nend\n").unwrap();
@@ -485,6 +487,7 @@ fn newly_native_jiff_glsl_and_ratatui_domains_work_end_to_end() {
         "r2r-glsl",
         "r2r-ratatui",
         "r2r-rmcp",
+        "r2r-slm",
         "r2r-gpui",
         "r2r-nsh",
         "r2r-axum",

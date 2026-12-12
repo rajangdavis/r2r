@@ -350,6 +350,7 @@ impl<'a> Analyzer<'a> {
         name: &str,
         args: &[RawExpr],
     ) -> Result<Expr, CompileError> {
+        if let Some(res) = self.try_analyze_compute_builtin(loc, name, args) { return res; }
         let mut args_ir = Vec::with_capacity(args.len());
         for a in args {
             args_ir.push(self.analyze_expr(a)?);
@@ -393,7 +394,7 @@ impl<'a> Analyzer<'a> {
         if DERIV_BUILTINS.contains(&name) {
             self.expect_arity(loc, name, args.len(), 1)?;
             self.check_float_like(&args[0], &args_ir[0].ty, name)?;
-            if matches!(self.stage, Stage::Vertex | Stage::Const) {
+            if matches!(self.stage, Stage::Vertex | Stage::Const | Stage::Compute) {
                 return Err(self.raw.bad(
                     loc,
                     "E-GLSL-DERIV-CONTROL",
@@ -827,7 +828,7 @@ impl<'a> Analyzer<'a> {
         }
         if self.stage == Stage::Vertex {
             self.vertex_calls.push((loc.clone(), name.to_string()));
-        }
+        } else if self.stage == Stage::Compute { self.compute_calls.push((loc.clone(), name.to_string())); }
         Ok(Expr::new(
             ret_ty,
             ExprKind::Call {

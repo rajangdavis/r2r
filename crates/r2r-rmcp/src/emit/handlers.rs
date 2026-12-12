@@ -1,7 +1,7 @@
 use crate::ir::{BindingFnSpec, FieldSpec, McpIr, ParamsSpec};
 use crate::reader::body_ext::to_snake_case;
 use r2r_core::body::rust_string_literal;
-use r2r_core::type_defs::{emit_newtype_rust, emit_tagged_enum_rust};
+use r2r_core::type_defs::{emit_newtype_rust, emit_struct_rust, emit_tagged_enum_rust};
 use r2r_core::types::{ScalarType, Type};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -83,6 +83,11 @@ pub fn emit_types_rs(ir: &McpIr) -> String {
         let _ = writeln!(out, "use std::sync::LazyLock;");
     }
     let _ = writeln!(out);
+
+    for spec in &ir.structs {
+        let _ = writeln!(out, "{}", emit_struct_rust(spec));
+        let _ = writeln!(out);
+    }
 
     for te in &ir.tagged_enums {
         let _ = writeln!(out, "{}", emit_tagged_enum_rust(te));
@@ -374,8 +379,19 @@ fn emit_field_checks(out: &mut String, struct_name: &str, f: &FieldSpec, ir: &Mc
     }
 }
 
-/// Emit helper_<name> functions and binding_<mod>_<fn> wrappers matching Slice A's call conventions.
+/// Emit embedded file constants, pure-`.rbst` stdlib runtime helpers, `helper_<name>` functions, and `binding_<mod>_<fn>` wrappers.
 pub fn emit_helpers_and_bindings(out: &mut String, ir: &McpIr) {
+    if !ir.embedded_files.is_empty() {
+        out.push_str(&r2r_core::emit_embedded_file_consts(&ir.embedded_files));
+        out.push('\n');
+    }
+    if !ir.stdlib_runtime.is_empty() {
+        out.push_str(&r2r_core::emit_stdlib_runtime(&ir.stdlib_runtime));
+        out.push('\n');
+    }
+    if !ir.checked_ops.is_empty() {
+        emit_checked_ops_rmcp(out, &ir.checked_ops);
+    }
     for helper in &ir.helpers {
         let async_kw = if helper.body.uses_async { "async " } else { "" };
         let params: Vec<String> = helper
@@ -393,7 +409,7 @@ pub fn emit_helpers_and_bindings(out: &mut String, ir: &McpIr) {
         let _ = writeln!(
             out,
             "{async_kw}fn helper_{}({}) -> {ret} {{",
-            helper.name,
+            r2r_core::types::helper_rust_ident(&helper.name),
             params.join(", ")
         );
         for (n, ty) in helper.param_names.iter().zip(helper.arg_types.iter()) {
@@ -483,4 +499,25 @@ fn emit_owned_rebind(out: &mut String, name: &str, ty: &Type) {
         },
         _ => {}
     }
+}
+
+fn emit_checked_ops_rmcp(out: &mut String, ops: &std::collections::BTreeSet<String>) {
+    for op in ops {
+        let (kind, ty) = op.split_once(':').unwrap_or((op.as_str(), "i64"));
+        let _ = writeln!(out, "#[allow(dead_code)]");
+        if kind == "neg" {
+            let _ = writeln!(out, "fn checked_neg_{ty}(a: {ty}) -> Result<{ty}, String> {{ a.checked_neg().ok_or_else(|| format!(\"integer overflow negating {{a}}\")) }}");
+            continue;
+        }
+        let expr = match kind {
+            "add" => "a.checked_add(b)",
+            "sub" => "a.checked_sub(b)",
+            "mul" => "a.checked_mul(b)",
+            "div" => "a.checked_div(b)",
+            "rem" => "a.checked_rem(b)",
+            _ => "a.checked_add(b)",
+        };
+        let _ = writeln!(out, "fn checked_{kind}_{ty}(a: {ty}, b: {ty}) -> Result<{ty}, String> {{ {expr}.ok_or_else(|| format!(\"arithmetic error ({kind}) on {{a}} and {{b}}\")) }}");
+    }
+    out.push('\n');
 }

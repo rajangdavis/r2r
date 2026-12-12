@@ -1,10 +1,12 @@
-use crate::body::{extract_block_param_names, lower_block_ex, ZeroBodyCtx};
-use crate::ir::ZeroCoreIr;
+use crate::body::{extract_block_param_names, lower_block_ex, parse_i128_node, ZeroBodyCtx};
+use crate::ir::{ZeroBitflag, ZeroBitflags, ZeroCoreIr};
 use crate::reader_decls::{
     check_effect_call, check_no_impure_effects, err, parse_const, parse_enum, parse_fn, parse_law,
     parse_state, parse_step, validate_effect_node, RUST_ESCAPE_CALLS,
 };
-use r2r_core::prism_util::{as_string, as_symbol_or_string, block_children, DslCall, ParsedFile};
+use r2r_core::prism_util::{
+    as_string, as_string_array, as_symbol_or_string, block_children, DslCall, ParsedFile,
+};
 use r2r_core::{CompileError, Diagnostic};
 
 /// Parse a Zero-Core (`.rbst`) source string into a [`ZeroCoreIr`].
@@ -63,12 +65,15 @@ pub fn read(path: &str, source: &str) -> Result<ZeroCoreIr, CompileError> {
         pqc_strict: false,
         allow_float: false,
         uses_math: false,
+        uses_crypto: false,
         consts: Vec::new(),
         enums: Vec::new(),
+        bitflags: Vec::new(),
         states: Vec::new(),
         steps: Vec::new(),
         fns: Vec::new(),
         laws: Vec::new(),
+        frames: Vec::new(),
         span: parsed.span(&root.loc),
     };
 
@@ -109,6 +114,8 @@ pub fn read(path: &str, source: &str) -> Result<ZeroCoreIr, CompileError> {
         match call.name.as_str() {
             "const" => ir.consts.push(parse_const(&parsed, &call, allow_float)?),
             "enum" => ir.enums.push(parse_enum(&parsed, &call)?),
+            "bitflags" => ir.bitflags.push(parse_bitflags(&parsed, &call)?),
+            "frame" => ir.frames.push(crate::reader_frame::parse_frame(&parsed, &call, allow_float)?),
             "state" => {
                 let st_idx = ir.states.len();
                 let (st, blocks) = parse_state(&parsed, &call, allow_float)?;
@@ -196,6 +203,14 @@ fn parse_set(parsed: &ParsedFile<'_>, call: &DslCall<'_>, ir: &mut ZeroCoreIr) -
             "deny" | "off" => ir.allow_float = false,
             _ => return Err(err(parsed, &val_node.location(), "E-SYNTAX", "`set :float` expects `:allow`, `:deny`, or `:off`")),
         },
+        "version" => {
+            let ver = as_string(val_node)
+                .ok_or_else(|| err(parsed, &val_node.location(), "E-SYNTAX", "`set :version` expects a string"))?;
+            if !crate::ir::is_valid_semver_str(&ver) {
+                return Err(err(parsed, &val_node.location(), "E-SYNTAX", format!("invalid `version` string `{ver}`")));
+            }
+            ir.version = ver;
+        }
         "effects" | "effect" => validate_effect_node(parsed, val_node)?,
         other => return Err(err(parsed, &call.loc, "E-SYNTAX", format!("unknown `set` option `:{other}`"))),
     }
@@ -230,8 +245,9 @@ fn lower_all_bodies(
             is_invariant: true,
             return_label: None,
         };
-        let (code, used_math) = lower_block_ex(&ctx, &blk)?;
+        let (code, used_math, used_crypto) = lower_block_ex(&ctx, &blk)?;
         ir.uses_math |= used_math;
+        ir.uses_crypto |= used_crypto;
         ir.states[st_idx].invariants[inv_idx].param_name = self_param;
         ir.states[st_idx].invariants[inv_idx].body_rust = code;
     }
@@ -272,8 +288,9 @@ fn lower_all_bodies(
             is_invariant: false,
             return_label: Some("'__zero_body"),
         };
-        let (code, used_math) = lower_block_ex(&ctx, &blk)?;
+        let (code, used_math, used_crypto) = lower_block_ex(&ctx, &blk)?;
         ir.uses_math |= used_math;
+        ir.uses_crypto |= used_crypto;
         ir.steps[step_idx].state_param_name = self_name;
         ir.steps[step_idx].body_rust = code;
     }
@@ -308,8 +325,9 @@ fn lower_all_bodies(
             is_invariant: false,
             return_label: None,
         };
-        let (code, used_math) = lower_block_ex(&ctx, &blk)?;
+        let (code, used_math, used_crypto) = lower_block_ex(&ctx, &blk)?;
         ir.uses_math |= used_math;
+        ir.uses_crypto |= used_crypto;
         ir.fns[fn_idx].body_rust = code;
     }
 
@@ -343,10 +361,83 @@ fn lower_all_bodies(
             is_invariant: false,
             return_label: Some("'__zero_body"),
         };
-        let (code, used_math) = lower_block_ex(&ctx, &blk)?;
+        let (code, used_math, used_crypto) = lower_block_ex(&ctx, &blk)?;
         ir.uses_math |= used_math;
+        ir.uses_crypto |= used_crypto;
         ir.laws[law_idx].body_rust = code;
     }
 
     Ok(())
+}
+
+fn parse_bitflags(parsed: &ParsedFile<'_>, call: &DslCall<'_>) -> Result<ZeroBitflags, CompileError> {
+    let name = call
+        .pos
+        .first()
+        .and_then(as_symbol_or_string)
+        .ok_or_else(|| err(parsed, &call.loc, "E-SYNTAX", "`bitflags` requires a name symbol"))?;
+    let mut flags = Vec::new();
+    let mut next_bit: u8 = 0;
+    if let Some(fnode) = call.kw_get("flags") {
+        let list = as_string_array(fnode).ok_or_else(|| {
+            err(parsed, &fnode.location(), "E-SYNTAX", "`flags:` must be an array of symbols")
+        })?;
+        for fname in list {
+            if next_bit >= 64 {
+                return Err(err(
+                    parsed,
+                    &fnode.location(),
+                    "E-ZERO-BITFLAG-RANGE",
+                    format!("bitflag `{fname}` exceeds maximum 64 bits (0..64)"),
+                ));
+            }
+            flags.push(ZeroBitflag { name: fname, bit: next_bit, span: parsed.span(&fnode.location()) });
+            next_bit += 1;
+        }
+    }
+    if let Some(blk) = call.block.as_ref() {
+        for child in block_children(blk, &parsed.index, &parsed.path, parsed.source)? {
+            if child.name != "flag" {
+                return Err(err(parsed, &child.loc, "E-SYNTAX", "expected `flag :name, bit` inside `bitflags`"));
+            }
+            let fname = child
+                .pos
+                .first()
+                .and_then(as_symbol_or_string)
+                .ok_or_else(|| err(parsed, &child.loc, "E-SYNTAX", "`flag` requires a symbol name"))?;
+            let bit = if let Some(bnode) = child.pos.get(1).or_else(|| child.kw_get("bit")) {
+                let v = parse_i128_node(bnode).ok_or_else(|| {
+                    err(parsed, &bnode.location(), "E-SYNTAX", "`flag` bit index must be an integer 0..64")
+                })?;
+                if !(0..64).contains(&v) {
+                    return Err(err(
+                        parsed,
+                        &bnode.location(),
+                        "E-ZERO-BITFLAG-RANGE",
+                        format!("bitflag `{fname}` bit index {v} is out of range (must be 0..64)"),
+                    ));
+                }
+                let b = v as u8;
+                next_bit = b.saturating_add(1);
+                b
+            } else {
+                if next_bit >= 64 {
+                    return Err(err(
+                        parsed,
+                        &child.loc,
+                        "E-ZERO-BITFLAG-RANGE",
+                        format!("bitflag `{fname}` exceeds maximum 64 bits (0..64)"),
+                    ));
+                }
+                let b = next_bit;
+                next_bit += 1;
+                b
+            };
+            flags.push(ZeroBitflag { name: fname, bit, span: parsed.span(&child.loc) });
+        }
+    }
+    if flags.is_empty() {
+        return Err(err(parsed, &call.loc, "E-SYNTAX", "`bitflags` requires at least one flag"));
+    }
+    Ok(ZeroBitflags { name, flags, span: parsed.span(&call.loc) })
 }

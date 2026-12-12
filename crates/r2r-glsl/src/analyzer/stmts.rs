@@ -212,6 +212,7 @@ impl<'a> Analyzer<'a> {
                 "`discard` takes no arguments or block",
             ));
         }
+        if self.stage == Stage::Compute { return Err(self.raw.bad(loc, "E-GLSL-STAGE", "`discard` is not valid in compute shaders")); }
         if matches!(self.stage, Stage::Vertex | Stage::Const) {
             return Err(self.raw.bad(
                 loc,
@@ -274,6 +275,7 @@ impl<'a> Analyzer<'a> {
                 format!("cannot assign to immutable const `{name}`"),
             ));
         }
+        if let Some(res) = self.try_analyze_compute_local_write(name, value, &val_ir, loc) { return res; }
         if let Some(v) = self.varyings.get(name).cloned() {
             if self.stage == Stage::Vertex {
                 self.check_type_match(
@@ -604,6 +606,7 @@ impl<'a> Analyzer<'a> {
     pub(super) fn ensure_mutable_lvalue(&self, loc: &RawLoc, ir: &Expr) -> Result<(), CompileError> {
         match &ir.kind {
             ExprKind::Var { name, kind } => {
+                if matches!(kind, VarKind::Storage | VarKind::Workgroup) { return self.ensure_mutable_compute_lvalue(loc, name, *kind); }
                 if matches!(kind, VarKind::Local | VarKind::InoutParam)
                     || (*kind == VarKind::Varying && self.stage == Stage::Vertex)
                 {
@@ -674,6 +677,7 @@ impl<'a> Analyzer<'a> {
                 format!("cannot assign to immutable const `{name}`"),
             ));
         }
+        if let Some(res) = self.try_resolve_assignable_compute_var(loc, name) { return res; }
         if let Some(v) = self.varyings.get(name) {
             if self.stage == Stage::Vertex {
                 return Ok(Expr::new(

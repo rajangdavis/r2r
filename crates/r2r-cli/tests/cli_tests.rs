@@ -255,7 +255,9 @@ fn native_doctor_packs_new_domains_and_version() {
     let doc: serde_json::Value = serde_json::from_str(&out).expect("valid doctor json");
     assert_eq!(doc["engine"], "native");
     assert_eq!(doc["ok"], true);
-    assert_eq!(doc["domains"].as_array().unwrap().len(), 13);
+    let domains = doc["domains"].as_array().unwrap();
+    assert_eq!(domains.len(), 15);
+    assert!(domains.iter().any(|d| d["gem"] == "r2r-compose"), "doctor must include r2r-compose: {doc}");
 
     let (code, out, err) = run_r2r(&["packs", "--format", "json"], &no_rb, &[]);
     assert_eq!(code, 0, "stderr={err}");
@@ -284,7 +286,10 @@ fn native_doctor_packs_new_domains_and_version() {
     // Version
     let (code, out, err) = run_r2r(&["version"], &no_rb, &[]);
     assert_eq!(code, 0, "stderr={err}");
-    assert_eq!(out, "r2r 0.1.0 (native)\n");
+    assert_eq!(out, "r2r 0.1.1 (native)\n");
+    let (code, flag_out, flag_err) = run_r2r(&["--version"], &no_rb, &[]);
+    assert_eq!(code, 0, "stderr={flag_err}");
+    assert!(flag_out.contains("0.1.1"), "flag_out={flag_out}");
 }
 
 #[test]
@@ -309,12 +314,58 @@ end
         "unexpected guard stderr: {err}"
     );
 
-    let (code, _out, err) = run_r2r(&["lsp"], &[("R2R_NO_RUBY_FALLBACK", "1")], &[]);
-    assert_ne!(code, 0, "expected guard failure for lsp");
+    // Native r2r lsp JSON-RPC 2.0 stdio handshake (no Ruby fallback)
+    use std::io::{BufRead, BufReader, Cursor, Read, Write};
+    use std::process::Stdio;
+    let frame = |msg: &serde_json::Value| -> String {
+        let body = serde_json::to_string(msg).unwrap();
+        format!("Content-Length: {}\r\n\r\n{body}", body.len())
+    };
+    let failing_law = "core \"lsp_cli_law\", version: \"0.1.0\" do\n  set :profile, :no_std_core\n  set :rust, :none\n  const :LIM, :u64, 5\n  law :tiny, cases: 32 do\n    forall :x, :u64, min: 0, max: 500\n    body do |x|\n      x < LIM\n    end\n  end\nend\n";
+    let mut input = String::new();
+    input.push_str(&frame(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})));
+    input.push_str(&frame(&serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}})));
+    input.push_str(&frame(&serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/bad.rbst","text":"core \"broken\" do\n  def nope\n"}}})));
+    input.push_str(&frame(&serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/law.rbst","text":failing_law}}})));
+    input.push_str(&frame(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"shutdown"})));
+    input.push_str(&frame(&serde_json::json!({"jsonrpc":"2.0","method":"exit"})));
+
+    let mut child = Command::new(r2r_bin())
+        .arg("lsp")
+        .env("R2R_NO_RUBY_FALLBACK", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn r2r lsp");
+    child.stdin.take().unwrap().write_all(input.as_bytes()).expect("write lsp frames");
+    let lsp_out = child.wait_with_output().expect("wait r2r lsp");
     assert!(
-        err.contains("lsp") && err.contains("R2R_NO_RUBY_FALLBACK"),
-        "unexpected lsp guard stderr: {err}"
+        lsp_out.status.success(),
+        "r2r lsp failed: stderr={}",
+        String::from_utf8_lossy(&lsp_out.stderr)
     );
+    let mut reader = BufReader::new(Cursor::new(lsp_out.stdout));
+    let mut frames = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 { break; }
+        let trimmed = line.trim();
+        if let Some(len_s) = trimmed.strip_prefix("Content-Length:") {
+            let len: usize = len_s.trim().parse().unwrap();
+            let mut blank = String::new();
+            reader.read_line(&mut blank).unwrap();
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            frames.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
+        }
+    }
+    assert_eq!(frames.len(), 4, "expected init + 2 diagnostics + shutdown frames: {frames:?}");
+    assert_eq!(frames[0]["result"]["capabilities"]["textDocumentSync"], 1);
+    assert!(frames[1]["params"]["diagnostics"][0]["code"].as_str().unwrap().starts_with("E-"));
+    assert_eq!(frames[2]["params"]["diagnostics"][0]["code"], "L-TIER0-LAW");
+    assert_eq!(frames[2]["params"]["diagnostics"][0]["range"]["start"]["line"], 4);
+    assert_eq!(frames[3]["id"], 2);
 
 }
 
@@ -412,4 +463,90 @@ fn native_run_help_non_cargo_refusal_and_live_execution() {
         custom_out.join("Cargo.toml").is_file(),
         "expected explicit -o build dir Cargo.toml"
     );
+}
+#[test]
+fn lsp_stdio_flag_handshake_and_version() {
+    use std::io::{BufRead, BufReader, Cursor, Read, Write};
+    use std::process::Stdio;
+
+    let frame = |msg: &serde_json::Value| -> String {
+        let body = serde_json::to_string(msg).unwrap();
+        format!("Content-Length: {}\r\n\r\n{body}", body.len())
+    };
+    let mut input = String::new();
+    input.push_str(&frame(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})));
+    input.push_str(&frame(&serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}})));
+    input.push_str(&frame(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"shutdown"})));
+    input.push_str(&frame(&serde_json::json!({"jsonrpc":"2.0","method":"exit"})));
+
+    let mut child = Command::new(r2r_bin())
+        .args(["lsp", "--stdio"])
+        .env("R2R_NO_RUBY_FALLBACK", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn r2r lsp --stdio");
+    child.stdin.take().unwrap().write_all(input.as_bytes()).expect("write lsp frames");
+    let lsp_out = child.wait_with_output().expect("wait r2r lsp --stdio");
+    assert!(lsp_out.status.success(), "r2r lsp --stdio failed: stderr={}", String::from_utf8_lossy(&lsp_out.stderr));
+
+    let mut reader = BufReader::new(Cursor::new(lsp_out.stdout));
+    let mut frames = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 { break; }
+        if let Some(len_s) = line.trim().strip_prefix("Content-Length:") {
+            let len: usize = len_s.trim().parse().unwrap();
+            let mut blank = String::new();
+            reader.read_line(&mut blank).unwrap();
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            frames.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
+        }
+    }
+    assert_eq!(frames.len(), 2, "expected init + shutdown frames: {frames:?}");
+    assert_eq!(frames[0]["result"]["serverInfo"]["name"], "r2r-lsp");
+    assert_eq!(frames[0]["result"]["serverInfo"]["version"], "0.1.1");
+    assert_eq!(frames[1]["id"], 2);
+}
+
+#[test]
+fn new_scaffolds_valid_web_siblings_server_and_compose() {
+    let no_rb = [("R2R_NO_RUBY_FALLBACK", "1")];
+    let dir = temp_dir("new-siblings");
+    let dir_s = dir.to_str().unwrap();
+
+    let cases = [
+        ("http", "edge_http", "http \"edge_http\""),
+        ("hyper", "edge_hyper", "http \"edge_hyper\""),
+        ("middleware", "web_mw", "middleware \"web_mw\""),
+        ("tower", "web_tower", "middleware \"web_tower\""),
+        ("views", "app_views", "views \"app_views\""),
+        ("html", "app_html", "views \"app_html\""),
+        ("sql", "notes_sql", "sql \"notes_sql\""),
+        ("jobs", "notify_jobs", "jobs \"notify_jobs\""),
+        ("server", "api_srv", "server \"api_srv\""),
+    ];
+    for (domain, name, expected_root) in cases {
+        let (code, out, err) = run_r2r(&["new", domain, name, "-o", dir_s], &no_rb, &[]);
+        assert_eq!(code, 0, "r2r new {domain} {name} failed: out={out} stderr={err}");
+        let path = dir.join(format!("{name}.rbst"));
+        let src = fs::read_to_string(&path).expect("read scaffolded file");
+        assert!(src.contains(expected_root), "domain={domain} missing `{expected_root}` in:\n{src}");
+        let (ccode, cout, cerr) = run_r2r(&["check", path.to_str().unwrap(), "--pure"], &no_rb, &[]);
+        assert_eq!(ccode, 0, "r2r check --pure failed for {domain}/{name}: out={cout} stderr={cerr}\nsrc:\n{src}");
+    }
+
+    let compose_dir = temp_dir("new-compose");
+    let compose_s = compose_dir.to_str().unwrap();
+    let (code, out, err) = run_r2r(&["new", "compose", "demo_app", "-o", compose_s], &no_rb, &[]);
+    assert_eq!(code, 0, "r2r new compose failed: out={out} stderr={err}");
+    let compose_path = compose_dir.join("demo_app.rbst");
+    let compose_src = fs::read_to_string(&compose_path).expect("read compose scaffold");
+    assert!(compose_src.contains("compose :demo_app"), "compose_src={compose_src}");
+    fs::write(compose_dir.join("cli.rbst"), "cli \"demo_cli\", version: \"0.1.0\" do\n  command :status do\n    run do\n      \"ok\"\n    end\n  end\nend\n").unwrap();
+    fs::write(compose_dir.join("core.rbst"), "core \"demo_core\", version: \"0.1.0\" do\n  step :ping, returns: :string, effects: [:pure] do\n    param :msg, :string\n  end\nend\n").unwrap();
+    let (ccode, cout, cerr) = run_r2r(&["check", compose_path.to_str().unwrap()], &no_rb, &[]);
+    assert_eq!(ccode, 0, "r2r check compose failed: out={cout} stderr={cerr}");
 }

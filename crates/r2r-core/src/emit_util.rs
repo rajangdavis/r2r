@@ -70,6 +70,143 @@ pub fn to_snake_case(s: &str) -> String {
     out
 }
 
+/// Strips balanced parentheses that enclose the whole of the input.
+///
+/// Trims the input, then repeatedly removes an outer pair while the opening
+/// paren at byte zero matches the closing paren at the final byte. Escaped
+/// double-quoted strings and char literals are skipped, so ("(a)") reduces to
+/// "(a)" while ("a") + ("b") stays untouched.
+pub fn strip_outer_parens(s: &str) -> &str {
+    let mut cur = s.trim();
+    while cur.len() >= 2 && cur.starts_with('(') && cur.ends_with(')') {
+        let bytes = cur.as_bytes();
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut wraps_all = true;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' {
+                if let Some(end) = char_literal_end(bytes, i) {
+                    i = end + 1;
+                    continue;
+                }
+            }
+            match b {
+                b'"' => in_str = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < bytes.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if !wraps_all || in_str || depth != 0 {
+            break;
+        }
+        cur = cur[1..cur.len() - 1].trim();
+    }
+    cur
+}
+
+fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = start + 1;
+    if first >= bytes.len() {
+        return None;
+    }
+    if bytes[first] == b'\\' {
+        let mut j = first + 2;
+        while j < bytes.len() && j - start <= 12 {
+            if bytes[j] == b'\'' {
+                return Some(j);
+            }
+            j += 1;
+        }
+        None
+    } else if first + 1 < bytes.len() && bytes[first + 1] == b'\'' {
+        Some(first + 1)
+    } else {
+        None
+    }
+}
+
+/// Normalizes a name into a safe local Rust identifier.
+///
+/// Replaces every non-ASCII-alphanumeric character other than underscore with
+/// an underscore, then prefixes v_ when the result is empty, starts with an
+/// ASCII digit, or is a Rust keyword. Mirrors the axum body emitter sanitizer.
+pub fn sanitize_local_ident(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 2);
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() || crate::types::is_rust_kw(&out) {
+        format!("v_{out}")
+    } else {
+        out
+    }
+}
+
+/// Formats an f64 as a bare Rust literal body.
+///
+/// Non-finite values map to f64::NAN, f64::INFINITY, and f64::NEG_INFINITY.
+/// Finite values use default formatting with a trailing .0 added when the
+/// result has no decimal point or exponent, keeping whole numbers float-typed.
+pub fn format_f64_bare(v: f64) -> String {
+    if v.is_nan() {
+        "f64::NAN".to_string()
+    } else if v.is_infinite() {
+        if v.is_sign_positive() {
+            "f64::INFINITY".to_string()
+        } else {
+            "f64::NEG_INFINITY".to_string()
+        }
+    } else {
+        let s = v.to_string();
+        if s.contains('.') || s.contains('e') || s.contains('E') {
+            s
+        } else {
+            format!("{s}.0")
+        }
+    }
+}
+
+/// Formats an f64 as a typed literal, appending the f64 suffix to finite values.
+pub fn format_f64_lit(v: f64) -> String {
+    if v.is_nan() {
+        "f64::NAN".to_string()
+    } else if v.is_infinite() {
+        if v.is_sign_positive() {
+            "f64::INFINITY".to_string()
+        } else {
+            "f64::NEG_INFINITY".to_string()
+        }
+    } else {
+        format!("{}f64", format_f64_bare(v))
+    }
+}
+
 /// Shared opt-in D10 HTTP TLS posture across network domains (`r2r-rmcp`, `r2r-hyper`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum D10TlsProfile {
@@ -212,5 +349,47 @@ mod tests {
         assert!(cargo_d10_tls_deps(D10TlsProfile::None).is_empty());
         assert_eq!(cargo_d10_tls_deps(D10TlsProfile::RustlsFips).len(), 2);
         assert_eq!(cargo_d10_tls_deps(D10TlsProfile::RustlsFipsPqcHybrid).len(), 2);
+    }
+
+    #[test]
+    fn strip_outer_parens_handles_nesting_strings_and_chars() {
+        assert_eq!(strip_outer_parens("  ((a))  "), "a");
+        assert_eq!(strip_outer_parens("(a + b)"), "a + b");
+        assert_eq!(strip_outer_parens("(a) + (b)"), "(a) + (b)");
+        assert_eq!(strip_outer_parens("(\"(a)\")"), "\"(a)\"");
+        assert_eq!(strip_outer_parens("(\"a) + (b\")"), "\"a) + (b\"");
+        assert_eq!(strip_outer_parens("('(')"), "'('");
+        assert_eq!(strip_outer_parens("('\\'')"), "'\\''");
+        assert_eq!(strip_outer_parens("('\\\\')"), "'\\\\'");
+        assert_eq!(strip_outer_parens("('\\u{0028}')"), "'\\u{0028}'");
+        assert_eq!(strip_outer_parens("(Foo<'a>)"), "Foo<'a>");
+        assert_eq!(strip_outer_parens("()"), "");
+        assert_eq!(strip_outer_parens("(a))"), "(a))");
+    }
+
+    #[test]
+    fn sanitize_local_ident_normalizes_and_prefixes() {
+        assert_eq!(sanitize_local_ident("hello"), "hello");
+        assert_eq!(sanitize_local_ident("a-b.c"), "a_b_c");
+        assert_eq!(sanitize_local_ident(""), "v_");
+        assert_eq!(sanitize_local_ident("1st"), "v_1st");
+        assert_eq!(sanitize_local_ident("match"), "v_match");
+        assert_eq!(sanitize_local_ident("caf\u{00e9}"), "caf_");
+    }
+
+    #[test]
+    fn format_f64_helpers_cover_special_and_finite_values() {
+        assert_eq!(format_f64_bare(1.5), "1.5");
+        assert_eq!(format_f64_bare(2.0), "2.0");
+        assert_eq!(format_f64_bare(0.000_000_1), "0.0000001");
+        assert!(format_f64_bare(1.0e300).ends_with(".0"));
+        assert_eq!(format_f64_bare(f64::NAN), "f64::NAN");
+        assert_eq!(format_f64_bare(f64::INFINITY), "f64::INFINITY");
+        assert_eq!(format_f64_bare(f64::NEG_INFINITY), "f64::NEG_INFINITY");
+        assert_eq!(format_f64_lit(2.5), "2.5f64");
+        assert_eq!(format_f64_lit(-3.0), "-3.0f64");
+        assert_eq!(format_f64_lit(f64::NAN), "f64::NAN");
+        assert_eq!(format_f64_lit(f64::INFINITY), "f64::INFINITY");
+        assert_eq!(format_f64_lit(f64::NEG_INFINITY), "f64::NEG_INFINITY");
     }
 }

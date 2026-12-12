@@ -459,16 +459,18 @@ fn emit_run_effects(out: &mut String, ir: &UiIr, root: &str, composed: bool) {
     for cm in &ir.connected {
         for op in cm.ops.values() {
             let v = cm.variant_name(op);
-            let fnames: Vec<&str> = op.params.iter().map(|p| p.name.as_str()).collect();
             let active_mcp = composed && cm.protocol == ConnectedProtocol::Mcp && !op.client_mod.is_empty();
-            let cb_pat = if active_mcp { "then, fail" } else { "then: _, fail: _" };
-            let pat = if fnames.is_empty() { cb_pat.to_string() } else { format!("{}, {cb_pat}", fnames.join(", ")) };
-            let _ = writeln!(out, "            Effect::{v} {{ {pat} }} => {{");
             if active_mcp {
+                // Effect struct fields reserve `then` and `fail` when `has_then` is true;
+                // bind params to `__p_<name>` so names like `view`, `cx`, or `this` never shadow runtime locals.
+                let mut pats: Vec<String> = op.params.iter().map(|p| format!("{}: __p_{}", p.name, p.name)).collect();
+                pats.push("then: __cb_then".to_string());
+                pats.push("fail: __cb_fail".to_string());
+                let _ = writeln!(out, "            Effect::{v} {{ {} }} => {{", pats.join(", "));
                 let call_args: Vec<String> = op
                     .params
                     .iter()
-                    .map(|p| if p.optional { format!("Some({})", p.name) } else { p.name.clone() })
+                    .map(|p| if p.optional { format!("Some(__p_{})", p.name) } else { format!("__p_{}", p.name) })
                     .collect();
                 let (v_pat, c_pat) = if str_actions.is_empty() { ("_view", "_cx") } else { ("view", "cx") };
                 let _ = writeln!(out, "                cx.spawn(move |this: gpui::WeakEntity<super::views::{root}View>, cx: &mut gpui::AsyncApp| {{");
@@ -482,14 +484,14 @@ fn emit_run_effects(out: &mut String, ir: &UiIr, root: &str, composed: bool) {
                 let _ = writeln!(out, "                        }}).await;");
                 let _ = writeln!(out, "                        let _ = this.update(&mut cx, |{v_pat}, {c_pat}| match __res {{");
                 if str_actions.is_empty() {
-                    let _ = writeln!(out, "                            Ok(__val) => {{ let _ = (then, __val); }}");
-                    let _ = writeln!(out, "                            Err(__err) => {{ if fail.is_none() {{ eprintln!(\"{}.{}: {{__err}}\"); }} }}", cm.module_name, op.name);
+                    let _ = writeln!(out, "                            Ok(__val) => {{ let _ = (__cb_then, __val); }}");
+                    let _ = writeln!(out, "                            Err(__err) => {{ if __cb_fail.is_none() {{ eprintln!(\"{}.{}: {{__err}}\"); }} }}", cm.module_name, op.name);
                 } else {
                     let _ = writeln!(out, "                            Ok(__val) => {{");
-                    emit_callback_match(out, "                                ", "then", "__val", &str_actions);
+                    emit_callback_match(out, "                                ", "__cb_then", "__val", &str_actions);
                     let _ = writeln!(out, "                            }}");
                     let _ = writeln!(out, "                            Err(__err) => {{");
-                    let _ = writeln!(out, "                                if let Some(__fail_name) = fail {{");
+                    let _ = writeln!(out, "                                if let Some(__fail_name) = __cb_fail {{");
                     let _ = writeln!(out, "                                    match __fail_name {{");
                     for (aname, vname, pname, _) in &str_actions {
                         let _ = writeln!(out, "                                        {aname:?} => {{ view.dispatch(Action::{vname} {{ {pname}: __err }}, cx); }}");
@@ -504,11 +506,10 @@ fn emit_run_effects(out: &mut String, ir: &UiIr, root: &str, composed: bool) {
                 let _ = writeln!(out, "                        }});");
                 let _ = writeln!(out, "                    }}");
                 let _ = writeln!(out, "                }}).detach();");
+                let _ = writeln!(out, "            }}");
             } else {
-                let _ = writeln!(out, "                let _ = &view.endpoints;");
-                for p in &fnames { let _ = writeln!(out, "                let _ = {p};"); }
+                let _ = writeln!(out, "            Effect::{v} {{ .. }} => {{ let _ = &view.endpoints; }}");
             }
-            let _ = writeln!(out, "            }}");
         }
     }
     crate::emit::lsp::emit_server_effect_arms(out, ir, root, &str_actions);

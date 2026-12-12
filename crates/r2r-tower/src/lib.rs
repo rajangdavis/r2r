@@ -1,9 +1,23 @@
 pub mod emit;
+pub mod emit_format_ext;
+mod emit_method_override;
+pub mod emit_rack_defaults;
+mod emit_security;
+pub mod emit_trace;
 pub mod ir;
 pub mod reader;
 pub mod reflect;
 
-pub use emit::{axum_layers_needs_gzip, emit_axum_layers_rs, emit_layers_rs, files as emit_files};
+pub use emit::{
+    axum_layers_has_csrf, axum_layers_needs_base64, axum_layers_needs_bytes,
+    axum_layers_needs_gzip, axum_layers_needs_outer_method_override, axum_layers_needs_ring,
+    axum_layers_needs_tower, emit_axum_gzip_front_fn, emit_axum_layers_rs,
+    emit_axum_layers_rs_with_otel, emit_layers_rs,
+    files as emit_files,
+};
+pub use emit_format_ext::{axum_layers_has_format_extension, emit_axum_format_extension_fn};
+pub use emit_rack_defaults::{emit_axum_rack_defaults_fn, rack_defaults_needs_full_middleware};
+pub use emit_trace::{emit_trace_module, emit_trace_module_with_service, otel_needs_ring_hex};
 pub use ir::{LayerKind, TowerIr, TowerLayerSpec};
 pub use reader::{parse_layer_call, read, validate_layers};
 pub use reflect::build_reflection;

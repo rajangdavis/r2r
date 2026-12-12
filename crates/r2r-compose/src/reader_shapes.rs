@@ -282,11 +282,26 @@ fn extract_part_structure_inner(
     if let Some(t) = root.kw_get("transport").and_then(as_symbol_or_string) {
         info.transport = Some(t);
     }
+    if let Some(er) = root.kw_get("events_route").and_then(as_string) {
+        info.events_route = Some(er.to_string());
+    }
     if let Some(p) = root.kw_get("port").and_then(as_i64).and_then(|v| u16::try_from(v).ok()) {
         info.port = Some(p);
     }
     let Some(block) = &root.block else { return Ok(()) };
-    let children = block_children(block, index, path, source)?;
+    let mut children = Vec::new();
+    if let Some(body) = block.body() {
+        let Some(stmts) = body.as_statements_node() else {
+            return Err(diag_err(path, source, &body.location(), "E-SYNTAX", "expected a list of DSL calls inside block"));
+        };
+        for stmt in stmts.body().iter() {
+            if stmt.as_module_node().is_some() { continue; }
+            let Some(call) = stmt.as_call_node() else {
+                return Err(diag_err(path, source, &stmt.location(), "E-SYNTAX", "expected a DSL call inside block"));
+            };
+            children.push(DslCall::from_call(&call, index, path, source)?);
+        }
+    }
     let mut param_structs: HashMap<String, (Vec<ShapeField>, Option<(String, String)>)> = HashMap::new();
 
     for child in &children {
@@ -299,7 +314,13 @@ fn extract_part_structure_inner(
 
     for child in &children {
         match child.name.as_str() {
-            "transport" => if let Some(t) = child.pos.first().and_then(as_symbol_or_string) { info.transport = Some(t); },
+            "transport" => {
+                if let Some(t) = child.pos.first().and_then(as_symbol_or_string) { info.transport = Some(t); }
+                if let Some(er) = child.kw_get("events_route").and_then(as_string) { info.events_route = Some(er.to_string()); }
+            }
+            "event_stream" => {
+                if let Some(er) = child.pos.first().and_then(as_string) { info.events_route = Some(er.to_string()); }
+            }
             "port" => if let Some(p) = child.pos.first().and_then(as_i64).and_then(|v| u16::try_from(v).ok()) { info.port = Some(p); },
             "setting" if child.pos.first().and_then(as_symbol_or_string).as_deref() == Some("port") => {
                 if let Some(p) = child.kw_get("default").and_then(as_i64).and_then(|v| u16::try_from(v).ok()) {
@@ -342,7 +363,12 @@ fn extract_part_structure_inner(
             }
             "step" | "fn" | "rule" | "operation" | "entry" => {
                 if let Some(oname) = child.pos.first().and_then(as_symbol_or_string) {
-                    let (fields, untaken) = child.block.as_ref().map(|b| extract_fields_lenient(path, source, index, b)).unwrap_or_default();
+                    let (mut fields, untaken) = child.block.as_ref().map(|b| extract_fields_lenient(path, source, index, b)).unwrap_or_default();
+                    if fields.is_empty() && untaken.is_none() {
+                        if let Some(ty) = child.kw_get("takes").and_then(as_symbol_or_string).and_then(|t| ContractType::from_dsl(&t)) {
+                            fields.push(ShapeField::new("req", ty));
+                        }
+                    }
                     let effects = match child.kw_get("effects") {
                         Some(n) => parse_effects_node(path, source, n, "E-COMPOSE-OPERATION-USAGE")?,
                         None => vec![Effect::Pure],
@@ -380,6 +406,20 @@ fn extract_part_structure_inner(
         info.transport = Some("http".to_string());
         info.port.get_or_insert(3000);
     }
+    if dsl == "slm" && !info.operations.iter().any(|o| o.name == "infer_direct") {
+        info.operations.push(ExposedOp {
+            name: "infer_direct".to_string(),
+            input: vec![
+                ShapeField::new("model_path", ContractType::String),
+                ShapeField::new("engram_path", ContractType::String),
+                ShapeField::new("prompt", ContractType::String),
+                ShapeField::new("max_tokens", ContractType::I64),
+            ],
+            output: Some("string".to_string()),
+            effects: vec![Effect::Pure, Effect::Fallible],
+            untaken_field: None,
+        });
+    }
     Ok(())
 }
 
@@ -412,4 +452,90 @@ fn extract_fields_lenient(
         }
     }
     (fields, untaken)
+}
+
+pub(crate) fn verify_shape_satisfies(
+    path: &str,
+    line: usize,
+    code: &str,
+    op_name: &str,
+    shape: &ShapeSpec,
+    op_fields: &[ShapeField],
+) -> Result<(), CompileError> {
+    let shape_map: HashMap<&str, &ShapeField> = shape.fields.iter().map(|f| (f.name.as_str(), f)).collect();
+    let op_map: HashMap<&str, &ShapeField> = op_fields.iter().map(|f| (f.name.as_str(), f)).collect();
+    for of in op_fields {
+        match shape_map.get(of.name.as_str()) {
+            None if !of.optional => return Err(diag_at_line(path, line, code, format!("shape '{}' is missing required field '{}' for operation '{op_name}'", shape.name, of.name))),
+            Some(sf) if sf.optional && !of.optional => return Err(diag_at_line(path, line, code, format!("shape '{}' field '{}' is optional, but operation '{op_name}' requires it", shape.name, of.name))),
+            Some(sf) if sf.ty != of.ty => return Err(diag_at_line(path, line, code, format!("shape '{}' field '{}' has type '{}', expected '{}' for operation '{op_name}'", shape.name, of.name, sf.ty.as_dsl(), of.ty.as_dsl()))),
+            _ => {}
+        }
+    }
+    for sf in &shape.fields {
+        if let Some(of) = op_map.get(sf.name.as_str()) {
+            if sf.ty != of.ty {
+                return Err(diag_at_line(path, line, code, format!("shape '{}' field '{}' type mismatch for operation '{op_name}'", shape.name, sf.name)));
+            }
+        } else if !op_fields.is_empty() {
+            return Err(diag_at_line(path, line, code, format!("shape '{}' declares unexpected field '{}' not accepted by operation '{op_name}'", shape.name, sf.name)));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_primitive_takes(
+    path: &str,
+    line: usize,
+    code: &str,
+    op_name: &str,
+    expected: ContractType,
+    op_fields: &[ShapeField],
+) -> Result<(), CompileError> {
+    if op_fields.is_empty() {
+        return Ok(());
+    }
+    if op_fields.len() != 1 {
+        return Err(diag_at_line(
+            path,
+            line,
+            code,
+            format!(
+                "primitive takes: '{}' requires a single parameter, but operation '{op_name}' accepts {} parameters",
+                expected.as_dsl(),
+                op_fields.len()
+            ),
+        ));
+    }
+    if op_fields[0].ty != expected {
+        return Err(diag_at_line(
+            path,
+            line,
+            code,
+            format!(
+                "operation '{op_name}' parameter '{}' has type '{}', expected '{}'",
+                op_fields[0].name,
+                op_fields[0].ty.as_dsl(),
+                expected.as_dsl()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_gives_matches(
+    path: &str,
+    line: usize,
+    op_name: &str,
+    expected: &str,
+    actual: Option<&str>,
+) -> Result<(), CompileError> {
+    let Some(act) = actual else {
+        return Err(diag_at_line(path, line, "E-CAP-SHAPE", format!("operation '{op_name}' does not declare a return type matching gives: '{expected}'")));
+    };
+    let eq = act == expected || matches!((ContractType::from_dsl(act), ContractType::from_dsl(expected)), (Some(a), Some(b)) if a == b);
+    if !eq {
+        return Err(diag_at_line(path, line, "E-CAP-SHAPE", format!("operation '{op_name}' returns '{act}', which does not match gives: '{expected}'")));
+    }
+    Ok(())
 }

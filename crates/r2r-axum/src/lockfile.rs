@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Vetted `Cargo.lock` resolving the default `r2r-axum` dependency set
-/// (`axum`, `tokio`, `serde`, `serde_json`, `tower`, `flate2`).
+/// (`axum`, `tokio`, `serde`, `serde_json`, `tower`, `flate2`) and vetted optional crates.
 pub const VETTED_LOCK: &str = include_str!("../vetted/Cargo.lock");
 
 #[derive(Debug, Clone)]
@@ -95,13 +95,148 @@ pub fn vetted_names() -> BTreeSet<String> {
 /// and insert the emitted root package in canonical Cargo v4 `Cargo.lock` format.
 /// Returns `None` if any crate in `dep_names` is absent from `VETTED_LOCK`.
 pub fn pin(pkg_name: &str, version: &str, dep_names: &[&str]) -> Option<String> {
-    let all = parse_vetted_packages();
+    pin_with_tokio_io(pkg_name, version, dep_names, false)
+}
+
+/// Like [`pin`], additionally recording `tokio -> bytes` when `tokio` enables `io-util`.
+pub fn pin_with_tokio_io(
+    pkg_name: &str,
+    version: &str,
+    dep_names: &[&str],
+    tokio_io_util: bool,
+) -> Option<String> {
+    let specs: Vec<(&str, &str)> = dep_names
+        .iter()
+        .map(|&name| {
+            let spec = if name == "base64" { "\"0.22\"" } else { "*" };
+            (name, spec)
+        })
+        .collect();
+    pin_with_dep_specs(pkg_name, version, &specs, tokio_io_util)
+}
+
+/// Trim `VETTED_LOCK` down to the exact transitive dependency closure of `dep_specs`
+/// (matching each `Cargo.toml` dependency spec's semver requirement to the highest
+/// compatible version in `VETTED_LOCK`) and emit canonical Cargo v4 `Cargo.lock`.
+/// Returns `None` if any crate in `dep_specs` has no compatible version in `VETTED_LOCK`.
+pub fn pin_with_dep_specs(
+    pkg_name: &str,
+    version: &str,
+    dep_specs: &[(&str, &str)],
+    tokio_io_util: bool,
+) -> Option<String> {
+    let mut all = parse_vetted_packages();
+    let has_dep = |name: &str| dep_specs.iter().any(|(n, _)| *n == name);
+    let axum_ws_active = dep_specs
+        .iter()
+        .any(|(n, spec)| *n == "axum" && spec.contains("\"ws\""));
+    if tokio_io_util || has_dep("sqlx") || axum_ws_active || has_dep("reqwest") {
+        for pkg in &mut all {
+            if pkg.name == "tokio" && !pkg.dependencies.iter().any(|(n, _)| n == "bytes") {
+                pkg.dependencies.push(("bytes".to_string(), None));
+            }
+        }
+    }
+    if has_dep("sqlx") {
+        for pkg in &mut all {
+            if pkg.name == "bitflags" && !pkg.dependencies.iter().any(|(n, _)| n == "serde_core") {
+                pkg.dependencies.push(("serde_core".to_string(), None));
+            } else if pkg.name == "futures-util" {
+                for extra in ["futures-io", "futures-sink", "memchr"] {
+                    if !pkg.dependencies.iter().any(|(n, _)| n == extra) {
+                        pkg.dependencies.push((extra.to_string(), None));
+                    }
+                }
+            }
+        }
+    }
+    if axum_ws_active {
+        for pkg in &mut all {
+            if pkg.name == "axum" {
+                for (dep, ver) in [("base64", Some("0.22.1")), ("sha1", Some("0.10.7")), ("tokio-tungstenite", None)] {
+                    if !pkg.dependencies.iter().any(|(n, _)| n == dep) {
+                        pkg.dependencies.push((dep.to_string(), ver.map(str::to_string)));
+                    }
+                }
+            } else if pkg.name == "futures-util" && !pkg.dependencies.iter().any(|(n, _)| n == "futures-sink") {
+                pkg.dependencies.push(("futures-sink".to_string(), None));
+            }
+        }
+    }
+    if has_dep("rusqlite") {
+        for pkg in &mut all {
+            if pkg.name == "hashbrown"
+                && pkg.version == "0.17.2"
+                && !pkg.dependencies.iter().any(|(n, _)| n == "foldhash")
+            {
+                pkg.dependencies.push(("foldhash".to_string(), None));
+            }
+        }
+    }
+    let serde_derive_active = dep_specs
+        .iter()
+        .any(|(n, spec)| *n == "serde" && (spec.contains("derive") || *spec == "*"));
+    if !serde_derive_active {
+        for pkg in &mut all {
+            if pkg.name == "serde" {
+                pkg.dependencies.retain(|(n, _)| n != "serde_derive");
+            }
+        }
+    }
+    if !has_dep("rand") && !has_dep("rand_core") && !has_dep("reqwest") {
+        for pkg in &mut all {
+            if pkg.name == "getrandom" && pkg.version == "0.4.3" {
+                pkg.dependencies.retain(|(n, _)| n != "rand_core");
+            }
+        }
+    }
+    if !has_dep("hmac") && !has_dep("pbkdf2") && !has_dep("sqlx") {
+        for pkg in &mut all {
+            if pkg.name == "digest" && pkg.version == "0.10.7" {
+                pkg.dependencies.retain(|(n, _)| n != "subtle");
+            }
+        }
+    }
+    if has_dep("reqwest") {
+        let push_dep = |deps: &mut Vec<(String, Option<String>)>, n: &str, v: Option<&str>| {
+            if !deps.iter().any(|(x, _)| x == n) { deps.push((n.to_string(), v.map(str::to_string))); }
+        };
+        for pkg in &mut all {
+            match pkg.name.as_str() {
+                "hyper" => push_dep(&mut pkg.dependencies, "want", None),
+                "sync_wrapper" => push_dep(&mut pkg.dependencies, "futures-core", None),
+                "rustls-pki-types" => push_dep(&mut pkg.dependencies, "web-time", None),
+                "getrandom" if pkg.version.starts_with("0.2.") => { push_dep(&mut pkg.dependencies, "js-sys", None); push_dep(&mut pkg.dependencies, "wasm-bindgen", None); }
+                "hyper-util" => { push_dep(&mut pkg.dependencies, "base64", Some("0.23.1")); for e in ["futures-channel", "futures-util", "httparse", "ipnet", "libc", "percent-encoding", "socket2", "tracing"] { push_dep(&mut pkg.dependencies, e, None); } }
+                "tower-http" if !has_dep("tower-http") => pkg.dependencies.retain(|(n, _)| matches!(n.as_str(), "bitflags" | "bytes" | "futures-util" | "http" | "http-body" | "pin-project-lite" | "tower" | "tower-layer" | "tower-service" | "url")),
+                "tracing" if !has_dep("tracing") => pkg.dependencies.retain(|(n, _)| matches!(n.as_str(), "pin-project-lite" | "tracing-core")),
+                _ => {}
+            }
+        }
+    }
+    if !has_dep("wasm-bindgen-futures") && !has_dep("reqwest") {
+        for pkg in &mut all {
+            if pkg.name == "js-sys" {
+                pkg.dependencies.retain(|(n, _)| n != "futures-util");
+            }
+        }
+    }
+
     let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, pkg) in all.iter().enumerate() {
         by_name.entry(pkg.name.clone()).or_default().push(idx);
     }
 
-    let resolve = |dep_name: &str, dep_ver: Option<&str>| -> Option<usize> {
+    let resolve_semver = |dep_name: &str, req: &str| -> Option<usize> {
+        let candidates = by_name.get(dep_name)?;
+        candidates
+            .iter()
+            .copied()
+            .filter(|&i| matches_semver(&all[i].version, req))
+            .max_by_key(|&i| version_sort_key(&all[i].version))
+    };
+
+    let resolve_edge = |dep_name: &str, dep_ver: Option<&str>| -> Option<usize> {
         let candidates = by_name.get(dep_name)?;
         if let Some(v) = dep_ver {
             candidates
@@ -121,8 +256,9 @@ pub fn pin(pkg_name: &str, version: &str, dep_names: &[&str]) -> Option<String> 
     let mut queue: VecDeque<usize> = VecDeque::new();
     let mut resolved_root_deps: Vec<(String, Option<String>)> = Vec::new();
 
-    for &dname in dep_names {
-        let idx = resolve(dname, None)?;
+    for &(dname, dspec) in dep_specs {
+        let req = extract_semver_req(dspec);
+        let idx = resolve_semver(dname, req)?;
         resolved_root_deps.push((all[idx].name.clone(), Some(all[idx].version.clone())));
         if visited.insert(idx) {
             queue.push_back(idx);
@@ -131,12 +267,20 @@ pub fn pin(pkg_name: &str, version: &str, dep_names: &[&str]) -> Option<String> 
 
     while let Some(idx) = queue.pop_front() {
         for (dname, dver) in &all[idx].dependencies {
-            if let Some(child_idx) = resolve(dname, dver.as_deref()) {
+            if let Some(child_idx) = resolve_edge(dname, dver.as_deref()) {
                 if visited.insert(child_idx) {
                     queue.push_back(child_idx);
                 }
             }
         }
+    }
+
+    let mut visited_by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for &idx in &visited {
+        visited_by_name
+            .entry(all[idx].name.clone())
+            .or_default()
+            .push(idx);
     }
 
     let mut final_pkgs: Vec<LockPackage> = visited.iter().map(|&i| all[i].clone()).collect();
@@ -181,8 +325,15 @@ pub fn pin(pkg_name: &str, version: &str, dep_names: &[&str]) -> Option<String> 
                     if name_counts.get(dname).copied().unwrap_or(0) > 1 {
                         if let Some(v) = dver {
                             format!("{dname} {v}")
-                        } else if let Some(idx) = resolve(dname, None) {
-                            format!("{dname} {}", all[idx].version)
+                        } else if let Some(cands) = visited_by_name.get(dname) {
+                            if let Some(&idx) = cands
+                                .iter()
+                                .max_by_key(|&&i| version_sort_key(&all[i].version))
+                            {
+                                format!("{dname} {}", all[idx].version)
+                            } else {
+                                dname.clone()
+                            }
                         } else {
                             dname.clone()
                         }
@@ -204,6 +355,55 @@ pub fn pin(pkg_name: &str, version: &str, dep_names: &[&str]) -> Option<String> 
     Some(out)
 }
 
+fn extract_semver_req(spec: &str) -> &str {
+    let trimmed = spec.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return inner.trim();
+    }
+    if let Some(idx) = trimmed.find("version") {
+        let after = trimmed[idx + "version".len()..].trim_start();
+        if let Some(after_eq) = after.strip_prefix('=') {
+            let after_eq = after_eq.trim_start();
+            if let Some(rest) = after_eq.strip_prefix('"') {
+                if let Some(end_q) = rest.find('"') {
+                    return rest[..end_q].trim();
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+fn matches_semver(pkg_ver: &str, req: &str) -> bool {
+    let req = req.trim();
+    if req.is_empty() || req == "*" {
+        return true;
+    }
+    if let Some(exact) = req.strip_prefix('=') {
+        return pkg_ver == exact.trim();
+    }
+    let req = req.strip_prefix('^').unwrap_or(req).trim();
+    if pkg_ver.contains('-') && !req.contains('-') {
+        return false;
+    }
+    let (pmaj, pmin, ppat, _) = version_sort_key(pkg_ver);
+    let req_core = req.split('-').next().unwrap_or(req);
+    let parts: Vec<u64> = req_core
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .filter_map(|p| p.parse::<u64>().ok())
+        .collect();
+    match parts.as_slice() {
+        [] => true,
+        [maj] => pmaj == *maj,
+        [0, min] => pmaj == 0 && pmin == *min,
+        [maj, min] => pmaj == *maj && pmin >= *min,
+        [0, 0, pat, ..] => pmaj == 0 && pmin == 0 && ppat == *pat,
+        [0, min, pat, ..] => pmaj == 0 && pmin == *min && ppat >= *pat,
+        [maj, min, pat, ..] => pmaj == *maj && (pmin, ppat) >= (*min, *pat),
+    }
+}
+
 fn version_sort_key(v: &str) -> (u64, u64, u64, String) {
     let (core, rest) = match v.split_once('-') {
         Some((c, r)) => (c, format!("0-{r}")),
@@ -214,4 +414,170 @@ fn version_sort_key(v: &str) -> (u64, u64, u64, String) {
     let minor = nums.next().unwrap_or(0);
     let patch = nums.next().unwrap_or(0);
     (major, minor, patch, rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_022_resolves_to_0221_not_0231() {
+        let lock = pin_with_dep_specs(
+            "b64_app",
+            "0.1.0",
+            &[("base64", "\"0.22\"")],
+            false,
+        )
+        .expect("base64 0.22 must resolve");
+        assert!(lock.contains("name = \"base64\"\nversion = \"0.22.1\""));
+        assert!(!lock.contains("version = \"0.23.1\""));
+    }
+
+    #[test]
+    fn pin_with_dep_specs_ammonia_scraper_regex_base64_disambiguates() {
+        let lock = pin_with_dep_specs(
+            "html_app",
+            "0.1.0",
+            &[
+                ("ammonia", "\"4\""),
+                (
+                    "scraper",
+                    "{ version = \"0.20\", features = [\"deterministic\"] }",
+                ),
+                ("regex", "\"1\""),
+                ("base64", "\"0.22\""),
+            ],
+            false,
+        )
+        .expect("ammonia + scraper + regex + base64 must resolve");
+        assert!(lock.starts_with(
+            "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n"
+        ));
+        assert!(lock.contains("name = \"ammonia\"\nversion = \"4.2.5\""));
+        assert!(lock.contains("name = \"scraper\"\nversion = \"0.20.0\""));
+        assert!(lock.contains("name = \"regex\"\nversion = \"1.13.2\""));
+        assert!(lock.contains("name = \"base64\"\nversion = \"0.22.1\""));
+        assert!(lock.contains("name = \"html5ever\"\nversion = \"0.27.0\""));
+        assert!(lock.contains("name = \"html5ever\"\nversion = \"0.40.1\""));
+        assert!(lock.contains(" \"html5ever 0.27.0\","));
+        assert!(lock.contains(" \"html5ever 0.40.1\","));
+        assert!(lock.contains("name = \"indexmap\""));
+
+        let base = std::env::temp_dir().join(format!("r2r_axum_cp3_lock_meta_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::write(
+            base.join("Cargo.toml"),
+            [
+                "[package]",
+                "name = \"html_app\"",
+                "version = \"0.1.0\"",
+                "edition = \"2024\"",
+                "",
+                "[workspace]",
+                "",
+                "[dependencies]",
+                "ammonia = \"4\"",
+                "scraper = { version = \"0.20\", features = [\"deterministic\"] }",
+                "regex = \"1\"",
+                "base64 = \"0.22\"",
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        std::fs::write(base.join("Cargo.lock"), &lock).unwrap();
+        std::fs::write(base.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let out = std::process::Command::new("cargo")
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--locked",
+                "--offline",
+                "--manifest-path",
+            ])
+            .arg(base.join("Cargo.toml"))
+            .output()
+            .expect("cargo metadata should execute");
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            let _ = std::process::Command::new("cargo")
+                .args(["metadata", "--format-version", "1", "--offline", "--manifest-path"])
+                .arg(base.join("Cargo.toml"))
+                .output();
+            let actual = std::fs::read_to_string(base.join("Cargo.lock")).unwrap_or_default();
+            let a_pkgs: BTreeMap<&str, &str> = lock
+                .split("[[package]]\n")
+                .skip(1)
+                .filter_map(|b| Some((b.lines().take(2).collect::<Vec<_>>().join(" " ).leak() as &str, b)))
+                .collect();
+            let b_pkgs: BTreeMap<&str, &str> = actual
+                .split("[[package]]\n")
+                .skip(1)
+                .filter_map(|b| Some((b.lines().take(2).collect::<Vec<_>>().join(" " ).leak() as &str, b)))
+                .collect();
+            let mut diffs = Vec::new();
+            for (k, v) in &b_pkgs {
+                if a_pkgs.get(k) != Some(v) {
+                    diffs.push(format!("=== DIFF {k} ===\n--- pinned ---\n{}\n+++ cargo +++\n{v}", a_pkgs.get(k).copied().unwrap_or("<missing>")));
+                }
+            }
+            for k in a_pkgs.keys() {
+                if !b_pkgs.contains_key(k) {
+                    diffs.push(format!("=== EXTRA IN PINNED {k} ==="));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&base);
+            panic!("cargo metadata --locked --offline failed:\n{err}\n{}", diffs.join("\n"));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pin_with_dep_specs_axum_ws_and_bcrypt_metadata_offline() {
+        let lock = pin_with_dep_specs(
+            "cable_app",
+            "0.1.0",
+            &[
+                ("axum", "{ version = \"0.8\", default-features = false, features = [\"http1\", \"tokio\", \"query\", \"json\", \"ws\"] }"),
+                ("tokio", "{ version = \"1\", features = [\"macros\", \"net\", \"rt-multi-thread\", \"signal\", \"sync\", \"time\"] }"),
+                ("bcrypt", "\"0.17\""),
+                ("ring", "\"0.17\""),
+                ("base64", "\"0.22\""),
+            ],
+            false,
+        ).expect("axum ws + bcrypt + ring + base64 must resolve");
+        assert!(lock.contains("name = \"tokio-tungstenite\"\n"));
+        assert!(lock.contains("name = \"futures-sink\"\n"));
+        assert!(lock.contains("name = \"bcrypt\"\nversion = \"0.17.1\""));
+        assert!(lock.contains("name = \"sha1\"\nversion = \"0.10.7\""));
+        let base = std::env::temp_dir().join(format!("r2r_axum_cp4_lock_ws_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        let toml = concat!(
+            "[package]\nname = \"cable_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\n",
+            "axum = { version = \"0.8\", default-features = false, features = [\"http1\", \"tokio\", \"query\", \"json\", \"ws\"] }\n",
+            "tokio = { version = \"1\", features = [\"macros\", \"net\", \"rt-multi-thread\", \"signal\", \"sync\", \"time\"] }\n",
+            "bcrypt = \"0.17\"\nring = \"0.17\"\nbase64 = \"0.22\"\n"
+        );
+        std::fs::write(base.join("Cargo.toml"), toml).unwrap();
+        std::fs::write(base.join("Cargo.lock"), &lock).unwrap();
+        std::fs::write(base.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let out = std::process::Command::new("cargo")
+            .args(["metadata", "--format-version", "1", "--locked", "--offline", "--manifest-path"])
+            .arg(base.join("Cargo.toml"))
+            .output()
+            .expect("cargo metadata should execute");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(out.status.success(), "cargo metadata --locked --offline failed:\n{stderr}");
+    }
+
+    #[test]
+    fn pin_with_dep_specs_rejects_unmatched_semver_and_unknown_crate() {
+        assert!(pin_with_dep_specs("bad", "0.1.0", &[("base64", "\"0.99\"")], false).is_none());
+        assert!(pin_with_dep_specs("bad", "0.1.0", &[("ammonia", "\"5\"")], false).is_none());
+        assert!(pin_with_dep_specs("bad", "0.1.0", &[("not_a_vetted_crate", "\"1\"")], false).is_none());
+    }
 }

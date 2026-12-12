@@ -977,3 +977,373 @@ end
     let err = compile("canon_bad.rbst", bad_src).unwrap_err();
     assert_eq!(err.diagnostics[0].code.as_deref(), Some("E-TOWER-CANONICAL-HOST"));
 }
+
+fn assert_cargo_locked_offline(dir: &std::path::Path, label: &str, pinned_lock: &str) {
+    use std::process::Command;
+    let meta = Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--locked", "--offline", "--manifest-path"])
+        .arg(dir.join("Cargo.toml"))
+        .output()
+        .expect("cargo metadata should run");
+    if meta.status.success() {
+        return;
+    }
+    let err = String::from_utf8_lossy(&meta.stderr).into_owned();
+    let _ = Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--offline", "--manifest-path"])
+        .arg(dir.join("Cargo.toml"))
+        .output();
+    let actual = std::fs::read_to_string(dir.join("Cargo.lock")).unwrap_or_default();
+    let a_pkgs: std::collections::BTreeMap<String, &str> = pinned_lock
+        .split("[[package]]\n")
+        .skip(1)
+        .filter_map(|b| {
+            let mut lines = b.lines();
+            let n = lines.next()?;
+            let v = lines.next()?;
+            Some((format!("{n} {v}"), b))
+        })
+        .collect();
+    let b_pkgs: std::collections::BTreeMap<String, &str> = actual
+        .split("[[package]]\n")
+        .skip(1)
+        .filter_map(|b| {
+            let mut lines = b.lines();
+            let n = lines.next()?;
+            let v = lines.next()?;
+            Some((format!("{n} {v}"), b))
+        })
+        .collect();
+    let mut diffs = Vec::new();
+    for (k, v) in &b_pkgs {
+        if a_pkgs.get(k) != Some(v) {
+            diffs.push(format!("=== DIFF {k} ===\n--- pinned ---\n{}\n+++ cargo +++\n{v}", a_pkgs.get(k).copied().unwrap_or("<missing>")));
+        }
+    }
+    for k in a_pkgs.keys() {
+        if !b_pkgs.contains_key(k) {
+            diffs.push(format!("=== EXTRA IN PINNED {k} ==="));
+        }
+    }
+    panic!("{label} Cargo.lock failed cargo metadata --locked --offline:\n{err}\n{}", diffs.join("\n"));
+}
+
+fn assert_cargo_check_deny_warnings(dir: &std::path::Path, label: &str) {
+    use std::process::Command;
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(|d| std::path::PathBuf::from(d).join("axum_emitted_check"))
+        .unwrap_or_else(|| std::env::temp_dir().join("r2r_axum_emitted_check"));
+    let out = Command::new("cargo")
+        .args(["check", "--locked", "--offline", "--manifest-path"])
+        .arg(dir.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .env("RUSTFLAGS", "-Dwarnings")
+        .output()
+        .expect("cargo check should run");
+    assert!(
+        out.status.success(),
+        "{label} emitted binary crate failed RUSTFLAGS=-Dwarnings cargo check --locked --offline:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn chirps_sqlite_app_emits_real_db_state_json_routes_and_locked_lockfile() {
+    let app_dir = make_temp_app_dir("chirps_sqlite");
+    std::fs::create_dir_all(app_dir.join("config")).unwrap();
+    std::fs::create_dir_all(app_dir.join("db/migrate")).unwrap();
+    let schema_src = r##"
+schema version: 20260401 do
+  table :chirps do
+    column :id, :i64, primary_key: true
+    column :author_username, :string, null: false
+    column :text, :text, null: false
+    column :created_at, :timestamp, null: false
+    index [:created_at]
+  end
+end
+"##;
+    std::fs::write(app_dir.join("db/schema.rbst"), schema_src).unwrap();
+    std::fs::write(
+        app_dir.join("db/migrate/001_seed.sql"),
+        "INSERT OR IGNORE INTO chirps (id, author_username, text, created_at) VALUES (1, 'alice', 'hello', '2026-01-01 00:00:00');\n",
+    )
+    .unwrap();
+
+    let app_src = r##"
+application "chirps_sqlite", version: "0.1.0" do
+  set :rust, :none
+  set :port, 8080
+  use_layer :rack_defaults, security_headers: true
+  use_layer :front, cache_mb: 0
+
+  database :sqlite, path: "chirps.sqlite3", env: "DATABASE_PATH", pool: 4
+  schema "db/schema.rbst"
+  migrations "db/migrate"
+
+  record :Chirp do
+    field :id, :i64
+    field :author_username, :string
+    field :text, :string
+    field :created_at, :string
+  end
+
+  query :count_chirps, args: {}, returns: :i64, sql: "SELECT COUNT(*) FROM chirps"
+  query :list_chirps, args: { limit: :i64, offset: :i64 }, returns: list(:Chirp), sql: <<~SQL
+    SELECT id, author_username, text, created_at FROM chirps ORDER BY id DESC LIMIT :limit OFFSET :offset
+  SQL
+  query :find_chirp, args: { id: :i64 }, returns: :Chirp?, sql: <<~SQL
+    SELECT id, author_username, text, created_at FROM chirps WHERE id = :id
+  SQL
+
+  params :ListChirps do
+    field :page, :i64, in: :query, optional: true
+  end
+
+  params :ChirpId do
+    field :id, :i64, in: :path
+  end
+
+  get "/up" do
+    render plain: "ok", status: :ok
+  end
+
+  get "/api/v1/chirps", params: :ListChirps do
+    page = params[:page] || 1
+    page = 1 if page < 1
+    per_page = 20
+    offset = (page - 1) * per_page
+    total = db.count_chirps
+    total_pages = (total + per_page - 1) / per_page
+    total_pages = 1 if total_pages < 1
+    rows = db.list_chirps(limit: per_page, offset: offset)
+    render json: {
+      page: page,
+      per_page: per_page,
+      total: total,
+      total_pages: total_pages,
+      prev_page_url: (page > 1 ? "/api/v1/chirps?page=#{page - 1}" : nil),
+      next_page_url: (page < total_pages ? "/api/v1/chirps?page=#{page + 1}" : nil),
+      chirps: rows.map { |c| {
+        id: c.id,
+        author_username: c.author_username,
+        text: c.text,
+        created_at: c.created_at,
+      } },
+    }
+  end
+
+  get "/api/v1/chirps/:id", params: :ChirpId do
+    c = db.find_chirp(id: params[:id])
+    if c.nil?
+      render json: { error: "not found" }, status: :not_found
+    else
+      render json: {
+        id: c.id,
+        author_username: c.author_username,
+        text: c.text,
+        created_at: c.created_at,
+      }
+    end
+  end
+end
+"##;
+    let app_path = app_dir.join("config/application.rbst");
+    std::fs::write(&app_path, app_src).unwrap();
+
+    let ir = compile(app_path.to_str().unwrap(), app_src).unwrap();
+    assert!(ir.has_sql());
+    assert_eq!(ir.sql.schema.as_ref().unwrap().tables.len(), 1);
+    assert_eq!(ir.sql.migration_files.len(), 1);
+
+    let files = emit_files(&ir);
+    let cargo_toml = &files["Cargo.toml"];
+    assert!(cargo_toml.contains("rusqlite = { version = \"0.42\", features = [\"bundled\"] }"));
+    assert!(!cargo_toml.contains("sqlx"));
+
+    let main_rs = &files["src/main.rs"];
+    assert!(main_rs.contains("--schema-check"));
+    assert!(main_rs.contains("db::schema_check().await"));
+    assert!(main_rs.contains("db::open_db().await"));
+    assert!(main_rs.contains("db::run_migrations(&mut db_handle).await"));
+    assert!(main_rs.contains("db::prepare_all_queries(&mut db_handle).await"));
+    assert!(main_rs.contains("routes::router(db)"));
+
+    let routes_rs = &files["src/routes.rs"];
+    assert!(routes_rs.contains("#[serde(default)]\n    pub page: Option<i64>,"));
+    assert!(routes_rs.contains("pub fn router(db: std::sync::Arc<crate::db::DbHandle>) -> Router"));
+    assert!(routes_rs.contains(".with_state(db);"));
+    assert!(routes_rs.contains("axum::extract::State(db): axum::extract::State<std::sync::Arc<crate::db::DbHandle>>"));
+    assert!(routes_rs.contains("axum::extract::Query(query_params): axum::extract::Query<ListChirps>"));
+    assert!(routes_rs.contains("axum::extract::Path(path_id): axum::extract::Path<i64>"));
+    assert!(routes_rs.contains("crate::db::count_chirps(&db).await"));
+    assert!(routes_rs.contains("crate::db::list_chirps(&db, &crate::db::ListChirpsParams { limit: per_page, offset: offset }).await"));
+    assert!(routes_rs.contains("rows.iter().map(|c|"));
+    assert!(routes_rs.contains("if page < 1_i64 {"));
+    assert!(routes_rs.contains("let offset = (page - 1_i64) * per_page;"));
+    assert!(routes_rs.contains("match c {"));
+    assert!(routes_rs.contains("serde_json::Value::Null"));
+
+    let lock = files.get("Cargo.lock").expect("SQLite Cargo.lock must be emitted");
+    assert!(lock.contains("name = \"rusqlite\"\nversion = \"0.42.0\""));
+    assert!(!lock.contains("name = \"sqlx\""));
+
+    let out_dir = app_dir.join("out");
+    for (rel, content) in &files {
+        let full = out_dir.join(rel);
+        if let Some(p) = full.parent() { std::fs::create_dir_all(p).unwrap(); }
+        std::fs::write(full, content).unwrap();
+    }
+    assert_cargo_locked_offline(&out_dir, "SQLite", lock);
+    assert_cargo_check_deny_warnings(&out_dir, "SQLite");
+
+    let _ = std::fs::remove_dir_all(&app_dir);
+}
+
+#[test]
+fn chirps_mysql_app_emits_sqlx_deps_and_locked_offline_lockfile() {
+    let app_dir = make_temp_app_dir("chirps_mysql");
+    let src = r##"
+application "chirps_mysql", version: "0.1.0" do
+  set :rust, :none
+  use_layer :front, cache_mb: 0
+
+  database :mysql, url: "mysql://root:pass@127.0.0.1:3306/chirps", env: "DATABASE_URL", pool: 32
+  table :chirps do
+    column :id, :i64, primary_key: true
+    column :author_username, :string, null: false
+    column :text, :text, null: false
+    column :created_at, :timestamp, null: false
+  end
+
+  record :Chirp do
+    field :id, :i64
+    field :author_username, :string
+    field :text, :string
+    field :created_at, :string
+  end
+
+  query :find_chirp, args: { id: :i64 }, returns: :Chirp?, sql: "SELECT id, author_username, text, created_at FROM chirps WHERE id = :id"
+
+  params :ChirpId do
+    field :id, :i64, in: :path
+  end
+
+  get "/api/v1/chirps/:id", params: :ChirpId do
+    c = db.find_chirp(id: params[:id])
+    if c.nil?
+      render json: { error: "not found" }, status: :not_found
+    else
+      render json: c
+    end
+  end
+end
+"##;
+    let ir = compile("chirps_mysql.rbst", src).unwrap();
+    assert!(ir.has_sql());
+    assert_eq!(ir.sql.schema.as_ref().unwrap().tables.len(), 1);
+    let files = emit_files(&ir);
+    assert!(files["Cargo.toml"].contains("sqlx = { version = \"0.9\""));
+    assert!(!files["Cargo.toml"].contains("rusqlite"));
+    let lock = files.get("Cargo.lock").expect("MySQL Cargo.lock must be emitted");
+    assert!(lock.contains("name = \"sqlx\"\nversion = \"0.9.1\""));
+    assert!(!lock.contains("name = \"rusqlite\""));
+
+    for (rel, content) in &files {
+        let full = app_dir.join(rel);
+        if let Some(p) = full.parent() { std::fs::create_dir_all(p).unwrap(); }
+        std::fs::write(full, content).unwrap();
+    }
+    assert_cargo_locked_offline(&app_dir, "MySQL", lock);
+    assert_cargo_check_deny_warnings(&app_dir, "MySQL");
+
+    let _ = std::fs::remove_dir_all(&app_dir);
+}
+
+#[test]
+fn non_sql_lockfile_pin_has_zero_sql_crate_leakage() {
+    let lock = r2r_axum::lockfile::pin(
+        "r2rkernel_org",
+        "0.1.0",
+        &["axum", "flate2", "serde", "serde_json", "tokio"],
+    )
+    .expect("non-SQL lockfile must pin");
+    for forbidden in [
+        "name = \"rusqlite\"",
+        "name = \"libsqlite3-sys\"",
+        "name = \"sqlx\"",
+        "name = \"sqlx-core\"",
+        "name = \"sqlx-mysql\"",
+        "version = \"2.0.119\"",
+        "version = \"0.52.0\"",
+    ] {
+        assert!(!lock.contains(forbidden), "unexpected SQL dep leakage: {forbidden}");
+    }
+}
+
+
+
+#[test]
+fn postgres_cache_jobs_emit_postgres_sqlx_and_merge_mysql_features() {
+    let src = r##"
+application "pg_wire", version: "0.1.0" do
+  set :rust, :none
+  set :jobs_backend, :postgres
+  database :postgres, url: "postgres://u:p@127.0.0.1:5432/app", env: "DATABASE_URL", pool: 8
+  table :notes do
+    column :id, :i64, primary_key: true
+    column :body, :string
+  end
+  record :Note do
+    field :id, :i64
+    field :body, :string
+  end
+  query :list_notes, args: {}, returns: list(:Note), sql: "SELECT id, body FROM notes ORDER BY id"
+  execute :add_note, args: { body: :string }, sql: "INSERT INTO notes (body) VALUES (:body)"
+  job :PingJob, queue: :default, retries: 2 do
+    arg :msg, :string
+  end
+  cache :postgres, default_ttl: 60
+  get "/notes" do
+    render json: db.list_notes
+  end
+end
+"##;
+    let ir = compile("pg_wire.rbst", src).unwrap();
+    assert_eq!(ir.sql.database.as_ref().unwrap().adapter, SqlAdapter::Postgres);
+    let files = emit_files(&ir);
+    let cargo = &files["Cargo.toml"];
+    assert!(cargo.contains("\"postgres\""), "postgres feature missing: {cargo}");
+    assert!(!cargo.contains("rusqlite"), "postgres app must not pull rusqlite: {cargo}");
+    assert!(!files.contains_key("Cargo.lock"), "Postgres lock omitted until sqlx-postgres vetted");
+
+    let main_rs = &files["src/main.rs"];
+    assert!(main_rs.contains("db::open_db().await"));
+    assert!(main_rs.contains("cache::TraxCache::new(db.pool().clone()"));
+    assert!(main_rs.contains("jobs::DurableJobStore::new(db.pool().clone())"));
+    assert!(files["src/db.rs"].contains("::sqlx::PgPool"));
+    assert!(files["src/db.rs"].contains("$1"), "postgres placeholders must be $1..$N");
+
+    // Mixed sqlx consumers: SQL adapter Postgres + jobs MySQL must keep both drivers.
+    let mixed = r##"
+application "mixed_sqlx", version: "0.1.0" do
+  set :rust, :none
+  set :jobs_backend, :mysql
+  database :postgres, url: "postgres://u:p@127.0.0.1:5432/app", env: "DATABASE_URL"
+  job :NoopJob, queue: :default do
+    arg :msg, :string
+  end
+  cache :postgres
+  get "/ping" do
+    text("ok")
+  end
+end
+"##;
+    let mixed_ir = compile("mixed_sqlx.rbst", mixed).unwrap();
+    let mixed_files = emit_files(&mixed_ir);
+    let mixed_cargo = &mixed_files["Cargo.toml"];
+    assert!(mixed_cargo.contains("\"mysql\""), "mysql feature dropped: {mixed_cargo}");
+    assert!(mixed_cargo.contains("\"postgres\""), "postgres feature dropped: {mixed_cargo}");
+    assert!(!mixed_files.contains_key("Cargo.lock"));
+}

@@ -59,7 +59,36 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build r2r release binary
-        run: cargo build --release --locked -p r2r-cli --target ${{ matrix.target }}
+        run: cargo build --release --locked -p r2r-cli --bin r2r --target ${{ matrix.target }}
+
+      - name: Verify CLI version and LSP stdio handshake
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          LC_ALL=C
+          bin="./target/${TARGET}/release/r2r"
+          ver_out="$("${bin}" --version)"
+          echo "CLI --version: ${ver_out}"
+          case "${ver_out}" in
+            *"${VERSION}"*) ;;
+            *) echo "ERROR: ${bin} --version (${ver_out}) does not match ${VERSION}" >&2; exit 1 ;;
+          esac
+          "${bin}" law crates/r2r-cli/laws/lsp_protocol.rbst
+          frame() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+          lsp_out="$(
+            {
+              frame '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+              frame '{"jsonrpc":"2.0","method":"initialized","params":{}}'
+              frame '{"jsonrpc":"2.0","id":2,"method":"shutdown"}'
+              frame '{"jsonrpc":"2.0","method":"exit"}'
+            } | "${bin}" lsp --stdio
+          )"
+          grep -q '"r2r-lsp"' <<<"${lsp_out}"
+          grep -q '"capabilities"' <<<"${lsp_out}"
+          grep -q "${VERSION}" <<<"${lsp_out}"
 
       - name: Stage and package single-binary tarball
         shell: bash
@@ -127,9 +156,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "4.0.7"
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Resolve release version
         id: meta
@@ -179,16 +206,20 @@ jobs:
           else
             git archive --format=tar.gz --prefix="r2r-${VERSION}/" HEAD -o "${src_tar}"
           fi
-          source_sha="$(sha256sum "${src_tar}" | awk '{print $1}')"
+          read -r source_sha _ < <(sha256sum "${src_tar}")
           echo "source_sha=${source_sha}"
 
-          ruby packaging/render_packages.rb \
+          cargo run --release --locked -p r2r-cli --bin r2r-repo -- render-packages \
             --version "${VERSION}" \
             --checksums dist/SHA256SUMS \
             --source-sha256 "${source_sha}" \
+            --verify-cli-version \
+            --repo-root . \
             --out dist/packages
 
-          ruby -c dist/packages/homebrew/Formula/r2r.rb
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c dist/packages/homebrew/Formula/r2r.rb
+          fi
 
       - name: Upload rendered package manifests
         uses: actions/upload-artifact@v4

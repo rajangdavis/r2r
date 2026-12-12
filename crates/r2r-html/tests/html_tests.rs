@@ -294,6 +294,7 @@ fn parses_and_emits_slots_asset_path_if_eq_and_partial_expr() {
         tagged_enums: vec![],
         newtypes: vec![],
         resource_budget: None,
+        locales: Default::default(),
     };
 
     assert!(ir.find_layout("application").is_some());
@@ -399,6 +400,7 @@ fn load_views_from_dir_classifies_files_respects_precedence_and_emits_warning_fr
         tagged_enums: vec![],
         newtypes: vec![],
         resource_budget: None,
+        locales: Default::default(),
     };
 
     load_views_from_dir(&root, &mut ir).expect("disk views should load");
@@ -448,6 +450,7 @@ fn load_views_from_dir_classifies_files_respects_precedence_and_emits_warning_fr
             tagged_enums: vec![],
             newtypes: vec![],
             resource_budget: None,
+            locales: Default::default(),
         };
         let err = load_views_from_dir(&root, &mut ir2).unwrap_err();
         assert!(err.diagnostics.iter().any(|d| d.code.as_deref() == Some("E-HTML-VIEWS-DIR")));
@@ -483,6 +486,7 @@ fn loads_views_from_real_r2rkernel_org_dir_and_emits_compilable_views_rs() {
         tagged_enums: vec![],
         newtypes: vec![],
         resource_budget: None,
+        locales: Default::default(),
     };
 
     load_views_from_dir(&views_dir, &mut ir).expect("r2rkernel_org views should load cleanly");
@@ -549,4 +553,31 @@ fn loads_views_from_real_r2rkernel_org_dir_and_emits_compilable_views_rs() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn dotted_fields_and_linear_stream_smoke() {
+    let nodes = parse_template(
+        "feed.html",
+        "feed",
+        "{% for chirp in chirps %}<li>{{ chirp.text }} by {{ chirp.author.username }}</li>{% endfor %}",
+    )
+    .expect("dotted field template should parse");
+    assert_eq!(
+        collect_referenced_vars(&nodes),
+        ["chirps"].into_iter().map(String::from).collect::<BTreeSet<_>>()
+    );
+    let ir = read_html("views.rbst", FULL_VIEWS_DSL).unwrap();
+    let loops = r2r_html::analyze_linear_stream_loops(&ir);
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0].view_name, "list");
+    assert_eq!(loops[0].list_var, "items");
+    assert!(loops[0].item_fields.is_empty());
+    let views_rs = emit_views_rs(&ir);
+    assert!(views_rs.contains("pub trait HtmlByteSink"));
+    assert!(views_rs.contains("pub fn write_escaped_html("));
+    assert!(views_rs.contains("pub fn write_escaped_html_bytes("));
+    assert!(views_rs.contains("pub fn write_list_prefix("));
+    assert!(views_rs.contains("pub fn write_list_item_items("));
+    assert!(views_rs.contains("pub fn write_list_suffix("));
 }

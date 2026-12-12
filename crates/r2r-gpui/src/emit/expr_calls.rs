@@ -116,6 +116,9 @@ impl<'a> Compiler<'a> {
                         return true;
                     }
                 }
+                if self.try_emit_theme_stmt(out, &mname, &args, indent) {
+                    return true;
+                }
             }
             if self.env.law_mode {
                 let lname = self.env.law_name.unwrap_or("law");
@@ -234,7 +237,7 @@ impl<'a> Compiler<'a> {
             Some((b.variant_name(op_name), bfn.params.iter().map(|p| (p.name.clone(), p.ty.to_core_type())).collect()))
         } else if let Some(cm) = self.env.ir.find_connected(mod_name) {
             let op = cm.ops.get(op_name)?;
-            Some((cm.variant_name(op), op.params.iter().map(|p| (p.name.clone(), p.ty.to_binding_ty().to_core_type())).collect()))
+            Some((cm.variant_name(op), op.params.iter().map(|p| (p.name.clone(), p.ty.to_core_type())).collect()))
         } else if let Some(sb) = self.server_specs.iter().find(|s| s.module_name == mod_name) {
             let bfn = sb.find_fn(op_name)?;
             Some((sb.variant_name(op_name), bfn.params.iter().map(|p| (p.name.clone(), p.ty.to_core_type())).collect()))
@@ -404,6 +407,9 @@ impl<'a> Compiler<'a> {
                 let b = self.lower_expr(&args[1]).0;
                 return (format!("crate::state::__r2r_contrast(({a}) as i64, ({b}) as i64)"), ExprTy::F64);
             }
+            if let Some(res) = self.lower_theme_expr(&mname, &args) {
+                return res;
+            }
             if let Some(h) = self.env.ir.helpers.iter().find(|h| h.name == mname) {
                 let lowered: Vec<String> = h
                     .params
@@ -531,11 +537,18 @@ impl<'a> Compiler<'a> {
             "ceil" if args.is_empty() => (format!("((({rc}) as f64).ceil() as i64)"), ExprTy::I64),
             "to_i" => (if rty == ExprTy::String { format!("({rc}).trim().parse::<i64>().unwrap_or(0)") } else { format!("(({rc}) as i64)") }, ExprTy::I64),
             "to_f" => (if rty == ExprTy::String { format!("({rc}).trim().parse::<f64>().unwrap_or(0.0)") } else { format!("(({rc}) as f64)") }, ExprTy::F64),
+            "to_s" if args.len() == 1 => {
+                let b = self.lower_expr(&args[0]).0;
+                (format!("crate::state::__r2r_int_to_s(({rc}) as i64, ({b}) as i64)"), ExprTy::String)
+            }
             "to_s" => (format!("({rc}).to_string()"), ExprTy::String),
+            "hex" if args.is_empty() => (format!("crate::state::__r2r_hex(&({rc}))"), ExprTy::I64),
+            "delete_prefix" if args.len() == 1 => (format!("crate::state::__r2r_delete_prefix(&({rc}), &({}))", self.lower_expr(&args[0]).0), ExprTy::String),
+            "delete_suffix" if args.len() == 1 => (format!("crate::state::__r2r_delete_suffix(&({rc}), &({}))", self.lower_expr(&args[0]).0), ExprTy::String),
             "rjust" if !args.is_empty() => {
                 let w = self.lower_expr(&args[0]).0;
                 let pad = args.get(1).map_or_else(|| "\" \"".into(), |a| format!("&({})", self.lower_expr(a).0));
-                (format!("__r2r_rjust(&({rc}).to_string(), ({w}) as usize, {pad})"), ExprTy::String)
+                (format!("crate::state::__r2r_rjust(&({rc}).to_string(), ({w}) as usize, {pad})"), ExprTy::String)
             }
             "include?" if args.len() == 1 => (format!("({rc}).contains(&*({}))", self.lower_expr(&args[0]).0), ExprTy::Bool),
             "start_with?" if args.len() == 1 => (format!("({rc}).starts_with(&*({}))", self.lower_expr(&args[0]).0), ExprTy::Bool),

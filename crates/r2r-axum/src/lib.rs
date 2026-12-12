@@ -1,14 +1,47 @@
+#![forbid(unsafe_code)]
+
 pub mod emit;
 pub mod ir;
+pub mod ir_port;
+pub mod ir_controllers;
+pub mod ir_auth;
+pub mod ir_cable;
+pub mod ir_packs;
+pub mod ir_sanitizer;
+pub mod ir_t6;
+pub mod ir_t7c;
 pub mod lockfile;
+pub mod lower_ir;
+mod lower_ir_expr;
 pub mod propshaft;
 pub mod reader;
 pub mod reflect;
 
 pub use emit::files as emit_files;
+pub use lower_ir::{lower_axum_ir, lower_to_ir, match_route, AxumLoweredIr, LoweredRouteMeta};
 pub use ir::{
-    AxumIr, CmdFnSpec, EmbeddedFileSpec, HttpMethod, ParamFieldSpec, ParamSource, ParamsSpec,
-    RouteSpec, RustCrateSpec, RustFileSpec, ServeFileSpec, StaticAssetEntry, StaticSpec,
+    AxumIr, CmdFnSpec, CookieFormat, EmbeddedFileSpec, HttpMethod, ParamFieldSpec, ParamSource,
+    ParamsSpec, RouteSpec, RustCrateSpec, RustFileSpec, ServeFileSpec, StaticAssetEntry, StaticSpec,
+};
+pub use ir_cable::{
+    action_cable_channel_name, ir_needs_cable_broadcasts, ir_uses_bcrypt, ir_uses_cable,
+    ir_uses_rails_cookies, ir_uses_rails_crypto, ir_uses_rails_signed_ids, CableChannelSpec,
+    CablePerformSpec, CableSpec,
+};
+pub use ir_auth::{
+    AuthSpec, ControllerAuthGuard, CredentialsSpec, KeyEpochSpec, OAuth2Spec, PasskeySpec,
+    PrincipalSpec, RateLimitSpec, RoleSpec, RouteAuthGuard, ScopeSpec,
+};
+pub use ir_packs::{
+    PackMountSpec, PacksConfig, ServiceFieldSpec, ServiceKind, ServiceSpec, ServiceType,
+};
+pub use ir_sanitizer::{SanitizerSpec, SoundAsset};
+pub use ir_t6::{
+    CacheBackend, CacheConfig, MailInboxMode, StorageBackend, StorageConfig, T6Config,
+    TelemetryConfig,
+};
+pub use ir_t7c::{
+    ChannelSpec, InboundWebhookSpec, OutboundWebhookSpec, T7cConfig, WebPushSpec,
 };
 pub use reader::read;
 pub use reflect::build_reflection;

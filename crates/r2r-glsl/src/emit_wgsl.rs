@@ -1,3 +1,4 @@
+mod compute;
 mod expr;
 mod stmts;
 mod usage;
@@ -20,6 +21,7 @@ enum WgslStage {
     Fn,
     Vertex,
     Fragment,
+    Compute,
 }
 
 struct WgslEmitter<'a> {
@@ -32,6 +34,11 @@ struct WgslEmitter<'a> {
     mat_conv_pairs: Vec<(GlslType, GlslType)>,
     uses_front_facing: bool,
     uses_vertex_id: bool,
+    uses_global_invocation_id: bool,
+    uses_local_invocation_id: bool,
+    uses_local_invocation_index: bool,
+    uses_workgroup_id: bool,
+    uses_num_workgroups: bool,
     declared_names: BTreeSet<String>,
     const_referenced_consts: BTreeSet<String>,
     dynamic_indexed_consts: BTreeSet<String>,
@@ -55,6 +62,11 @@ impl<'a> WgslEmitter<'a> {
             mat_conv_pairs: Vec::new(),
             uses_front_facing: false,
             uses_vertex_id: false,
+            uses_global_invocation_id: false,
+            uses_local_invocation_id: false,
+            uses_local_invocation_index: false,
+            uses_workgroup_id: false,
+            uses_num_workgroups: false,
             declared_names: BTreeSet::new(),
             const_referenced_consts: BTreeSet::new(),
             dynamic_indexed_consts: BTreeSet::new(),
@@ -95,6 +107,20 @@ impl<'a> WgslEmitter<'a> {
         self.emit_uniforms(&mut lines);
         self.emit_consts(&mut lines);
         self.emit_structs(&mut lines);
+        if self.shader.is_compute() {
+            self.emit_storages(&mut lines);
+            self.emit_workgroups(&mut lines);
+            self.emit_helpers(&mut lines);
+
+            let shader = self.shader;
+            for f in &shader.fns {
+                self.emit_fn(f, &mut lines);
+                lines.push(String::new());
+            }
+
+            self.emit_compute_entry(&mut lines);
+            return lines.join("\n") + "\n";
+        }
         self.emit_vs_out(&mut lines);
         self.emit_helpers(&mut lines);
 

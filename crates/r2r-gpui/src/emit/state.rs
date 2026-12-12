@@ -249,28 +249,40 @@ fn emit_keyed_list_type(out: &mut String) {
     out.push_str(
 r#"#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
-pub struct KeyedList<K: Ord, T> {
+pub struct KeyedList<K: Ord + Clone, T> {
     pub items: BTreeMap<K, T>,
+    pub order: Vec<K>,
 }
 
-impl<K: Ord, T> Default for KeyedList<K, T> {
+impl<K: Ord + Clone, T> Default for KeyedList<K, T> {
     fn default() -> Self { Self::new() }
 }
 
 #[allow(dead_code)]
-impl<K: Ord, T> KeyedList<K, T> {
-    pub fn new() -> Self { Self { items: BTreeMap::new() } }
+impl<K: Ord + Clone, T> KeyedList<K, T> {
+    pub fn new() -> Self { Self { items: BTreeMap::new(), order: Vec::new() } }
     pub fn len(&self) -> usize { self.items.len() }
     pub fn is_empty(&self) -> bool { self.items.is_empty() }
     pub fn contains_key(&self, key: &K) -> bool { self.items.contains_key(key) }
     pub fn get(&self, key: &K) -> Option<&T> { self.items.get(key) }
     pub fn get_mut(&mut self, key: &K) -> Option<&mut T> { self.items.get_mut(key) }
-    pub fn insert(&mut self, key: K, val: T) -> Option<T> { self.items.insert(key, val) }
-    pub fn remove(&mut self, key: &K) -> Option<T> { self.items.remove(key) }
-    pub fn clear(&mut self) { self.items.clear(); }
-    pub fn keys(&self) -> std::collections::btree_map::Keys<'_, K, T> { self.items.keys() }
-    pub fn iter(&self) -> std::collections::btree_map::Iter<'_, K, T> { self.items.iter() }
-    pub fn values(&self) -> std::collections::btree_map::Values<'_, K, T> { self.items.values() }
+    pub fn insert(&mut self, key: K, val: T) -> Option<T> {
+        if !self.items.contains_key(&key) { self.order.push(key.clone()); }
+        self.items.insert(key, val)
+    }
+    pub fn remove(&mut self, key: &K) -> Option<T> {
+        let out = self.items.remove(key);
+        if out.is_some() { self.order.retain(|k| k != key); }
+        out
+    }
+    pub fn clear(&mut self) { self.items.clear(); self.order.clear(); }
+    pub fn keys(&self) -> impl Iterator<Item = &K> { self.order.iter() }
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &T)> {
+        self.order.iter().filter_map(|k| self.items.get(k).map(|v| (k, v)))
+    }
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.order.iter().filter_map(|k| self.items.get(k))
+    }
 }
 
 "#);

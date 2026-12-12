@@ -112,7 +112,9 @@ impl<'a> WgslEmitter<'a> {
                 "vertex_id" => "i32(_vid)".to_string(),
                 other => other.to_string(),
             },
-            VarKind::Local | VarKind::Param => name.to_string(),
+            VarKind::Local | VarKind::Param | VarKind::Storage | VarKind::Workgroup => {
+                name.to_string()
+            }
         }
     }
 
@@ -385,6 +387,9 @@ impl<'a> WgslEmitter<'a> {
                     _ => call,
                 }
             }
+            "workgroup_barrier" => "workgroupBarrier()".to_string(),
+            "storage_barrier" => "storageBarrier()".to_string(),
+            "array_length" => format!("arrayLength(&{})", args[0]),
             other => {
                 let callee = match other {
                     "inversesqrt" => "inverseSqrt",

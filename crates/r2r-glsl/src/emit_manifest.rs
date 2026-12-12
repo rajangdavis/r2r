@@ -1,4 +1,5 @@
 use crate::emit_glsl;
+use crate::emit_msl;
 use crate::emit_sksl;
 use crate::emit_wgsl;
 use crate::ir::{ShaderIr, UniformRange, UniformValue};
@@ -37,6 +38,7 @@ pub fn emit_files(shader: &ShaderIr) -> Result<BTreeMap<String, String>, Compile
     let want_glsl = shader.targets.contains(&Target::GlslEs300);
     let want_wgsl = shader.targets.contains(&Target::Wgsl);
     let want_sksl = shader.targets.contains(&Target::Sksl);
+    let want_msl = shader.targets.contains(&Target::Msl);
 
     let vert_glsl = if want_glsl {
         Some(emit_glsl::emit_vertex(shader))
@@ -58,6 +60,11 @@ pub fn emit_files(shader: &ShaderIr) -> Result<BTreeMap<String, String>, Compile
     } else {
         None
     };
+    let msl = if want_msl {
+        Some(emit_msl::emit(shader))
+    } else {
+        None
+    };
 
     let mut files = BTreeMap::new();
     if let (Some(v), Some(f)) = (&vert_glsl, &frag_glsl) {
@@ -70,6 +77,9 @@ pub fn emit_files(shader: &ShaderIr) -> Result<BTreeMap<String, String>, Compile
     if let Some(s) = &sksl {
         files.insert("shader.sksl".to_string(), s.clone());
     }
+    if let Some(m) = &msl {
+        files.insert("shader.metal".to_string(), m.clone());
+    }
     files.insert("manifest.json".to_string(), emit_json(shader));
     let mut mjs = emit_mjs(
         shader,
@@ -80,6 +90,10 @@ pub fn emit_files(shader: &ShaderIr) -> Result<BTreeMap<String, String>, Compile
     if let Some(s) = &sksl {
         let sksl_json = serde_json::to_string(s).unwrap_or_else(|_| "null".to_string());
         mjs.push_str(&format!("export const SKSL = {sksl_json};\n"));
+    }
+    if let Some(m) = &msl {
+        let msl_json = serde_json::to_string(m).unwrap_or_else(|_| "null".to_string());
+        mjs.push_str(&format!("export const MSL = {msl_json};\n"));
     }
     files.insert("shader.mjs".to_string(), mjs);
     files.insert("uniforms.rs".to_string(), emit_rust_uniforms(shader));
@@ -250,7 +264,7 @@ fn manifest_value(shader: &ShaderIr) -> Value {
 
     let targets: Vec<&str> = shader.targets.iter().map(|t| t.as_str()).collect();
 
-    json!({
+    let mut val = json!({
         "name": shader.name,
         "precision": shader.precision.as_str(),
         "targets": targets,
@@ -258,7 +272,44 @@ fn manifest_value(shader: &ShaderIr) -> Value {
         "uniforms": uniforms,
         "varyings": varyings,
         "structs": structs,
-    })
+    });
+    if let Some(ref comp) = shader.compute {
+        let storages: Vec<Value> = shader
+            .storages
+            .iter()
+            .map(|s| {
+                json!({
+                    "name": s.name,
+                    "type": s.ty.dsl_name(),
+                    "access": s.access.as_str(),
+                    "group": s.group,
+                    "binding": s.binding,
+                })
+            })
+            .collect();
+        let workgroups: Vec<Value> = shader
+            .workgroups
+            .iter()
+            .map(|w| {
+                json!({
+                    "name": w.name,
+                    "type": w.ty.dsl_name(),
+                })
+            })
+            .collect();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("stage".to_string(), json!("compute"));
+            obj.insert("workgroup_size".to_string(), json!(comp.workgroup_size));
+            obj.insert("storages".to_string(), Value::Array(storages));
+            obj.insert("workgroups".to_string(), Value::Array(workgroups));
+            if shader.targets.contains(&Target::Msl) {
+                if let Some(slot) = emit_msl::msl_lengths_buffer_slot(shader) {
+                    obj.insert("msl_lengths_buffer".to_string(), json!(slot));
+                }
+            }
+        }
+    }
+    val
 }
 
 fn uniform_value_json(val: &UniformValue) -> Value {
@@ -284,5 +335,66 @@ fn rust_ident(name: &str) -> String {
         format!("r#{name}")
     } else {
         name.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile;
+
+    #[test]
+    fn emits_compute_manifest_metal_and_mjs() {
+        let src = r#"
+shader "vec_add" do
+  target :wgsl, :msl
+  uniform :u_scale, :float
+  storage :inp, array(:float), access: :read
+  storage :out, array(:float), access: :read_write
+  workgroup :tile, array(:float, 64)
+  compute workgroup_size: [64, 1, 1] do
+    gid = global_invocation_id.x
+    if gid < array_length(inp)
+      out[gid] = inp[gid] * u_scale
+    end
+  end
+end
+"#;
+        let ir = compile("vec_add.rbst", src).expect("compile");
+        let files = emit_files(&ir).expect("emit_files");
+        assert!(files.contains_key("shader.wgsl"));
+        assert!(files.contains_key("shader.metal"));
+        assert!(!files.contains_key("shader.vert.glsl"));
+        assert!(!files.contains_key("shader.frag.glsl"));
+        assert!(files["shader.mjs"].contains("export const MSL = "));
+        let manifest: Value = serde_json::from_str(&files["manifest.json"]).expect("json");
+        assert_eq!(manifest["stage"], "compute");
+        assert_eq!(manifest["workgroup_size"], json!([64, 1, 1]));
+        assert_eq!(manifest["msl_lengths_buffer"], json!(3));
+        assert_eq!(manifest["storages"].as_array().unwrap().len(), 2);
+        assert_eq!(manifest["storages"][0]["name"], "inp");
+        assert_eq!(manifest["storages"][0]["access"], "read");
+        assert_eq!(manifest["storages"][0]["binding"], 1);
+        assert_eq!(manifest["workgroups"][0]["name"], "tile");
+    }
+
+    #[test]
+    fn graphics_manifest_has_no_compute_fields() {
+        let src = r#"
+shader "gfx" do
+  target :wgsl
+  fragment do
+    vec4(1.0, 0.0, 0.0, 1.0)
+  end
+end
+"#;
+        let ir = compile("gfx.rbst", src).expect("compile");
+        let manifest: Value = serde_json::from_str(&emit_json(&ir)).expect("json");
+        let obj = manifest.as_object().unwrap();
+        assert!(!obj.contains_key("stage"));
+        assert!(!obj.contains_key("workgroup_size"));
+        assert!(!obj.contains_key("storages"));
+        assert!(!obj.contains_key("workgroups"));
+        assert!(!obj.contains_key("msl_lengths_buffer"));
     }
 }

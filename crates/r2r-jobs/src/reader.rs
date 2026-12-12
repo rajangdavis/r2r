@@ -1,6 +1,7 @@
 use crate::ir::{
-    JobArgSpec, JobSpec, JobsBackend, JobsIr, MailSpec, MailerSpec, DEFAULT_QUEUE,
-    DEFAULT_RETRIES, MAX_RETRIES,
+    CronSpec, JobArgSpec, JobSpec, JobsBackend, JobsIr, MailSpec, MailTransport, MailerSpec,
+    DEFAULT_BACKOFF_SECS, DEFAULT_QUEUE, DEFAULT_RETRIES, MAX_BACKOFF_SECS, MAX_RETRIES,
+    MIN_BACKOFF_SECS,
 };
 use r2r_core::diagnostic::{CompileError, Diagnostic, LineIndex, Span};
 use r2r_core::effects::normalize_effects;
@@ -13,7 +14,7 @@ use r2r_core::types::{ScalarType, RUST_KW};
 use std::collections::BTreeSet;
 
 const KNOWN_JOBS_DECLS: &[&str] = &[
-    "set", "job", "mailer", "enum", "newtype", "budget", "resource_budget",
+    "set", "job", "cron", "mailer", "enum", "newtype", "budget", "resource_budget",
 ];
 
 fn diag_loc(path: &str, src: &str, idx: &LineIndex, loc: &ruby_prism::Location<'_>, code: &str, msg: impl Into<String>) -> CompileError {
@@ -122,7 +123,7 @@ pub fn parse_job_call(
         ));
     }
     for (k, kloc, _) in &call.kw {
-        if !matches!(k.as_str(), "queue" | "retries" | "effects") {
+        if !matches!(k.as_str(), "queue" | "retries" | "backoff" | "effects") {
             return Err(diag_loc(
                 path, source, index, kloc, "E-SYNTAX",
                 format!("unknown keyword `{k}` on `job :{name}`"),
@@ -156,6 +157,24 @@ pub fn parse_job_call(
             raw as u32
         }
     };
+    let backoff_secs = match call.kw_get("backoff") {
+        None => DEFAULT_BACKOFF_SECS,
+        Some(n) => {
+            let raw = prism_util::as_i64(n).ok_or_else(|| {
+                diag_loc(
+                    path, source, index, &n.location(), "E-JOBS-BACKOFF",
+                    format!("`backoff:` must be an integer in {MIN_BACKOFF_SECS}..={MAX_BACKOFF_SECS}"),
+                )
+            })?;
+            if !(MIN_BACKOFF_SECS as i64..=MAX_BACKOFF_SECS as i64).contains(&raw) {
+                return Err(diag_loc(
+                    path, source, index, &n.location(), "E-JOBS-BACKOFF",
+                    format!("invalid `backoff: {raw}` on job `{name}` (must be in {MIN_BACKOFF_SECS}..={MAX_BACKOFF_SECS})"),
+                ));
+            }
+            raw as u64
+        }
+    };
     let declared_effects = match call.kw_get("effects") {
         None => None,
         Some(n) => Some(parse_effects_value(path, source, n)?),
@@ -172,6 +191,7 @@ pub fn parse_job_call(
         name,
         queue,
         retries,
+        backoff_secs,
         args,
         effects: vec![Effect::Io],
         declared_effects,
@@ -250,6 +270,29 @@ pub fn parse_mailer_call(
                 format!("invalid `subject:` header on mail `{name}::{mname}`"),
             ));
         }
+        for (k, kloc, _) in &child.kw {
+            if !matches!(k.as_str(), "subject" | "body" | "effects") {
+                return Err(diag_loc(
+                    path, source, index, kloc, "E-SYNTAX",
+                    format!("unknown keyword `{k}` on `mail :{mname}` in mailer `{name}`"),
+                ));
+            }
+        }
+        let body = match child.kw_get("body") {
+            None => String::new(),
+            Some(n) => {
+                let text = prism_util::as_string(n).ok_or_else(|| {
+                    diag_loc(path, source, index, &n.location(), "E-MAILER-BODY", "`body:` must be a string")
+                })?;
+                if text.as_bytes().contains(&0) {
+                    return Err(diag_loc(
+                        path, source, index, &n.location(), "E-MAILER-BODY",
+                        format!("invalid NUL byte in `body:` on mail `{name}::{mname}`"),
+                    ));
+                }
+                text
+            }
+        };
         let declared_effects = match child.kw_get("effects") {
             None => None,
             Some(n) => Some(parse_effects_value(path, source, n)?),
@@ -265,6 +308,7 @@ pub fn parse_mailer_call(
         mails.push(MailSpec {
             name: mname,
             subject,
+            body,
             args,
             effects: vec![Effect::Io],
             declared_effects,
@@ -275,7 +319,76 @@ pub fn parse_mailer_call(
     Ok(MailerSpec { name, from, mails, line })
 }
 
-/// Validate jobs & mailers IR: uniqueness, retry ceiling, keyword safety, and allowed arg types.
+pub use crate::emit_cron::validate_cron_schedule;
+
+/// Parse a `cron :NightlyCleanup, schedule: "0 3 * * *", job: :CleanupJob` declaration.
+pub fn parse_cron_call(
+    path: &str,
+    source: &str,
+    call: &DslCall<'_>,
+    index: &LineIndex,
+) -> Result<CronSpec, CompileError> {
+    let name = call.pos.first().and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
+        diag_loc(path, source, index, &call.loc, "E-CRON-NAME", "`cron` requires a CamelCase name")
+    })?;
+    if !is_camel_ident(&name) || RUST_KW.contains(&name.as_str()) {
+        return Err(diag_loc(
+            path, source, index, &call.loc, "E-CRON-NAME",
+            format!("invalid cron name `{name}`: expected CamelCase non-keyword identifier"),
+        ));
+    }
+    if call.block.is_some() {
+        return Err(diag_loc(
+            path, source, index, &call.loc, "E-SYNTAX",
+            format!("`cron :{name}` does not accept a block"),
+        ));
+    }
+    for (k, kloc, _) in &call.kw {
+        if !matches!(k.as_str(), "schedule" | "job" | "payload") {
+            return Err(diag_loc(
+                path, source, index, kloc, "E-SYNTAX",
+                format!("unknown keyword `{k}` on `cron :{name}`"),
+            ));
+        }
+    }
+    let sched_node = call.kw_get("schedule").ok_or_else(|| {
+        diag_loc(path, source, index, &call.loc, "E-CRON-SCHEDULE", format!("cron `{name}` requires `schedule:`"))
+    })?;
+    let schedule = prism_util::as_string(sched_node).ok_or_else(|| {
+        diag_loc(path, source, index, &sched_node.location(), "E-CRON-SCHEDULE", "`schedule:` must be a 5-field cron string")
+    })?;
+    if let Err(msg) = validate_cron_schedule(&schedule) {
+        return Err(diag_loc(path, source, index, &sched_node.location(), "E-CRON-SCHEDULE", msg));
+    }
+    let job_node = call.kw_get("job").ok_or_else(|| {
+        diag_loc(path, source, index, &call.loc, "E-CRON-JOB", format!("cron `{name}` requires `job:`"))
+    })?;
+    let job = prism_util::as_symbol_or_string(job_node).ok_or_else(|| {
+        diag_loc(path, source, index, &job_node.location(), "E-CRON-JOB", "`job:` must be a job symbol or string")
+    })?;
+    if !is_camel_ident(&job) {
+        return Err(diag_loc(
+            path, source, index, &job_node.location(), "E-CRON-JOB",
+            format!("invalid target job `{job}` on cron `{name}`"),
+        ));
+    }
+    let payload_json = match call.kw_get("payload") {
+        None => "{}".to_string(),
+        Some(n) => {
+            let raw = prism_util::as_string(n).ok_or_else(|| {
+                diag_loc(path, source, index, &n.location(), "E-CRON-PAYLOAD", "`payload:` must be a JSON string")
+            })?;
+            serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
+                diag_loc(path, source, index, &n.location(), "E-CRON-PAYLOAD", format!("invalid JSON in cron `{name}` payload: {e}"))
+            })?;
+            raw
+        }
+    };
+    let line = prism_util::node_token_span(index, source, &call.loc).line;
+    Ok(CronSpec { name, schedule, job, payload_json, line })
+}
+
+/// Validate jobs, crons & mailers IR: uniqueness, retry/backoff ceilings, cron syntax, and job refs.
 pub fn validate_jobs_ir(path: &str, _source: &str, ir: &JobsIr) -> Result<(), CompileError> {
     let mut diags = Vec::new();
     let mut job_names = BTreeSet::new();
@@ -292,10 +405,41 @@ pub fn validate_jobs_ir(path: &str, _source: &str, ir: &JobsIr) -> Result<(), Co
                 format!("job `{}` retries {} exceeds max {MAX_RETRIES}", job.name, job.retries),
             ));
         }
+        if !(MIN_BACKOFF_SECS..=MAX_BACKOFF_SECS).contains(&job.backoff_secs) {
+            diags.push(diag_line(
+                path, job.line, "E-JOBS-BACKOFF",
+                format!("job `{}` backoff_secs {} out of range {MIN_BACKOFF_SECS}..={MAX_BACKOFF_SECS}", job.name, job.backoff_secs),
+            ));
+        }
         if !is_queue_ident(&job.queue) {
             diags.push(diag_line(path, job.line, "E-JOBS-QUEUE", format!("invalid queue `{}` on job `{}`", job.queue, job.name)));
         }
         validate_args(path, &format!("job `{}`", job.name), &job.args, &mut diags);
+    }
+
+    let mut cron_names = BTreeSet::new();
+    for cron in &ir.crons {
+        if !is_camel_ident(&cron.name) || RUST_KW.contains(&cron.name.as_str()) {
+            diags.push(diag_line(path, cron.line, "E-CRON-NAME", format!("invalid cron name `{}`", cron.name)));
+        }
+        if !cron_names.insert(cron.name.as_str()) {
+            diags.push(diag_line(path, cron.line, "E-CRON-DUP", format!("duplicate cron `{}`", cron.name)));
+        }
+        if let Err(msg) = validate_cron_schedule(&cron.schedule) {
+            diags.push(diag_line(path, cron.line, "E-CRON-SCHEDULE", format!("cron `{}`: {msg}", cron.name)));
+        }
+        if !job_names.contains(cron.job.as_str()) {
+            diags.push(diag_line(
+                path, cron.line, "E-CRON-UNKNOWN-JOB",
+                format!("cron `{}` references undeclared job `{}`", cron.name, cron.job),
+            ));
+        }
+        if let Err(e) = serde_json::from_str::<serde_json::Value>(&cron.payload_json) {
+            diags.push(diag_line(
+                path, cron.line, "E-CRON-PAYLOAD",
+                format!("cron `{}` has invalid JSON payload: {e}", cron.name),
+            ));
+        }
     }
 
     let mut mailer_names = BTreeSet::new();
@@ -372,13 +516,8 @@ pub fn read(path: &str, source: &str) -> Result<JobsIr, CompileError> {
         return Err(diag_loc(path, source, &parsed.index, &root.loc, "E-SYNTAX", format!("`jobs \"{name}\"` requires a `do ... end` block")));
     };
     let raw_calls = collect_block_call_nodes(root_block, &parsed.index, path, source)?;
-    let mut ir = JobsIr {
-        name, version, source: path.to_string(),
-        pure_dsl: false, fips_strict: false, pqc_strict: false,
-        backend: JobsBackend::Memory,
-        jobs: Vec::new(), mailers: Vec::new(),
-        tagged_enums: Vec::new(), newtypes: Vec::new(), resource_budget: None,
-    };
+    let mut ir = JobsIr::new(name, path);
+    ir.version = version;
 
     for raw in &raw_calls {
         let dsl = DslCall::from_call(raw, &parsed.index, path, source)?;
@@ -388,6 +527,7 @@ pub fn read(path: &str, source: &str) -> Result<JobsIr, CompileError> {
         match dsl.name.as_str() {
             "set" => apply_set(path, source, &dsl, &parsed.index, &mut ir)?,
             "job" => ir.jobs.push(parse_job_call(path, source, &dsl, &parsed.index)?),
+            "cron" => ir.crons.push(parse_cron_call(path, source, &dsl, &parsed.index)?),
             "mailer" => ir.mailers.push(parse_mailer_call(path, source, &dsl, &parsed.index)?),
             "enum" => ir.tagged_enums.push(parse_tagged_enum_call(path, source, raw)?),
             "newtype" => ir.newtypes.push(parse_newtype_call(path, source, raw)?),
@@ -419,7 +559,12 @@ fn apply_set(path: &str, source: &str, dsl: &DslCall<'_>, index: &LineIndex, ir:
         ("pqc", "off") => ir.pqc_strict = false,
         ("backend", other) => {
             ir.backend = JobsBackend::from_dsl(other).ok_or_else(|| {
-                diag_loc(path, source, index, &dsl.loc, "E-JOBS-BACKEND", format!("unsupported jobs backend `{other}` (expected :memory, :sqlite, or :mysql)"))
+                diag_loc(path, source, index, &dsl.loc, "E-JOBS-BACKEND", format!("unsupported jobs backend `{other}` (expected :memory, :sqlite, :mysql, or :postgres)"))
+            })?;
+        }
+        ("mail_transport", other) => {
+            ir.mail_transport = MailTransport::from_dsl(other).ok_or_else(|| {
+                diag_loc(path, source, index, &dsl.loc, "E-MAIL-TRANSPORT", format!("unsupported mail transport `{other}` (expected :dev, :smtp, or :lettre)"))
             })?;
         }
         _ => return Err(diag_loc(path, source, index, &dsl.loc, "E-SETTING", format!("unsupported setting `set :{key}, :{val}`"))),

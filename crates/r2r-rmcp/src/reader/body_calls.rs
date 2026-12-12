@@ -1,4 +1,10 @@
-use crate::reader::body_ext::{block_param_names, to_pascal_case, to_snake_case};
+use crate::reader::body_ext::{
+    block_param_names, intern_body_regex, rewrite_regex_refs, to_pascal_case, to_snake_case,
+    RmcpBodyExt,
+};
+use crate::reader::commands::{
+    lower_command_call_mcp, lower_command_output_method, COMMAND_OUTPUT_TY,
+};
 use crate::reader::body_lower::{
     format_braced, LExpr, McpBodyLowerer, ELICIT_ANSWER_TY, ELICIT_CONTENT_TY,
     UNRESOLVED_BINDING_TY,
@@ -6,7 +12,7 @@ use crate::reader::body_lower::{
 use crate::reader::decl::bad_suggest;
 use r2r_core::diagnostic::CompileError;
 use r2r_core::reflect::Effect;
-use r2r_core::types::{ScalarType, Type};
+use r2r_core::types::{helper_rust_ident, ScalarType, Type};
 use std::collections::BTreeMap;
 
 impl<'a> McpBodyLowerer<'a> {
@@ -18,6 +24,18 @@ impl<'a> McpBodyLowerer<'a> {
     ) -> Result<LExpr, CompileError> {
         let name = String::from_utf8_lossy(call.name().as_slice()).into_owned();
         let loc = call.location();
+
+        if let Some(recv) = call.receiver() {
+            if let Some(rc) = recv.as_call_node() {
+                if rc.receiver().is_none()
+                    && rc.name().as_slice() == b"db"
+                    && rc.arguments().is_none()
+                    && rc.block().is_none()
+                {
+                    return self.lower_db_call(call, &name, env);
+                }
+            }
+        }
 
         if call.receiver().is_none() {
             return self.lower_bare_call(call, &name, env, expected);
@@ -83,7 +101,11 @@ impl<'a> McpBodyLowerer<'a> {
             }
             "setting" | "env" | "secret" => self.lower_setting_call(call, name, &raw_args),
             "rust" => self.lower_rust_call(call, &raw_args, env),
+            "command" => lower_command_call_mcp(self, call, &raw_args, env),
+            "emit_event" => self.lower_emit_event(call, &raw_args, env),
+            "latest_event_seq" => self.lower_latest_event_seq(call, &raw_args),
             "elicit" => self.lower_elicit_call(&raw_args, env),
+            "json" => self.lower_json_call(call, &raw_args, env),
             "progress" => self.lower_progress(call, env),
             "cancelled?" => {
                 self.uses_context = true;
@@ -152,7 +174,7 @@ impl<'a> McpBodyLowerer<'a> {
                         parts.push(pass_arg(&e, expected_ty));
                     }
                     self.used_helpers.insert(name.to_string());
-                    let mut code = format!("helper_{name}({})", parts.join(", "));
+                    let mut code = format!("helper_{}({})", helper_rust_ident(&name), parts.join(", "));
                     if sig.is_async {
                         self.uses_async = true;
                         code.push_str(".await");
@@ -254,6 +276,21 @@ impl<'a> McpBodyLowerer<'a> {
                 true,
             ));
         }
+        if matches!(cname, "JSON" | "Json") {
+            return self.lower_mcp_json_const_call(call, cname, method, &raw_args, env);
+        }
+        if cname == "Base64" {
+            return self.lower_mcp_base64_const_call(call, method, &raw_args, env);
+        }
+        if cname == "Time" {
+            return self.lower_mcp_time_const_call(call, method, &raw_args, env);
+        }
+        if cname == "Crypto" {
+            return self.lower_mcp_crypto_const_call(call, method, &raw_args, env);
+        }
+        if matches!(cname, "Path" | "Fs" | "Env" | "Proc" | "Sqlite") {
+            return self.lower_stdlib_const_call(call, env);
+        }
         Err(bad_suggest(
             self.ctx.path,
             self.ctx.source,
@@ -308,6 +345,18 @@ impl<'a> McpBodyLowerer<'a> {
                 }
             }
         }
+        if matches!(&recv.ty, Type::Opaque(n) if n == "R2rJson") {
+            return self.lower_mcp_json_value_method(call, name, recv, args, env, loc);
+        }
+        if matches!(&recv.ty, Type::Opaque(n) if n == COMMAND_OUTPUT_TY) {
+            if !args.is_empty() || call.block().is_some() {
+                return Err(self.bad(loc, "E-BODY", format!("`{COMMAND_OUTPUT_TY}.{name}` takes no arguments or block")));
+            }
+            if let Some((code, ty)) = lower_command_output_method(&r, name) {
+                return Ok(LExpr::new(code, ty, true));
+            }
+            return Err(self.bad(loc, "E-BODY", format!("`{COMMAND_OUTPUT_TY}` has `status`, `stdout`, `stderr`, `ok?`, and `truncated?`, not `{name}`")));
+        }
         if matches!(&recv.ty, Type::Opaque(n) if n == ELICIT_CONTENT_TY) && name == "to_s" {
             return Ok(LExpr::new(
                 format!("{r}.as_ref().map(|__v| serde_json::to_string(__v).unwrap_or_default()).unwrap_or_default()"),
@@ -353,16 +402,53 @@ impl<'a> McpBodyLowerer<'a> {
                         Ok(LExpr::new(format!("{r}.split_whitespace().map(|__s| __s.to_string()).collect::<Vec<String>>()"), Type::list(Type::string()), true))
                     }
                 }
-                "replace" | "gsub" | "sub" => {
+                "replace" => {
                     if args.len() != 2 { return Err(self.bad(loc, "E-BODY", format!("`{name}` expects 2 arguments"))); }
                     let a = self.lower_expr(&args[0], env, Some(&Type::string()))?;
                     let b = self.lower_expr(&args[1], env, Some(&Type::string()))?;
+                    Ok(LExpr::new(format!("{r}.replace({}, {})", a.as_str_ref(), b.as_str_ref()), Type::string(), true))
+                }
+                "gsub" | "sub" => {
+                    if args.len() != 2 { return Err(self.bad(loc, "E-BODY", format!("`{name}` expects 2 arguments"))); }
+                    let b = self.lower_expr(&args[1], env, Some(&Type::string()))?;
+                    if let Some(re) = args[0].as_regular_expression_node() {
+                        let re_id = self.register_regex(&re)?;
+                        let f = if name == "sub" { "replace" } else { "replace_all" };
+                        return Ok(LExpr::new(
+                            format!("{re_id}.{f}({}, {}).into_owned()", recv.as_str_ref(), b.as_str_ref()),
+                            Type::string(),
+                            true,
+                        ));
+                    }
+                    let a = self.lower_expr(&args[0], env, Some(&Type::string()))?;
                     let code = if name == "sub" {
                         format!("{r}.replacen({}, {}, 1)", a.as_str_ref(), b.as_str_ref())
                     } else {
                         format!("{r}.replace({}, {})", a.as_str_ref(), b.as_str_ref())
                     };
                     Ok(LExpr::new(code, Type::string(), true))
+                }
+                "match?" => {
+                    let arg0 = args.first().ok_or_else(|| self.bad(loc, "E-BODY", "`match?` expects 1 regex argument"))?;
+                    let Some(re) = arg0.as_regular_expression_node() else {
+                        return Err(self.bad(&arg0.location(), "E-BODY", "`match?` expects a regex literal"));
+                    };
+                    let re_id = self.register_regex(&re)?;
+                    Ok(LExpr::new(format!("{re_id}.is_match({})", recv.as_str_ref()), Type::bool(), true))
+                }
+                "delete_prefix" | "delete_suffix" => {
+                    let arg0 = args.first().ok_or_else(|| self.bad(loc, "E-BODY", format!("`{name}` expects 1 argument")))?;
+                    let a = self.lower_expr(arg0, env, Some(&Type::string()))?;
+                    let m = if name == "delete_prefix" { "strip_prefix" } else { "strip_suffix" };
+                    Ok(LExpr::new(
+                        format!(
+                            "{{ let __s = {}.to_string(); __s.{m}({}).unwrap_or(&*__s).to_string() }}",
+                            recv.wrap(),
+                            a.as_str_ref()
+                        ),
+                        Type::string(),
+                        false,
+                    ))
                 }
                 _ => Err(self.bad(loc, "E-BODY", format!("unsupported string method `{name}`"))),
             },
@@ -390,6 +476,43 @@ impl<'a> McpBodyLowerer<'a> {
                 "length" | "size" => Ok(LExpr::new(format!("({r}.len() as i64)"), Type::i64(), true)),
                 "first" => Ok(LExpr::new(format!("{r}.first().cloned()"), Type::opt((**elem).clone()), true)),
                 "last" => Ok(LExpr::new(format!("{r}.last().cloned()"), Type::opt((**elem).clone()), true)),
+                "concat" => {
+                    if args.len() != 1 || call.block().is_some() {
+                        return Err(self.bad(loc, "E-BODY", "`concat` expects 1 list argument"));
+                    }
+                    let other = self.lower_expr(&args[0], env, Some(&recv.ty))?;
+                    if other.ty != recv.ty {
+                        return Err(self.bad(
+                            &args[0].location(),
+                            "E-BODY",
+                            format!("`concat` expects `{}`, got `{}`", recv.ty.rust_type(), other.ty.rust_type()),
+                        ));
+                    }
+                    Ok(LExpr::new(
+                        format!("{{ let mut __v = ({r}).clone(); __v.extend(({}).iter().cloned()); __v }}", other.wrap()),
+                        recv.ty.clone(),
+                        true,
+                    ))
+                }
+                "take" | "drop" => {
+                    if args.len() != 1 || call.block().is_some() {
+                        return Err(self.bad(loc, "E-BODY", format!("`{name}` expects 1 integer argument")));
+                    }
+                    let n = self.lower_expr(&args[0], env, Some(&Type::i64()))?;
+                    if !n.ty.is_int() {
+                        return Err(self.bad(
+                            &args[0].location(),
+                            "E-BODY",
+                            format!("`{name}` expects an integer argument, got `{}`", n.ty.rust_type()),
+                        ));
+                    }
+                    let op = if name == "take" { "take" } else { "skip" };
+                    Ok(LExpr::new(
+                        format!("({r}).iter().{op}((({}) as i64).max(0) as usize).cloned().collect::<Vec<_>>()", n.wrap()),
+                        recv.ty.clone(),
+                        true,
+                    ))
+                }
                 "any?" | "all?" => {
                     let Some(blk) = call.block().and_then(|b| b.as_block_node()) else {
                         return Err(self.bad(loc, "E-BODY", format!("`{name}` requires a block")));
@@ -422,6 +545,53 @@ impl<'a> McpBodyLowerer<'a> {
             _ => Err(self.bad(loc, "E-BODY", format!("unsupported method `{name}` on type `{}`", recv.ty.rust_type()))),
         }
     }
+}
+
+impl<'a> McpBodyLowerer<'a> {
+    fn lower_stdlib_const_call(
+        &mut self,
+        call: &ruby_prism::CallNode<'a>,
+        env: &BTreeMap<String, Type>,
+    ) -> Result<LExpr, CompileError> {
+        let (s, e) = r2r_core::prism_util::loc_byte_range(self.ctx.source, &call.location());
+        let snippet = &self.ctx.source[s..e];
+        let ext = RmcpBodyExt { commands: self.ctx.commands, has_event_stream: self.ctx.has_event_stream };
+        let config = r2r_core::body::BodyConfig::new(self.ctx.path, snippet, &ext)
+            .with_params(env.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .with_helpers(self.ctx.helpers.clone())
+            .with_externs(self.ctx.externs.clone())
+            .with_structs(self.ctx.structs.clone())
+            .with_tagged_enums(self.ctx.tagged_enums.clone())
+            .with_newtypes(self.ctx.newtypes.clone())
+            .with_embedded_files(self.ctx.embedded_files.clone())
+            .with_method_ctx(self.ctx.method_ctx.clone());
+        let lowered = r2r_core::body::BodyCompiler::compile_source(config)?;
+        if !lowered.stdlib_runtime.is_empty() {
+            self.ctx.stdlib_runtime.borrow_mut().extend(lowered.stdlib_runtime);
+        }
+        if !lowered.checked_ops.is_empty() {
+            self.ctx.checked_ops.borrow_mut().extend(lowered.checked_ops);
+        }
+        if lowered.uses_sqlite_runtime {
+            self.ctx.uses_sqlite_runtime.set(true);
+        }
+        self.fallible |= lowered.fallible;
+        self.uses_async |= lowered.uses_async;
+        self.uses_context |= lowered.uses_context;
+        self.used_helpers.extend(lowered.used_helpers);
+        self.used_externs.extend(lowered.used_externs);
+        self.effects.extend(r2r_core::mask_to_effects(lowered.inferred_effects));
+        let mut rust_code = lowered.code;
+        if !lowered.regexes.is_empty() {
+            let mut map = Vec::with_capacity(lowered.regexes.len());
+            for (old, pat) in &lowered.regexes {
+                map.push((old.clone(), intern_body_regex(self.ctx.body_regexes, pat.clone())));
+            }
+            rust_code = rewrite_regex_refs(&rust_code, &map);
+        }
+        Ok(LExpr::new(rust_code, lowered.ty, true))
+    }
+
 }
 
 pub(super) fn pass_arg(expr: &LExpr, expected_ty: &Type) -> String {

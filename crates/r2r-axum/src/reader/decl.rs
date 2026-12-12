@@ -7,7 +7,7 @@ use r2r_core::prism_util::{self, DslCall};
 use r2r_core::type_def_reader::parse_effects_value;
 use r2r_core::types::ScalarType;
 use r2r_hyper::{parse_tls_profile, TlsConfig, TlsProfile};
-use r2r_jobs::JobsBackend;
+use r2r_jobs::{JobsBackend, MailTransport};
 use std::collections::BTreeSet;
 
 pub fn bad_loc(
@@ -190,30 +190,34 @@ pub fn parse_set_call(
                 return Err(bad_loc(path, source, &val.location(), "E-SET", "`set :layout` expects a layout name or `false`"));
             }
         }
+        "turbo_frame_layout" => {
+            if prism_util::as_bool(val) == Some(false) {
+                ir.turbo_frame_layout = None;
+            } else if let Some(name) = prism_util::as_symbol_or_string(val).filter(|s| !s.is_empty()) {
+                ir.turbo_frame_layout = Some(name);
+            } else {
+                return Err(bad_loc(path, source, &val.location(), "E-SET", "`set :turbo_frame_layout` expects a layout name or `false`"));
+            }
+        }
+        "locales" => {
+            let dir = prism_util::as_string(val).filter(|s| !s.is_empty()).ok_or_else(|| bad_loc(path, source, &val.location(), "E-SET", "`set :locales` expects a non-empty directory string"))?;
+            ir.html.options.locales_dir = Some(dir);
+        }
+        "default_locale" => {
+            let loc = prism_util::as_symbol_or_string(val).filter(|s| r2r_html::locales::is_valid_locale_code(s)).ok_or_else(|| bad_loc(path, source, &val.location(), "E-HTML-LOCALE-DEFAULT", "`set :default_locale` expects a valid locale code"))?;
+            ir.html.options.default_locale = Some(loc);
+        }
+        "format_extensions" => ir.format_extensions = prism_util::as_bool(val).ok_or_else(|| bad_loc(path, source, &val.location(), "E-SET", "`set :format_extensions` expects a boolean"))?,
+        "max_upload_bytes" => ir.max_upload_bytes = Some(prism_util::as_i64(val).filter(|&n| n > 0).ok_or_else(|| bad_loc(path, source, &val.location(), "E-SET", "`set :max_upload_bytes` expects a positive integer"))? as usize),
         "jobs_backend" | "backend" => {
-            let raw = prism_util::as_symbol_or_string(val).ok_or_else(|| {
-                bad_loc(path, source, &val.location(), "E-SET", "`set :jobs_backend` expects `:memory`, `:sqlite`, or `:mysql`")
-            })?;
-            ir.jobs.backend = JobsBackend::from_dsl(&raw).ok_or_else(|| {
-                bad_suggest(
-                    path, source, &val.location(), "E-SET",
-                    format!("unknown jobs backend `{raw}`"),
-                    &raw, ["memory", "sqlite", "mysql"],
-                )
-            })?;
+            let raw = prism_util::as_symbol_or_string(val).ok_or_else(|| bad_loc(path, source, &val.location(), "E-SET", "`set :jobs_backend` expects `:memory`, `:sqlite`, `:mysql`, or `:postgres`"))?;
+            ir.jobs.backend = JobsBackend::from_dsl(&raw).ok_or_else(|| bad_suggest(path, source, &val.location(), "E-SET", format!("unknown jobs backend `{raw}`"), &raw, ["memory", "sqlite", "mysql", "postgres"]))?;
         }
-        other => {
-            return Err(bad_suggest(
-                path, source, &call.pos[0].location(), "E-SET",
-                format!("unknown `set` key `:{other}`"),
-                other,
-                [
-                    "bind", "port", "http1", "http2", "graceful_shutdown_secs",
-                    "max_header_bytes", "keep_alive_secs", "listener", "rust",
-                    "fips", "pqc", "force_ssl", "views", "layout", "jobs_backend",
-                ],
-            ));
+        "mail_transport" => {
+            let raw = prism_util::as_symbol_or_string(val).ok_or_else(|| bad_loc(path, source, &val.location(), "E-SET", "`set :mail_transport` expects `:dev`, `:smtp`, or `:lettre`"))?;
+            ir.jobs.mail_transport = MailTransport::from_dsl(&raw).ok_or_else(|| bad_suggest(path, source, &val.location(), "E-SET", format!("unknown mail transport `{raw}`"), &raw, ["dev", "smtp", "lettre"]))?;
         }
+        other => return Err(bad_suggest(path, source, &call.pos[0].location(), "E-SET", format!("unknown `set` key `:{other}`"), other, ["bind", "port", "http1", "http2", "graceful_shutdown_secs", "max_header_bytes", "keep_alive_secs", "listener", "rust", "fips", "pqc", "force_ssl", "views", "layout", "turbo_frame_layout", "locales", "default_locale", "format_extensions", "max_upload_bytes", "jobs_backend", "mail_transport"])),
     }
     Ok(())
 }
@@ -299,14 +303,11 @@ pub fn parse_params_call(
         let ty_raw = child.pos.get(1).and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
             bad_loc(path, source, &child.loc, "E-AXUM-PARAMS", format!("`field :{fname}` requires a scalar type"))
         })?;
-        let ty = ScalarType::from_dsl(&ty_raw).ok_or_else(|| {
-            bad_suggest(
-                path, source, &child.pos[1].location(), "E-AXUM-PARAMS",
-                format!("unsupported field type `:{ty_raw}`"),
-                &ty_raw, ["i32", "i64", "f64", "bool", "string"],
-            )
-        })?;
-        let mut param_src = ParamSource::Query;
+        let is_upload = ty_raw == "upload";
+        let ty = if is_upload { ScalarType::String } else {
+            ScalarType::from_dsl(&ty_raw).ok_or_else(|| bad_suggest(path, source, &child.pos[1].location(), "E-AXUM-PARAMS", format!("unsupported field type `:{ty_raw}`"), &ty_raw, ["i32", "i64", "f64", "bool", "string", "upload"]))?
+        };
+        let mut param_src = if is_upload { ParamSource::Multipart } else { ParamSource::Query };
         let mut optional = false;
         let mut min = None;
         let mut max = None;
@@ -321,11 +322,7 @@ pub fn parse_params_call(
                         bad_loc(path, source, &v.location(), "E-AXUM-PARAMS", "`in:` expects `:query`, `:path`, `:form`, `:json`, or `:header`")
                     })?;
                     param_src = ParamSource::from_dsl(&raw).ok_or_else(|| {
-                        bad_suggest(
-                            path, source, &v.location(), "E-AXUM-PARAMS",
-                            format!("unknown parameter source `:{raw}`"),
-                            &raw, ["query", "path", "form", "json", "header"],
-                        )
+                        bad_suggest(path, source, &v.location(), "E-AXUM-PARAMS", format!("unknown parameter source `:{raw}`"), &raw, ["query", "path", "form", "multipart", "json", "header"])
                     })?;
                 }
                 "optional" => {
@@ -360,7 +357,7 @@ pub fn parse_params_call(
         }
         let fline = prism_util::node_span(index, source, &child.loc).line;
         fields.push(ParamFieldSpec {
-            name: fname, ty, source: param_src, optional, min, max, min_length, max_length, pattern, default, line: fline,
+            name: fname, ty, source: param_src, optional, is_upload, min, max, min_length, max_length, pattern, default, line: fline,
         });
     }
     Ok(ParamsSpec { name, fields, line })
@@ -385,6 +382,7 @@ pub fn parse_route_call(
     let mut params = None;
     let mut description = None;
     let mut declared_effects = None;
+    let mut auth_guard = crate::ir_auth::RouteAuthGuard::default();
     for (k, kloc, v) in &call.kw {
         match k.as_str() {
             "params" => {
@@ -394,11 +392,12 @@ pub fn parse_route_call(
             }
             "description" => description = prism_util::as_string(v),
             "effects" => declared_effects = Some(parse_effects_value(path, source, v)?),
+            other if crate::reader::auth::apply_route_guard_kw(path, source, other, v, &mut auth_guard)? => {}
             other => {
                 return Err(bad_suggest(
                     path, source, kloc, "E-AXUM-ROUTE",
                     format!("unknown route option `{other}:`"),
-                    other, ["params", "description", "effects"],
+                    other, ["params", "description", "effects", "require_auth", "require_scope", "require_role", "pack"],
                 ));
             }
         }
@@ -414,7 +413,7 @@ pub fn parse_route_call(
     let line = prism_util::node_span(index, source, &call.loc).line;
     Ok(RouteSpec {
         method, path: route_path, params, description, body_source,
-        declared_effects, inferred_effects: Vec::new(), renders_view, line,
+        declared_effects, inferred_effects: Vec::new(), renders_view, auth_guard, line,
     })
 }
 
@@ -471,8 +470,23 @@ pub fn parse_embedded_file_call(
     let as_name = call.kw_get("as").and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
         bad_loc(path, source, &call.loc, "E-AXUM-STATIC", "`file` requires `as:`")
     })?;
+    let binary = match call.kw_get("binary") {
+        Some(v) => prism_util::as_bool(v).ok_or_else(|| {
+            bad_loc(path, source, &v.location(), "E-AXUM-STATIC", "`file` `binary:` expects a boolean")
+        })?,
+        None => false,
+    };
+    if binary && call.kw_get("entries").is_some() {
+        return Err(bad_loc(
+            path,
+            source,
+            &call.loc,
+            "E-AXUM-STATIC",
+            "`file` cannot combine `binary: true` with `entries:`",
+        ));
+    }
     let line = prism_util::node_span(index, source, &call.loc).line;
-    Ok(EmbeddedFileSpec { path: file_path, as_name, content: None, line })
+    Ok(EmbeddedFileSpec { path: file_path, as_name, content: None, binary, line })
 }
 
 pub fn parse_use_dsl_call(

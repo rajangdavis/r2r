@@ -66,6 +66,10 @@ fn sample_helper(name: &str, effects: Vec<Effect>, declared: Option<Vec<Effect>>
 fn effect_crypto_display_from_dsl_serde_and_schema_fp() {
     assert_eq!(Effect::Crypto.to_string(), "crypto");
     assert_eq!(Effect::from_dsl("crypto"), Some(Effect::Crypto));
+    assert_eq!(Effect::Proc.to_string(), "proc");
+    assert_eq!(Effect::from_dsl("proc"), Some(Effect::Proc));
+    assert!(Effect::Proc.is_side_effect());
+    assert!(Effect::Proc.is_impure_for_law());
     assert_eq!(Effect::from_dsl("pure"), Some(Effect::Pure));
     assert_eq!(Effect::from_dsl("db_write"), Some(Effect::DbWrite));
     assert_eq!(Effect::from_dsl("unknown"), None);
@@ -218,6 +222,9 @@ fn manifest_format_receipt_and_verify_artifacts_detect_tamper_and_missing() {
         files: files.clone(),
         binary_files: BTreeMap::new(),
         profile: Profiler::new("vault.rbst", 64).finish("r2r-clap", files.len(), 2),
+        ir_sha256: None,
+        ir_sha384: None,
+        provenance: None,
     };
     let suite = InvariantSuite::default_universal();
     let pure_manifest = BuildManifest::from_unit(
@@ -227,7 +234,7 @@ fn manifest_format_receipt_and_verify_artifacts_detect_tamper_and_missing() {
     );
     let pure_receipt = pure_manifest.format_receipt();
     assert!(pure_receipt.contains("Capabilities: pure (no network, no filesystem I/O, no DB writes, no external Rust escapes)"));
-    assert!(pure_receipt.contains("network: NO, filesystem_io: NO, db_write: NO, crypto: NO, unvetted_rust_escapes: 0"));
+    assert!(pure_receipt.contains("network: NO, filesystem_io: NO, db_write: NO, crypto: NO, proc: NO, unvetted_rust_escapes: 0"));
     assert!(pure_manifest.verify_artifacts(&files).is_ok());
 
     // Effectful + FIPS + PQC receipt
@@ -251,13 +258,16 @@ fn manifest_format_receipt_and_verify_artifacts_detect_tamper_and_missing() {
         files: files.clone(),
         binary_files: BTreeMap::new(),
         profile: Profiler::new("vault.rbst", 64).finish("r2r-clap", files.len(), 2),
+        ir_sha256: None,
+        ir_sha384: None,
+        provenance: None,
     };
     let eff_manifest = BuildManifest::from_unit(&eff_unit, &CompilePolicy::default(), &suite.pass_names());
     let eff_receipt = eff_manifest.format_receipt();
     assert!(eff_receipt.contains("Capabilities: extern, io, crypto"));
     assert!(eff_receipt.contains("FIPS 140-3: strict | CNSA 2.0 PQC: strict"));
     assert!(eff_receipt.contains("Crypto symbols: seal"));
-    assert!(eff_receipt.contains("network: UNVERIFIED, filesystem_io: YES, db_write: UNVERIFIED, crypto: YES, unvetted_rust_escapes: unrestricted"));
+    assert!(eff_receipt.contains("network: UNVERIFIED, filesystem_io: YES, db_write: UNVERIFIED, crypto: YES, proc: UNVERIFIED, unvetted_rust_escapes: unrestricted"));
 
     // Pure DSL effects with unrestricted escapes must NOT claim verified NO guarantees
     let mut unverified_pure = base_table();
@@ -269,11 +279,14 @@ fn manifest_format_receipt_and_verify_artifacts_detect_tamper_and_missing() {
         files: files.clone(),
         binary_files: BTreeMap::new(),
         profile: Profiler::new("vault.rbst", 64).finish("r2r-clap", files.len(), 2),
+        ir_sha256: None,
+        ir_sha384: None,
+        provenance: None,
     };
     let unverified_manifest = BuildManifest::from_unit(&unverified_unit, &CompilePolicy::default(), &suite.pass_names());
     let unverified_receipt = unverified_manifest.format_receipt();
     assert!(unverified_receipt.contains("Capabilities: pure (DSL effects only; unvetted Rust escapes unrestricted)"));
-    assert!(unverified_receipt.contains("network: UNVERIFIED, filesystem_io: UNVERIFIED, db_write: UNVERIFIED, crypto: UNVERIFIED, unvetted_rust_escapes: unrestricted"));
+    assert!(unverified_receipt.contains("network: UNVERIFIED, filesystem_io: UNVERIFIED, db_write: UNVERIFIED, crypto: UNVERIFIED, proc: UNVERIFIED, unvetted_rust_escapes: unrestricted"));
 
     // Tamper detection: 1-byte change + missing file
     let mut tampered = files.clone();

@@ -1,6 +1,5 @@
-use crate::ir::{AxumIr, RouteSpec};
+use crate::ir::{AxumIr, ParamSource, RouteSpec};
 use r2r_core::prism_util;
-use r2r_core::types::is_rust_kw;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -17,25 +16,11 @@ pub fn embedded_file_const(as_name: &str) -> String {
     out
 }
 
-fn rust_str(s: &str) -> String {
+pub(crate) fn rust_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-fn safe_local_ident(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 2);
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
-    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() || is_rust_kw(&out) {
-        format!("v_{out}")
-    } else {
-        out
-    }
-}
+pub(crate) use r2r_core::emit_util::sanitize_local_ident as safe_local_ident;
 
 struct LowerCtx<'a> {
     ir: &'a AxumIr,
@@ -59,10 +44,52 @@ pub fn emit_not_found_handler(ir: &AxumIr, route: &RouteSpec) -> String {
     emit_handler_inner(ir, "handle_not_found", route)
 }
 
+fn route_needs_typed_params_lowerer(ir: &AxumIr, route: &RouteSpec) -> bool {
+    let Some(ps) = route.params.as_deref().and_then(|p| ir.find_params(p)) else { return false };
+    if ps.fields.iter().any(|f| f.is_upload || f.source == ParamSource::Multipart) { return false; }
+    ps.fields.iter().any(|f| {
+        f.min.is_some() || f.max.is_some() || f.min_length.is_some() || f.max_length.is_some()
+            || matches!(f.source, ParamSource::Query | ParamSource::Form | ParamSource::Json | ParamSource::Header)
+    })
+}
+
+fn route_uses_sql(ir: &AxumIr, route: &RouteSpec) -> bool {
+    ir.has_sql()
+        && (route.body_source.contains("db.")
+            || route.body_source.contains("transaction")
+            || ir.sql.models.iter().any(|m| route.body_source.contains(&m.name))
+            || ir.sql.serializers.iter().any(|s| route.body_source.contains(&s.name)))
+}
+
 fn emit_handler_inner(ir: &AxumIr, hname: &str, route: &RouteSpec) -> String {
+    if crate::emit::body_t7c::should_use_t7c_lowerer(ir, route) {
+        if let Some(t7c_handler) = crate::emit::body_t7c::try_emit_handler(ir, hname, route) {
+            return t7c_handler;
+        }
+    }
+    if crate::emit::body_t6::should_use_t6_lowerer(ir, route) {
+        if let Some(t6_handler) = crate::emit::body_t6::try_emit_handler(ir, hname, route) {
+            return t6_handler;
+        }
+    }
+    if crate::emit::services::should_use_service_lowerer(ir, route) {
+        if let Some(svc_handler) = crate::emit::services::try_emit_service_route_handler(ir, hname, route) {
+            return svc_handler;
+        }
+    }
+    if route_needs_typed_params_lowerer(ir, route) {
+        if let Some(sql_handler) = crate::emit::body_sql::try_emit_handler(ir, hname, route) {
+            return sql_handler;
+        }
+    }
+    if !route_uses_sql(ir, route) && crate::emit::body_web::should_use_web_lowerer(ir, route) {
+        if let Some(web_handler) = crate::emit::body_web::try_emit_handler(ir, hname, route) {
+            return web_handler;
+        }
+    }
     let mut out = String::new();
     if let Some(lowered) = lower_route_body(ir, route) {
-        let path_params = route.path_params();
+        let path_params = crate::emit::routes::extract_route_path_params(&route.path);
         if !path_params.is_empty() && !lowered.used_path_params.is_empty() {
             if path_params.len() == 1 {
                 let p = &path_params[0];
@@ -96,6 +123,10 @@ fn emit_handler_inner(ir: &AxumIr, hname: &str, route: &RouteSpec) -> String {
             out.push('\n');
         }
         out.push_str("}\n");
+    } else if let Some(sql_handler) = crate::emit::body_sql::try_emit_handler(ir, hname, route) {
+        return sql_handler;
+    } else if let Some(web_handler) = crate::emit::body_web::try_emit_handler(ir, hname, route) {
+        return web_handler;
     } else {
         let label = format!("{} {}", route.method.as_upper(), route.path);
         let _ = writeln!(out, "pub async fn {hname}() -> axum::response::Response {{");
@@ -126,7 +157,7 @@ fn lower_route_body(ir: &AxumIr, route: &RouteSpec) -> Option<LoweredBody> {
 
     let mut ctx = LowerCtx {
         ir,
-        path_params: route.path_params(),
+        path_params: crate::emit::routes::extract_route_path_params(&route.path),
         used_path_params: BTreeSet::new(),
     };
     let mut used_vars = BTreeSet::new();
@@ -390,7 +421,7 @@ fn lower_text_call(
     ))
 }
 
-fn split_call_args<'a>(
+pub(crate) fn split_call_args<'a>(
     call: &ruby_prism::CallNode<'a>,
 ) -> Option<(Vec<ruby_prism::Node<'a>>, BTreeMap<String, ruby_prism::Node<'a>>)> {
     let mut pos = Vec::new();
@@ -500,7 +531,7 @@ fn extract_file_text_sym(node: &ruby_prism::Node<'_>) -> Option<String> {
     prism_util::as_symbol_or_string(&args[0])
 }
 
-fn extract_params_subscript(node: &ruby_prism::Node<'_>) -> Option<String> {
+pub(crate) fn extract_params_subscript(node: &ruby_prism::Node<'_>) -> Option<String> {
     let call = node.as_call_node()?;
     if call.name().as_slice() != b"[]" {
         return None;
@@ -516,7 +547,7 @@ fn extract_params_subscript(node: &ruby_prism::Node<'_>) -> Option<String> {
     prism_util::as_symbol_or_string(&args[0])
 }
 
-fn parse_status_code(node: &ruby_prism::Node<'_>) -> Option<u16> {
+pub(crate) fn parse_status_code(node: &ruby_prism::Node<'_>) -> Option<u16> {
     if let Some(n) = prism_util::as_i64(node) {
         return u16::try_from(n).ok().filter(|&c| (100..=599).contains(&c));
     }
@@ -529,6 +560,7 @@ fn parse_status_code(node: &ruby_prism::Node<'_>) -> Option<u16> {
         "moved_permanently" => Some(301),
         "found" => Some(302),
         "see_other" => Some(303),
+        "not_modified" => Some(304),
         "temporary_redirect" => Some(307),
         "permanent_redirect" => Some(308),
         "bad_request" => Some(400),
@@ -536,11 +568,13 @@ fn parse_status_code(node: &ruby_prism::Node<'_>) -> Option<u16> {
         "forbidden" => Some(403),
         "not_found" => Some(404),
         "method_not_allowed" => Some(405),
+        "not_acceptable" => Some(406),
         "conflict" => Some(409),
         "gone" => Some(410),
         "unprocessable_entity" => Some(422),
         "too_many_requests" => Some(429),
         "internal_server_error" => Some(500),
+        "bad_gateway" => Some(502),
         "service_unavailable" => Some(503),
         _ => None,
     }

@@ -7,7 +7,7 @@ use crate::types::Target;
 pub(super) fn contains_shader(ty: &GlslType) -> bool {
     match ty {
         GlslType::Shader => true,
-        GlslType::Array(elem, _) => contains_shader(elem),
+        GlslType::Array(elem, _) | GlslType::RuntimeArray(elem) => contains_shader(elem),
         _ => false,
     }
 }
@@ -63,6 +63,15 @@ impl<'a> Analyzer<'a> {
                 ),
             ));
         }
+        if ty.contains_runtime_array() {
+            return Err(self.raw.bad(
+                loc,
+                "E-GLSL-TYPE",
+                format!(
+                    "cannot assign runtime-sized `array(...)` buffer to local variable `{name}`"
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -83,6 +92,13 @@ impl<'a> Analyzer<'a> {
                 loc,
                 "E-GLSL-TYPE",
                 "array element type cannot be `image`/`shader`",
+            ));
+        }
+        if ty.contains_runtime_array() {
+            return Err(self.raw.bad(
+                loc,
+                "E-GLSL-TYPE",
+                "array element type cannot be runtime-sized `array(...)`",
             ));
         }
         Ok(())
@@ -126,7 +142,7 @@ impl<'a> Analyzer<'a> {
         loc: &RawLoc,
         args: &[RawExpr],
     ) -> Result<Expr, CompileError> {
-        if matches!(self.stage, Stage::Const | Stage::Vertex) {
+        if matches!(self.stage, Stage::Const | Stage::Vertex | Stage::Compute) {
             return Err(self.raw.bad(
                 loc,
                 "E-GLSL-STAGE",

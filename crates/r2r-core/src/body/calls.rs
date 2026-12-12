@@ -32,6 +32,12 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             if matches!(name.as_str(), "ok" | "err" | "fail" | "try!") {
                 return self.lower_result_bare_call(call, &name, env, expected);
             }
+            if name == "embed" {
+                return self.lower_embed_call(call);
+            }
+            if let Some(res) = self.try_lower_self_or_module_bare_call(call, &name, env)? {
+                return Ok(res);
+            }
             if call.block().is_none() {
                 if let Some(res) = self.try_ext_bare_call(call, &name, env)? {
                     return Ok(res);
@@ -43,9 +49,15 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             if self.config.externs.contains_key(&name) {
                 return self.lower_extern_call(call, &name, env);
             }
+            if !has_args && call.block().is_none() {
+                if let Some(const_name) = self.config.embedded_files.get(&name) {
+                    return Ok(LoweredExpr::new(format!("{const_name}.to_string()"), Type::string(), true));
+                }
+            }
             let mut candidates: Vec<&str> = Vec::new();
             if !has_args {
                 candidates.extend(env.keys().map(String::as_str));
+                candidates.extend(self.config.embedded_files.keys().map(String::as_str));
             }
             candidates.extend(self.config.helpers.keys().map(String::as_str));
             candidates.extend(self.config.externs.keys().map(String::as_str));
@@ -57,13 +69,25 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             ));
         }
 
+        if call.is_safe_navigation() {
+            return self.lower_safe_nav(call, &name, env);
+        }
+
         if let Some(res) = self.try_lower_iter_pipeline(call, &name, env)? {
             return Ok(res);
         }
 
         let recv_node = call.receiver().expect("receiver checked");
+        if let Some(res) = self.try_lower_hash_new(call, &name, &recv_node, expected)? {
+            return Ok(res);
+        }
         if let Some(res) = self.try_lower_const_call(call, &name, &recv_node, env)? {
             return Ok(res);
+        }
+        if recv_node.as_self_node().is_some() {
+            if let Some(res) = self.try_lower_self_receiver_call(call, &name, env)? {
+                return Ok(res);
+            }
         }
         let recv = self.lower_expr(&recv_node, env, None)?;
         let raw_args: Vec<_> = call
@@ -120,6 +144,29 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         }
 
         self.lower_receiver_builtin(call, &name, recv, &raw_args, env)
+    }
+
+    fn lower_embed_call(&self, call: &ruby_prism::CallNode<'a>) -> Result<LoweredExpr, CompileError> {
+        let loc = call.location();
+        if let Some(blk) = call.block() {
+            return Err(self.bad(&blk.location(), "`embed` does not accept a block"));
+        }
+        let (pos_nodes, kw_nodes) = split_call_args(self, call)?;
+        if !kw_nodes.is_empty() || pos_nodes.len() != 1 {
+            return Err(self.bad(&loc, "`embed` expects one symbol literal argument, e.g. `embed(:schema)`"));
+        }
+        let Some(sym) = prism_util::as_symbol(&pos_nodes[0]) else {
+            return Err(self.bad(&pos_nodes[0].location(), "`embed` expects a symbol literal, e.g. `embed(:schema)`"));
+        };
+        let Some(const_name) = self.config.embedded_files.get(&sym) else {
+            return Err(self.bad_suggest(
+                &pos_nodes[0].location(),
+                format!("unknown embedded file `:{sym}`"),
+                &sym,
+                self.config.embedded_files.keys().map(String::as_str),
+            ));
+        };
+        Ok(LoweredExpr::new(format!("{const_name}.to_string()"), Type::string(), true))
     }
 
     fn lower_raise(
@@ -217,7 +264,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         }
 
         self.used_helpers.insert(name.to_string());
-        let mut code = format!("helper_{name}({})", parts.join(", "));
+        let mut code = format!("helper_{}({})", crate::types::helper_rust_ident(name), parts.join(", "));
         if sig.is_async {
             self.uses_async = true;
             self.escape_count += 1;
@@ -337,6 +384,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         env: &BTreeMap<String, Type>,
     ) -> Result<Option<String>, CompileError> {
         if !self.config.extension.handles_stmt(name)
+            || self.bare_call_is_known(name)
             || self.config.helpers.contains_key(name)
             || self.config.externs.contains_key(name)
         {
@@ -369,6 +417,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         env: &BTreeMap<String, Type>,
     ) -> Result<Option<LoweredExpr>, CompileError> {
         if !self.config.extension.handles_bare_call(name)
+            || self.bare_call_is_known(name)
             || self.config.helpers.contains_key(name)
             || self.config.externs.contains_key(name)
         {
@@ -429,7 +478,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
     }
 }
 
-fn pass_param_expr(expr: &LoweredExpr, param_ty: &Type) -> String {
+pub(super) fn pass_param_expr(expr: &LoweredExpr, param_ty: &Type) -> String {
     match param_ty {
         Type::Scalar(ScalarType::String)
         | Type::Enum {
