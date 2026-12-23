@@ -2,7 +2,7 @@
 name = "r2r-laws"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 description = "Standalone, dialect-neutral property testing, Kani harness emission, Anneal proof bundles, and PCC ledgers"
 
 [dependencies]

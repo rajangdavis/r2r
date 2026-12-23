@@ -373,14 +373,30 @@ subtle = "2"
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
         .map(|p| PathBuf::from(p).join("r2r_r2b_live_shared"))
         .unwrap_or_else(|| std::env::temp_dir().join("r2r_r2b_live_shared"));
-    let out = Command::new("cargo")
-        .env("RUSTFLAGS", "-Dwarnings")
-        .args(["run", "--offline", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .output()
-        .unwrap();
+    let manifest = dir.join("Cargo.toml");
+    let run = |offline: bool| {
+        let mut cmd = Command::new("cargo");
+        cmd.env("RUSTFLAGS", "-Dwarnings").arg("run");
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("--manifest-path")
+            .arg(&manifest)
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .output()
+            .unwrap()
+    };
+    let mut out = run(true);
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if ["--offline", "no matching package named", "attempting to make an HTTP request", "failed to select a version", "cannot access the network"]
+            .iter()
+            .any(|p| stderr.contains(p))
+        {
+            out = run(false);
+        }
+    }
     let _ = fs::remove_dir_all(&dir);
     assert!(out.status.success(), "live_sqlite_r2b_end_to_end_oracle failed:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }

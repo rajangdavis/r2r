@@ -2,7 +2,7 @@
 name = "r2r-gpui"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 autotests = false
 
 [[test]]

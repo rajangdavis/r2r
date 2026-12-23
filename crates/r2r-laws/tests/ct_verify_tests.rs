@@ -509,3 +509,72 @@ fn branchless_ct_rejects_non_rip_indirect_call_and_allows_rip_got_barrier() {
     );
     assert!(verify_branchless_ct(rip_got_non_barrier, "ct_fn", Arch::X86_64, loop_policy()).is_err());
 }
+
+#[test]
+fn x86_64_anti_dse_handles_cold_panic_tail_nonstore_reads_comments_and_reg_copy_propagation() {
+    // (a) x86_64 scrub_bytes with post-retq cold panic_bounds_check tail (no ud2)
+    let scrub_with_cold_panic = concat!(
+        "0000000000008000 <scrub_bytes>:\n",
+        "    8000: 48 85 f6              testq %rsi, %rsi\n",
+        "    8003: 74 0c                 je 8011 <scrub_bytes+0x11>\n",
+        "    8005: 31 c9                 xorl %ecx, %ecx\n",
+        "    8007: c6 04 0f 00           movb $0x0, (%rdi,%rcx) # volatile zero\n",
+        "    800b: 48 ff c1              incq %rcx\n",
+        "    800e: 48 39 f1              cmpq %rsi, %rcx\n",
+        "    8011: c3                    retq\n",
+        "    8012: 48 8d 3d 00 00 00 00  leaq 0x0(%rip), %rdi\n",
+        "    8019: e8 00 00 00 00        callq 801e <core::panicking::panic_bounds_check>\n",
+    );
+    assert!(verify_anti_dse_zeroize(scrub_with_cold_panic, "scrub_bytes", Arch::X86_64).is_ok());
+
+    // Stripped zeroize mutant with cold panic tail must STILL be rejected and include instruction preview
+    let scrub_mutant = concat!(
+        "0000000000008040 <scrub_bytes>:\n",
+        "    8040: 48 85 f6              testq %rsi, %rsi\n",
+        "    8043: c3                    retq\n",
+        "    8044: e8 00 00 00 00        callq 8049 <core::panicking::panic_bounds_check>\n",
+    );
+    let err = verify_anti_dse_zeroize(scrub_mutant, "scrub_bytes", Arch::X86_64).unwrap_err();
+    assert!(err.contains("testq %rsi, %rsi") && err.contains("retq"), "err={err}");
+
+    // Post-retq block that jumps back into the pre-ret body is NOT a cold trap tail
+    let tail_jumps_back = concat!(
+        "0000000000008080 <scrub_bytes>:\n",
+        "    8080: c6 07 00              movb $0, (%rdi)\n",
+        "    8083: c3                    retq\n",
+        "    8084: e8 00 00 00 00        callq 8089 <core::panicking::panic_bounds_check>\n",
+        "    8089: eb f5                 jmp 8080 <scrub_bytes>\n",
+    );
+    assert!(verify_anti_dse_zeroize(tail_jumps_back, "scrub_bytes", Arch::X86_64).is_err());
+
+    // (b) cmp / test / movzx memory reads after zero store must not clobber zeroize evidence
+    let read_after_zero_store = concat!(
+        "0000000000008100 <scrub_bytes>:\n",
+        "    8100: c6 07 00              movb $0x0, (%rdi) # inline comment\n",
+        "    8103: 80 3f 00              cmpb $0, (%rdi)\n",
+        "    8106: f6 07 01              testb $1, (%rdi)\n",
+        "    8109: 0f b6 07              movzbl (%rdi), %eax\n",
+        "    810c: c3                    retq\n",
+    );
+    assert!(verify_anti_dse_zeroize(read_after_zero_store, "scrub_bytes", Arch::X86_64).is_ok());
+
+    // (c) zero-reg copy propagation (xorl %eax, %eax -> movl %eax, %ecx -> movb %cl, (%rdi))
+    let reg_copy_prop = concat!(
+        "0000000000008200 <scrub_bytes>:\n",
+        "    8200: 31 c0                 xorl %eax, %eax\n",
+        "    8202: 89 c1                 movl %eax, %ecx\n",
+        "    8204: 88 0f                 movb %cl, (%rdi)\n",
+        "    8206: c3                    retq\n",
+    );
+    assert!(verify_anti_dse_zeroize(reg_copy_prop, "scrub_bytes", Arch::X86_64).is_ok());
+
+    // Nonzero copy over zeroed reg clobbers it, so subsequent store is rejected
+    let reg_copy_clobbered = concat!(
+        "0000000000008240 <scrub_bytes>:\n",
+        "    8240: 31 c0                 xorl %eax, %eax\n",
+        "    8242: 89 d0                 movl %edx, %eax\n",
+        "    8244: 88 07                 movb %al, (%rdi)\n",
+        "    8246: c3                    retq\n",
+    );
+    assert!(verify_anti_dse_zeroize(reg_copy_clobbered, "scrub_bytes", Arch::X86_64).is_err());
+}

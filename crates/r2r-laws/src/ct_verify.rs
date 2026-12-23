@@ -520,7 +520,7 @@ fn is_var_time_div(mnemonic: &str, arch: Arch) -> bool {
     }
 }
 
-fn is_cond_branch(mnemonic: &str, arch: Arch) -> bool {
+pub(super) fn is_cond_branch(mnemonic: &str, arch: Arch) -> bool {
     match arch {
         Arch::X86_64 => matches!(
             mnemonic,
@@ -535,7 +535,7 @@ fn is_cond_branch(mnemonic: &str, arch: Arch) -> bool {
     }
 }
 
-fn parse_branch_target(operands: &str) -> Option<u64> {
+pub(super) fn parse_branch_target(operands: &str) -> Option<u64> {
     let before_sym = operands.split('<').next().unwrap_or(operands);
     for raw in before_sym.split(|c: char| c.is_whitespace() || c == ',').rev() {
         if raw.is_empty() || raw.starts_with('#') { continue; }

@@ -21,7 +21,7 @@ RUN /target/release/r2r doctor --fips --pqc
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/rajangdavis/r2r" \
-      org.opencontainers.image.licenses="LicenseRef-MITNCO-1.0" \
+      org.opencontainers.image.licenses="AGPL-3.0-only" \
       org.opencontainers.image.title="r2r-fips" \
       org.opencontainers.image.description="r2r native compiler (opt-in D10 FIPS 140-3 + CNSA 2.0 policy-auditing image)"
 

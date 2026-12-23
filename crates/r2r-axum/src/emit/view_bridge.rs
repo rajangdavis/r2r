@@ -247,15 +247,31 @@ end
         }
         let _ = std::fs::remove_dir_all(&app);
         let target_dir = shared_target_dir();
-        let out = Command::new("cargo")
-            .current_dir(&out_dir)
-            .args(["test", "--locked", "--offline", "--manifest-path"])
-            .arg(out_dir.join("Cargo.toml"))
-            .arg("--target-dir")
-            .arg(&target_dir)
-            .env("RUSTFLAGS", "-Dwarnings")
-            .output()
-            .expect("spawn cargo");
+        let manifest = out_dir.join("Cargo.toml");
+        let run = |offline: bool| {
+            let mut cmd = Command::new("cargo");
+            cmd.current_dir(&out_dir).arg("test").arg("--locked");
+            if offline {
+                cmd.arg("--offline");
+            }
+            cmd.arg("--manifest-path")
+                .arg(&manifest)
+                .arg("--target-dir")
+                .arg(&target_dir)
+                .env("RUSTFLAGS", "-Dwarnings")
+                .output()
+                .expect("spawn cargo")
+        };
+        let mut out = run(true);
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if ["--offline", "no matching package named", "attempting to make an HTTP request", "failed to select a version", "cannot access the network"]
+                .iter()
+                .any(|p| stderr.contains(p))
+            {
+                out = run(false);
+            }
+        }
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status.success() {

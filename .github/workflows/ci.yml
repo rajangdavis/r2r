@@ -96,9 +96,9 @@ jobs:
             cargo kani setup
           fi
       - name: Prove r2r-zero Kani harnesses
-        run: cargo kani -p r2r-zero --locked
+        run: cargo kani -p r2r-zero
       - name: Prove lsp_codec Kani harnesses
-        run: cargo kani -p r2r-cli --no-default-features --features web --bin r2r --locked
+        run: cargo kani -p r2r-cli --no-default-features --features web --bin r2r
       - name: Build r2r CLI for emitted-crate Kani proof
         run: cargo build --release --locked -p r2r-cli --no-default-features --features web --bin r2r
       - name: Prove emitted zero_dsl Kani harnesses

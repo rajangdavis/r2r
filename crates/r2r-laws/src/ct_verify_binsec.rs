@@ -6,9 +6,10 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use super::{
-    extract_symbol_block, find_valgrind, is_call_mnemonic, is_intra_function_jump,
-    canonical_x86_reg_name, is_uncond_jump, parse_instructions, split_two_operands,
-    x86_dest_reg_for_got, x86_rip_got_load_reg, Arch, Insn,
+    canonical_x86_reg_name, extract_symbol_block, find_valgrind, is_call_mnemonic,
+    is_cond_branch, is_intra_function_jump, is_uncond_jump, parse_branch_target,
+    parse_instructions, split_two_operands, x86_dest_reg_for_got, x86_rip_got_load_reg, Arch,
+    Insn,
 };
 
 /// Emit Rust source implementing Valgrind `MAKE_MEM_UNDEFINED` / `MAKE_MEM_DEFINED` requests.
@@ -190,6 +191,12 @@ pub fn verify_anti_dse_zeroize(disasm: &str, symbol: &str, arch: Arch) -> Result
                 }
                 if let Some(reg) = x86_zeroed_reg(insn) {
                     if !x86_zero_regs.contains(&reg) { x86_zero_regs.push(reg); }
+                } else if let Some((src_reg, dst_reg)) = x86_reg_copy_src_dst(insn) {
+                    if x86_zero_regs.contains(&src_reg) {
+                        if !x86_zero_regs.contains(&dst_reg) { x86_zero_regs.push(dst_reg); }
+                    } else {
+                        x86_zero_regs.retain(|r| r != &dst_reg);
+                    }
                 } else if let Some(clobbered) = x86_clobbered_reg(insn) {
                     x86_zero_regs.retain(|r| r != &clobbered);
                 }
@@ -249,21 +256,68 @@ pub fn verify_anti_dse_zeroize(disasm: &str, symbol: &str, arch: Arch) -> Result
     }
     let zero_store_evidence = explicit_zeroize_calls + trailing_zero_stores.max(nonstack_zero_stores);
     if zero_store_evidence == 0 {
-        return Err(format!("anti-DSE violation in `{symbol}`: no surviving post-use zeroization evidence in {} instructions", insns.len()));
+        let preview: Vec<String> = insns
+            .iter()
+            .take(32)
+            .map(|i| {
+                if i.operands.is_empty() {
+                    i.mnemonic.clone()
+                } else {
+                    format!("{} {}", i.mnemonic, i.operands)
+                }
+            })
+            .collect();
+        return Err(format!(
+            "anti-DSE violation in `{symbol}`: no surviving post-use zeroization evidence in {} instructions [{}]",
+            insns.len(),
+            preview.join("; ")
+        ));
     }
     Ok(DseDisasmReport { symbol: symbol.to_string(), instruction_count: insns.len(), zero_store_evidence })
 }
 
 fn is_in_cold_trap_tail(insns: &[Insn], idx: usize, arch: Arch) -> bool {
-    let has_prior_ret = insns[..idx].iter().any(|i| matches!(i.mnemonic.as_str(), "ret" | "retq"));
-    if !has_prior_ret { return false; }
+    let Some(last_ret_pc) = insns[..idx]
+        .iter()
+        .rev()
+        .find(|i| matches!(i.mnemonic.as_str(), "ret" | "retq"))
+        .map(|i| i.pc)
+    else {
+        return false;
+    };
     let tail = &insns[idx..];
     let has_ret_later = tail.iter().any(|i| matches!(i.mnemonic.as_str(), "ret" | "retq"));
+    if has_ret_later {
+        return false;
+    }
     let has_trap = tail.iter().any(|i| match arch {
         Arch::X86_64 => matches!(i.mnemonic.as_str(), "ud2" | "int3"),
         Arch::AArch64 => matches!(i.mnemonic.as_str(), "brk" | "udf"),
     });
-    !has_ret_later && has_trap
+    let jumps_back_to_body = tail.iter().any(|i| {
+        (is_uncond_jump(&i.mnemonic, arch) || is_cond_branch(&i.mnemonic, arch))
+            && parse_branch_target(&i.operands).is_some_and(|t| t <= last_ret_pc)
+    });
+    let tail_calls_panic_or_abort = !jumps_back_to_body
+        && tail.iter().any(|i| {
+            if !(is_call_mnemonic(&i.mnemonic, arch) || is_uncond_jump(&i.mnemonic, arch)) {
+                return false;
+            }
+            let low = i.operands.to_ascii_lowercase();
+            [
+                "panic",
+                "abort",
+                "bounds_check",
+                "overflow",
+                "unwrap_failed",
+                "slice_index",
+                "slice_end_index",
+                "expect_failed",
+            ]
+            .iter()
+            .any(|kw| low.contains(kw))
+        });
+    has_trap || tail_calls_panic_or_abort
 }
 
 fn is_x86_stack_mem_op(operands: &str) -> bool {
@@ -317,15 +371,33 @@ fn is_x86_stos(mnemonic: &str) -> bool {
     matches!(mnemonic.rsplit(' ').next().unwrap_or(mnemonic), "stosb" | "stosw" | "stosl" | "stosq")
 }
 
+fn strip_objdump_comment(operands: &str) -> &str {
+    operands.split('#').next().unwrap_or(operands).trim()
+}
+
+fn is_x86_store_mnemonic(mnemonic: &str) -> bool {
+    is_x86_stos(mnemonic)
+        || matches!(
+            mnemonic,
+            "mov" | "movb" | "movw" | "movl" | "movq"
+                | "movups" | "movaps" | "movdqu" | "movdqa"
+                | "vmovups" | "vmovaps" | "vmovdqu" | "vmovdqa"
+                | "movntdq" | "movnti" | "movd" | "vmovd" | "vmovq"
+                | "xchg" | "cmpxchg"
+        )
+}
+
 fn is_x86_imm_zero_store(insn: &Insn) -> bool {
     if !matches!(insn.mnemonic.as_str(), "mov" | "movb" | "movw" | "movl" | "movq") { return false; }
-    let Some((first, second)) = split_two_operands(&insn.operands) else { return false; };
+    let clean = strip_objdump_comment(&insn.operands);
+    let Some((first, second)) = split_two_operands(clean) else { return false; };
     (first.contains('[') && matches!(second, "0" | "0x0")) || (second.contains('(') && matches!(first, "$0" | "$0x0"))
 }
 
 fn is_x86_nonzero_mem_store(insn: &Insn, x86_zero_regs: &[String]) -> bool {
-    if matches!(insn.mnemonic.as_str(), "push" | "pushq" | "pushl" | "lea" | "leaq") { return false; }
-    if let Some((first, second)) = split_two_operands(&insn.operands) {
+    if !is_x86_store_mnemonic(&insn.mnemonic) { return false; }
+    let clean = strip_objdump_comment(&insn.operands);
+    if let Some((first, second)) = split_two_operands(clean) {
         let intel_store = first.contains('[') && !second.contains('[');
         let att_store = second.contains('(') && !first.contains('(');
         if !intel_store && !att_store { return false; }
@@ -363,8 +435,9 @@ fn canonical_x86_reg(tok: &str) -> Option<String> {
 
 fn x86_zeroed_reg(insn: &Insn) -> Option<String> {
     let m = insn.mnemonic.as_str();
+    let clean = strip_objdump_comment(&insn.operands);
     if matches!(m, "vpxor" | "vxorps" | "vxorpd") {
-        let parts: Vec<&str> = insn.operands.split(',').map(str::trim).collect();
+        let parts: Vec<&str> = clean.split(',').map(str::trim).collect();
         if parts.len() == 3 {
             if parts[1].eq_ignore_ascii_case(parts[2]) { return canonical_x86_reg(parts[0]); }
             if parts[0].eq_ignore_ascii_case(parts[1]) { return canonical_x86_reg(parts[2]); }
@@ -372,15 +445,36 @@ fn x86_zeroed_reg(insn: &Insn) -> Option<String> {
         return None;
     }
     if matches!(m, "xorps" | "pxor" | "xorpd" | "xor" | "xorl" | "xorq" | "xorb" | "xorw") {
-        let (a, b) = split_two_operands(&insn.operands)?;
+        let (a, b) = split_two_operands(clean)?;
         return a.eq_ignore_ascii_case(b).then(|| canonical_x86_reg(a)).flatten();
     }
     if matches!(m, "mov" | "movl" | "movq" | "movb" | "movw") {
-        let (a, b) = split_two_operands(&insn.operands)?;
+        let (a, b) = split_two_operands(clean)?;
         if matches!(b, "0" | "0x0") { return canonical_x86_reg(a); }
         if matches!(a, "$0" | "$0x0") { return canonical_x86_reg(b); }
     }
     None
+}
+
+fn x86_reg_copy_src_dst(insn: &Insn) -> Option<(String, String)> {
+    if !matches!(
+        insn.mnemonic.as_str(),
+        "mov" | "movb" | "movw" | "movl" | "movq" | "movzx" | "movzbl"
+            | "movaps" | "movups" | "movdqa" | "movdqu"
+    ) {
+        return None;
+    }
+    let clean = strip_objdump_comment(&insn.operands);
+    let (first, second) = split_two_operands(clean)?;
+    if first.contains('[') || first.contains('(') || second.contains('[') || second.contains('(') {
+        return None;
+    }
+    let (src, dst) = if first.starts_with('%') || second.starts_with('%') {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    Some((canonical_x86_reg(src)?, canonical_x86_reg(dst)?))
 }
 
 fn x86_clobbered_reg(insn: &Insn) -> Option<String> {
@@ -390,14 +484,16 @@ fn x86_clobbered_reg(insn: &Insn) -> Option<String> {
             | "add" | "addq" | "addl" | "sub" | "subq" | "subl" | "or" | "orl" | "orq"
             | "and" | "andl" | "andq" | "pop" | "popq" | "inc" | "dec"
             | "movaps" | "movups" | "movdqa" | "movdqu" | "vmovaps" | "vmovups"
+            | "movd" | "vmovd" | "vmovq"
     ) { return None; }
-    if let Some((first, second)) = split_two_operands(&insn.operands) {
+    let clean = strip_objdump_comment(&insn.operands);
+    if let Some((first, second)) = split_two_operands(clean) {
         if first.starts_with('%') || second.starts_with('%') || first.starts_with('$') {
             return (!second.contains('(')).then(|| canonical_x86_reg(second)).flatten();
         }
         return (!first.contains('[')).then(|| canonical_x86_reg(first)).flatten();
     }
-    canonical_x86_reg(insn.operands.trim())
+    canonical_x86_reg(clean)
 }
 
 fn x86_mem_store_src_reg(insn: &Insn) -> Option<String> {
@@ -405,8 +501,10 @@ fn x86_mem_store_src_reg(insn: &Insn) -> Option<String> {
         insn.mnemonic.as_str(),
         "mov" | "movb" | "movw" | "movl" | "movq" | "movups" | "movaps" | "movdqu" | "movdqa"
             | "vmovups" | "vmovaps" | "vmovdqu" | "vmovdqa" | "movntdq" | "movnti"
+            | "movd" | "vmovd" | "vmovq"
     ) { return None; }
-    let (first, second) = split_two_operands(&insn.operands)?;
+    let clean = strip_objdump_comment(&insn.operands);
+    let (first, second) = split_two_operands(clean)?;
     if first.contains('[') && !second.contains('[') { canonical_x86_reg(second) }
     else if second.contains('(') && !first.contains('(') { canonical_x86_reg(first) }
     else { None }

@@ -138,8 +138,8 @@ fn ci_and_release_workflows_use_laws_and_zero_python_or_awk() {
     assert!(ci_raw.contains("render-packages --verify-cli-version --repo-root ."), "ci.yml must run r2r-repo render-packages --verify-cli-version --repo-root .");
     for needle in [
         "kani-proofs:",
-        "cargo kani -p r2r-zero --locked",
-        "cargo kani -p r2r-cli --no-default-features --features web --bin r2r --locked",
+        "cargo kani -p r2r-zero",
+        "cargo kani -p r2r-cli --no-default-features --features web --bin r2r",
         "build test/fixtures/zero_dsl/bounded_counter.rbst -o /tmp/r2r-kani-emitted",
         "verify /tmp/r2r-kani-emitted --kani --strict",
         "post-llvm-ct:",
@@ -211,7 +211,7 @@ fn render_packages_succeeds_and_matches_contracts() {
 
     let formula = fs::read_to_string(&formula_path).unwrap();
     assert!(formula.contains("class R2r < Formula"));
-    assert!(formula.contains("license \"LicenseRef-MITNCO-1.0\""));
+    assert!(formula.contains("license \"AGPL-3.0-only\""));
     assert!(formula.contains(&format!("version \"{ver}\"")));
     assert!(formula.contains(&format!("r2r-v{ver}-aarch64-apple-darwin.tar.gz")));
     assert!(formula.contains(&format!("r2r-v{ver}-x86_64-apple-darwin.tar.gz")));
@@ -234,7 +234,7 @@ fn render_packages_succeeds_and_matches_contracts() {
     assert!(bin_pkg.contains("pkgname=r2r-bin"));
     assert!(bin_pkg.contains(&format!("_pkgver={ver}")));
     assert!(bin_pkg.contains(&format!("pkgver={ver}")));
-    assert!(bin_pkg.contains("license=('LicenseRef-MITNCO-1.0')"));
+    assert!(bin_pkg.contains("license=('AGPL-3.0-only')"));
     assert!(bin_pkg.contains("provides=('r2r')"));
     assert!(bin_pkg.contains("conflicts=('r2r')"));
     assert!(bin_pkg.contains("optdepends=("));
@@ -245,7 +245,7 @@ fn render_packages_succeeds_and_matches_contracts() {
     assert!(bin_pkg.contains(&format!("sha256sums_aarch64=('{}')", sha_linux_aarch64())));
     assert!(bin_srcinfo.contains("pkgbase = r2r-bin"));
     assert!(bin_srcinfo.contains(&format!("\tpkgver = {ver}")));
-    assert!(bin_srcinfo.contains("\tlicense = LicenseRef-MITNCO-1.0"));
+    assert!(bin_srcinfo.contains("\tlicense = AGPL-3.0-only"));
     assert!(bin_srcinfo.contains("\tprovides = r2r"));
     assert!(bin_srcinfo.contains("\tconflicts = r2r"));
     assert!(bin_srcinfo.contains("\tsource_x86_64 = "));

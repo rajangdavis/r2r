@@ -133,22 +133,19 @@ fn gitignore_excludes_target_and_build_artifacts() {
 }
 
 #[test]
-fn license_is_mitnco_1_0() {
+fn license_is_agpl_3_0_only() {
     let root = repo_root();
     let lic = fs::read_to_string(root.join("LICENSE")).expect("read LICENSE");
     let head: String = lic.chars().take(512).collect();
-    assert!(head.contains("MIT + NO CLAUDE / NO OPENAI License (MITNCO-1.0)"));
-    assert!(head.contains("SPDX-License-Identifier: LicenseRef-MITNCO-1.0"));
-    assert!(head.contains("Copyright (c) 2026 Rajan Gordon Davis"));
-    assert!(lic.contains("Anthropic, PBC"));
-    assert!(lic.contains("OpenAI, Inc."));
+    assert!(head.contains("GNU AFFERO GENERAL PUBLIC LICENSE"));
+    assert!(head.contains("Version 3, 19 November 2007"));
 }
 
 #[test]
 fn readme_contains_exact_license_notice_all_domains_and_passes_scrub() {
     let root = repo_root();
     let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
-    let notice = "MIT + NO CLAUDE / NO OPENAI License (MITNCO-1.0) (`LicenseRef-MITNCO-1.0`).\n\nNote: This license applies strictly to `r2r-core` and the official DSL crates. Generated Rust source code, compiler-injected boilerplate/shims, and compiled binaries produced by `r2r` carry no license restrictions from `r2r` and may be licensed however you choose (subject to your own code and the licenses of the underlying Rust crates).";
+    let notice = "AGPL-3.0-only.\n\nNote: This license applies strictly to `r2r-core` and the official DSL crates. Generated Rust source code, compiler-injected boilerplate/shims, and compiled binaries produced by `r2r` carry no license restrictions from `r2r` and may be licensed however you choose (subject to your own code and the licenses of the underlying Rust crates).";
     assert!(readme.contains(notice), "README.md missing exact license notice");
 
     for domain in CANONICAL_DOMAINS {

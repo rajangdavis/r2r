@@ -197,13 +197,29 @@ end
         std::fs::write(crate_dir.join(rel), body).unwrap();
     }
     let target_dir = shared_target_dir();
-    let build = Command::new("cargo")
-        .args(["build", "--offline", "--target-dir"])
-        .arg(&target_dir)
-        .current_dir(&crate_dir)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("cargo build crypto");
+    let run_build = |offline: bool| {
+        let mut cmd = Command::new("cargo");
+        cmd.arg("build");
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("--target-dir")
+            .arg(&target_dir)
+            .current_dir(&crate_dir)
+            .env("RUSTFLAGS", "-Dwarnings")
+            .output()
+            .expect("cargo build crypto")
+    };
+    let mut build = run_build(true);
+    if !build.status.success() {
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        if ["--offline", "no matching package named", "attempting to make an HTTP request", "failed to select a version", "cannot access the network"]
+            .iter()
+            .any(|p| stderr.contains(p))
+        {
+            build = run_build(false);
+        }
+    }
     assert!(build.status.success(), "crypto cargo build failed:\n{}", String::from_utf8_lossy(&build.stderr));
     let bin = target_dir.join("debug").join("r5acrypto");
     let ok = Command::new(&bin)

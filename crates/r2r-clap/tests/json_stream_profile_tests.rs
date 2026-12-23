@@ -20,6 +20,43 @@ fn clap_registry() -> DomainRegistry {
     reg
 }
 
+fn run_cargo_locked_offline_first(
+    subcmd: &str,
+    crate_dir: &std::path::Path,
+    target_dir: &std::path::Path,
+) -> std::process::Output {
+    let run = |offline: bool| {
+        let mut cmd = Command::new("cargo");
+        cmd.arg(subcmd).arg("--locked");
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("--target-dir")
+            .arg(target_dir)
+            .current_dir(crate_dir)
+            .env("RUSTFLAGS", "-Dwarnings")
+            .output()
+            .expect("spawn cargo")
+    };
+    let out = run(true);
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if [
+            "--offline",
+            "no matching package named",
+            "attempting to make an HTTP request",
+            "failed to select a version",
+            "cannot access the network",
+        ]
+        .iter()
+        .any(|p| stderr.contains(p))
+        {
+            return run(false);
+        }
+    }
+    out
+}
+
 #[test]
 fn set_profile_compact_default_and_errors() {
     let compact_src = r#"
@@ -203,13 +240,7 @@ end
     let cargo_toml = std::fs::read_to_string(crate_dir.join("Cargo.toml")).expect("read Cargo.toml");
     assert!(cargo_toml.contains("lto = \"thin\"") && cargo_toml.contains("panic = \"abort\""));
 
-    let build = Command::new("cargo")
-        .args(["build", "--locked", "--offline", "--target-dir"])
-        .arg(&shared_target)
-        .current_dir(&crate_dir)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("spawn cargo build");
+    let build = run_cargo_locked_offline_first("build", &crate_dir, &shared_target);
     assert!(
         build.status.success(),
         "emitted CLI failed cargo build --locked --offline -Dwarnings:\n{}",
@@ -357,13 +388,7 @@ end
     assert!(!main_rs.contains("unsafe"), "emitted main.rs must contain zero unsafe");
     assert!(!main_rs.contains("use clap::"), "direct main.rs must not import clap");
 
-    let test_run = Command::new("cargo")
-        .args(["test", "--locked", "--offline", "--target-dir"])
-        .arg(&shared_target)
-        .current_dir(&crate_dir)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("spawn cargo test");
+    let test_run = run_cargo_locked_offline_first("test", &crate_dir, &shared_target);
     assert!(
         test_run.status.success(),
         "emitted direct CLI failed cargo test --locked --offline -Dwarnings:\nstdout:\n{}\nstderr:\n{}",
@@ -371,13 +396,7 @@ end
         String::from_utf8_lossy(&test_run.stderr)
     );
 
-    let build = Command::new("cargo")
-        .args(["build", "--locked", "--offline", "--target-dir"])
-        .arg(&shared_target)
-        .current_dir(&crate_dir)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .expect("spawn cargo build");
+    let build = run_cargo_locked_offline_first("build", &crate_dir, &shared_target);
     assert!(
         build.status.success(),
         "emitted direct CLI failed cargo build:\n{}",

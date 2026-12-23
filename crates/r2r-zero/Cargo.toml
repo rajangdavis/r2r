@@ -2,7 +2,7 @@
 name = "r2r-zero"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 description = "Zero-dependency #![no_std], no-alloc, #![forbid(unsafe_code)] trusted computing base for r2r"
 
 [dependencies]

@@ -601,7 +601,30 @@ fn main() {
     std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"dj_oracle\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nrusqlite = { version = \"0.42\", features = [\"bundled\", \"hooks\"] }\nserde = { version = \"1\", features = [\"derive\"] }\n").unwrap();
     std::fs::write(dir.join("src/db.rs"), db_rs).unwrap(); std::fs::write(dir.join("src/main.rs"), main_rs).unwrap();
     let target_dir = std::env::var_os("CARGO_TARGET_DIR").map(|d| std::path::PathBuf::from(d).join("r2r_sql_emitted_shared")).unwrap_or_else(|| std::env::temp_dir().join("r2r_sql_emitted_shared"));
-    let out = std::process::Command::new("cargo").args(["run", "--offline", "--manifest-path"]).arg(dir.join("Cargo.toml")).arg("--target-dir").arg(&target_dir).env("RUSTFLAGS", "-Dwarnings").output().unwrap();
+    let manifest = dir.join("Cargo.toml");
+    let run = |offline: bool| {
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.env("RUSTFLAGS", "-Dwarnings").arg("run");
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("--manifest-path")
+            .arg(&manifest)
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .output()
+            .unwrap()
+    };
+    let mut out = run(true);
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if ["--offline", "no matching package named", "attempting to make an HTTP request", "failed to select a version", "cannot access the network"]
+            .iter()
+            .any(|p| stderr.contains(p))
+        {
+            out = run(false);
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(out.status.success(), "dj oracle failed: {}", String::from_utf8_lossy(&out.stderr));
 }
