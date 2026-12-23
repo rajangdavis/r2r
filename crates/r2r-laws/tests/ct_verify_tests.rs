@@ -1,5 +1,6 @@
 use r2r_laws::ct_verify::{
-    emit_binsec_target_a_ini, emit_binsec_target_b_ini, emit_valgrind_client_request_rs,
+    annotate_got_relocs, emit_binsec_target_a_ini, emit_binsec_target_b_ini,
+    emit_valgrind_client_request_rs, parse_dynamic_relocs,
     env_flag_enabled,
     extract_symbol_block, mutate_inject_ct_early_return, mutate_strip_zeroize_wipe,
     verify_anti_dse_zeroize, verify_branchless_ct, Arch, CtBranchPolicy,
@@ -577,4 +578,44 @@ fn x86_64_anti_dse_handles_cold_panic_tail_nonstore_reads_comments_and_reg_copy_
         "    8246: c3                    retq\n",
     );
     assert!(verify_anti_dse_zeroize(reg_copy_clobbered, "scrub_bytes", Arch::X86_64).is_err());
+}
+
+#[test]
+fn elf_got_reloc_annotation_resolves_memset_for_anti_dse_and_rejects_bad_fill_or_sym() {
+    let reloc_output = concat!(
+        "DYNAMIC RELOCATION RECORDS\n",
+        "OFFSET           TYPE                     VALUE\n",
+        "000000000004af90 R_X86_64_RELATIVE        *ABS*+0x12340\n",
+        "000000000004aff0 R_X86_64_GLOB_DAT        memset@GLIBC_2.2.5\n",
+        "000000000004b000 R_X86_64_JUMP_SLOT       *explicit_bzero@@GLIBC_2.25\n",
+    );
+    let relocs = parse_dynamic_relocs(reloc_output);
+    assert_eq!(relocs.get(&0x4aff0).map(String::as_str), Some("memset"));
+    assert_eq!(relocs.get(&0x4b000).map(String::as_str), Some("explicit_bzero"));
+    assert!(!relocs.contains_key(&0x4af90));
+
+    let raw_scrub = concat!(
+        "00000000000105a0 <scrub_bytes>:\n",
+        "   105a0: 53                    pushq   %rbx\n",
+        "   105a1: 48 89 f2              movq    %rsi, %rdx\n",
+        "   105a4: 48 89 fb              movq    %rdi, %rbx\n",
+        "   105a7: 31 f6                 xorl    %esi, %esi\n",
+        "   105a9: ff 15 51 aa 02 00     callq   *0x2aa51(%rip) # 0x4aff0 <write+0x4aff0>\n",
+        "   105af: 5b                    popq    %rbx\n",
+        "   105b0: c3                    retq\n",
+        "   105b1: cc                    int3\n",
+    );
+    assert!(verify_anti_dse_zeroize(raw_scrub, "scrub_bytes", Arch::X86_64).is_err());
+
+    let annotated = annotate_got_relocs(raw_scrub, &relocs);
+    assert!(annotated.contains("# 0x4aff0 <memset>"), "annotated={annotated}");
+    assert!(verify_anti_dse_zeroize(&annotated, "scrub_bytes", Arch::X86_64).is_ok());
+
+    let nonzero_fill = annotated.replace("31 f6                 xorl    %esi, %esi", "be 42 00 00 00        movl    $0x42, %esi");
+    assert!(verify_anti_dse_zeroize(&nonzero_fill, "scrub_bytes", Arch::X86_64).is_err());
+
+    let write_relocs = parse_dynamic_relocs("000000000004aff0 R_X86_64_GLOB_DAT write@GLIBC_2.2.5\n");
+    let annotated_write = annotate_got_relocs(raw_scrub, &write_relocs);
+    assert!(annotated_write.contains("# 0x4aff0 <write>"));
+    assert!(verify_anti_dse_zeroize(&annotated_write, "scrub_bytes", Arch::X86_64).is_err());
 }

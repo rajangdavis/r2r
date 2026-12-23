@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   rust-workspace:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: "-Dwarnings"
     steps:
@@ -46,7 +46,7 @@ jobs:
           grep -q "${ver}" <<<"${lsp_out}"
 
   hygiene-and-packaging:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: "-Dwarnings"
     steps:
@@ -64,7 +64,7 @@ jobs:
         run: make scrub-check
 
   supply-chain:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -74,7 +74,7 @@ jobs:
         run: cargo audit
 
   kani-proofs:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -112,7 +112,7 @@ jobs:
           done
 
   post-llvm-ct:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:

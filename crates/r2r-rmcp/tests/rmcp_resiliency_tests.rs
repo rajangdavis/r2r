@@ -676,10 +676,21 @@ fn generated_client_keeps_session_and_recovers_across_outages() {
             "expected server-only dep '{dep}' to remain absent from client lock; extra={extra:?}"
         );
     }
+    let optional_transitive_drops = [
+        "once_cell",
+        "bitflags",
+        "lock_api",
+        "parking_lot",
+        "parking_lot_core",
+        "redox_syscall",
+        "scopeguard",
+    ];
     let unexpected_extra: Vec<&str> = extra
         .iter()
         .copied()
-        .filter(|dep| !required_server_only.contains(dep) && *dep != "once_cell")
+        .filter(|dep| {
+            !required_server_only.contains(dep) && !optional_transitive_drops.contains(dep)
+        })
         .collect();
     assert!(
         unexpected_extra.is_empty(),

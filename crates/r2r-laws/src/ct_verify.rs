@@ -115,7 +115,10 @@ pub fn disassemble_symbol(bin: &Path, symbol: &str) -> Result<String, String> {
             continue;
         }
         match extract_symbol_block(&String::from_utf8_lossy(&out.stdout), symbol) {
-            Ok(block) => return Ok(block),
+            Ok(block) => {
+                let relocs = read_dynamic_relocs(&tool, bin);
+                return Ok(annotate_got_relocs(&block, &relocs));
+            }
             Err(e) => last_err = e,
         }
     }

@@ -85,6 +85,83 @@ pub struct DiscoveredSymbol {
     pub kind: DiscoveredSymbolKind,
 }
 
+/// Parse `llvm-objdump -R` or GNU `objdump -R` dynamic relocation records into `offset -> symbol`.
+pub fn parse_dynamic_relocs(raw: &str) -> BTreeMap<u64, String> {
+    let mut relocs = BTreeMap::new();
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(off_raw) = parts.next() else { continue };
+        let Some(_reloc_type) = parts.next() else { continue };
+        let Some(sym_raw) = parts.next() else { continue };
+        let off_hex = off_raw
+            .strip_prefix("0x")
+            .or_else(|| off_raw.strip_prefix("0X"))
+            .unwrap_or(off_raw);
+        if off_hex.is_empty() || !off_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(offset) = u64::from_str_radix(off_hex, 16) else { continue };
+        if sym_raw.starts_with("*ABS*") {
+            continue;
+        }
+        let sym = sym_raw
+            .trim_start_matches('*')
+            .split('@')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !sym.is_empty() {
+            relocs.insert(offset, sym.to_string());
+        }
+    }
+    relocs
+}
+
+/// Read ELF dynamic relocations via `<tool> -R <bin>`, returning empty on unsupported formats.
+pub fn read_dynamic_relocs(tool: &str, bin: &Path) -> BTreeMap<u64, String> {
+    let Ok(out) = Command::new(tool).args(["-R"]).arg(bin).output() else {
+        return BTreeMap::new();
+    };
+    if !out.status.success() {
+        return BTreeMap::new();
+    }
+    parse_dynamic_relocs(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Rewrite `# 0x<hex> ...` comments matching dynamic relocation offsets to `# 0x<hex> <{sym}>`.
+pub fn annotate_got_relocs(disasm: &str, relocs: &BTreeMap<u64, String>) -> String {
+    if relocs.is_empty() {
+        return disasm.to_string();
+    }
+    let mut out = String::with_capacity(disasm.len());
+    for line in disasm.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        };
+        if let Some(hash_pos) = body.rfind("# ") {
+            let after = body[hash_pos + 2..].trim_start();
+            let tok = after.split_whitespace().next().unwrap_or("");
+            let hex = tok
+                .strip_prefix("0x")
+                .or_else(|| tok.strip_prefix("0X"))
+                .unwrap_or(tok);
+            if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Ok(addr) = u64::from_str_radix(hex, 16) {
+                    if let Some(sym) = relocs.get(&addr) {
+                        out.push_str(&body[..hash_pos]);
+                        out.push_str(&format!("# 0x{addr:x} <{sym}>"));
+                        out.push_str(nl);
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// Disassemble `bin` with demangling enabled (trying `--demangle`, `-C`, then `-d`).
 pub fn disassemble_binary_demangled(bin: &Path) -> Result<String, String> {
     let tool = find_objdump().ok_or_else(|| {
@@ -113,7 +190,8 @@ pub fn disassemble_binary_demangled(bin: &Path) -> Result<String, String> {
             last_err = format!("{tool} {:?} produced empty disassembly", flags);
             continue;
         }
-        return Ok(stdout);
+        let relocs = read_dynamic_relocs(&tool, bin);
+        return Ok(annotate_got_relocs(&stdout, &relocs));
     }
     Err(format!(
         "failed to disassemble {}: {last_err}",
