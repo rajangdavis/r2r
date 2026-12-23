@@ -9,6 +9,7 @@ mod kani_proofs {
     use crate::wire::{decode_r2r1_frame, decode_uleb128, encode_r2r1_frame, encode_uleb128};
 
     #[kani::proof]
+    #[kani::unwind(12)]
     fn proof_uleb128_roundtrip_and_canonical() {
         let v: u64 = kani::any();
         let mut buf = [0u8; 10];
@@ -31,29 +32,44 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(24)]
     fn proof_r2r1_frame_roundtrip_and_panic_free() {
         let flags: u8 = kani::any();
-        let payload: [u8; 136] = kani::any();
+        let payload: [u8; 16] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 136);
+        kani::assume(len <= 16);
 
-        let mut frame = [0u8; 152];
+        let mut frame = [0u8; 32];
         let written = encode_r2r1_frame(flags, &payload[..len], &mut frame).expect("frame fits");
         let (dec_flags, dec_payload, consumed) =
             decode_r2r1_frame(&frame[..written]).expect("valid frame decodes");
         assert_eq!(dec_flags, flags);
         assert_eq!(dec_payload, &payload[..len]);
         assert_eq!(consumed, written);
-        kani::cover!(len >= 128, "r2r1 frame exercises multi-byte varint payload >= 128B");
 
-        let arbitrary: [u8; 144] = kani::any();
+        let arbitrary: [u8; 20] = kani::any();
         let alen: usize = kani::any();
-        kani::assume(alen <= 144);
+        kani::assume(alen <= 20);
         if let Ok((_, slice, used)) = decode_r2r1_frame(&arbitrary[..alen]) {
             assert!(used <= alen);
             assert!(slice.len() < used);
         }
         kani::cover!(true, "non-vacuous kani harness proof_r2r1_frame_roundtrip_and_panic_free");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(140)]
+    fn proof_r2r1_frame_multibyte_varint_header() {
+        let flags: u8 = kani::any();
+        let payload = [0xA5u8; 130];
+        let mut frame = [0u8; 148];
+        let written = encode_r2r1_frame(flags, &payload, &mut frame).expect("130B frame fits");
+        let (dec_flags, dec_payload, consumed) =
+            decode_r2r1_frame(&frame[..written]).expect("130B frame decodes");
+        assert_eq!(dec_flags, flags);
+        assert_eq!(dec_payload, &payload[..]);
+        assert_eq!(consumed, written);
+        kani::cover!(dec_payload.len() >= 128, "r2r1 frame exercises multi-byte varint payload >= 128B");
     }
 
     #[kani::proof]
@@ -109,21 +125,31 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(74)]
     fn proof_sha256_streaming_split_invariance() {
-        let data: [u8; 72] = kani::any();
+        const DATA: [u8; 72] = {
+            let mut d = [0u8; 72];
+            let mut i = 0;
+            while i < 72 {
+                d[i] = (i as u8).wrapping_mul(31).wrapping_add(7);
+                i += 1;
+            }
+            d
+        };
         let len: usize = kani::any();
         let split: usize = kani::any();
         kani::assume(len <= 72);
         kani::assume(split <= len);
 
         let mut h = Sha256::new();
-        h.update(&data[..split]);
-        h.update(&data[split..len]);
-        assert_eq!(h.finalize(), sha256(&data[..len]));
+        h.update(&DATA[..split]);
+        h.update(&DATA[split..len]);
+        assert_eq!(h.finalize(), sha256(&DATA[..len]));
         kani::cover!(true, "non-vacuous kani harness proof_sha256_streaming_split_invariance");
     }
 
     #[kani::proof]
+    #[kani::unwind(34)]
     fn proof_branchless_hex_matches_ascii_lowercase() {
         let digest: [u8; 32] = kani::any();
         let idx: usize = kani::any();

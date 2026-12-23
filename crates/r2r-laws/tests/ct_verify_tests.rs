@@ -1,7 +1,7 @@
 use r2r_laws::ct_verify::{
     annotate_got_relocs, emit_binsec_target_a_ini, emit_binsec_target_b_ini,
-    emit_valgrind_client_request_rs, parse_dynamic_relocs,
-    env_flag_enabled,
+    emit_valgrind_client_request_rs, parse_disasm_symbol_addrs, parse_dynamic_relocs,
+    parse_relative_relocs, env_flag_enabled,
     extract_symbol_block, mutate_inject_ct_early_return, mutate_strip_zeroize_wipe,
     verify_anti_dse_zeroize, verify_branchless_ct, Arch, CtBranchPolicy,
 };
@@ -618,4 +618,75 @@ fn elf_got_reloc_annotation_resolves_memset_for_anti_dse_and_rejects_bad_fill_or
     let annotated_write = annotate_got_relocs(raw_scrub, &write_relocs);
     assert!(annotated_write.contains("# 0x4aff0 <write>"));
     assert!(verify_anti_dse_zeroize(&annotated_write, "scrub_bytes", Arch::X86_64).is_err());
+}
+
+#[test]
+fn elf_relative_got_relocs_resolve_internal_ct_callees_and_reject_non_allowlisted() {
+    let reloc_ok = concat!(
+        "DYNAMIC RELOCATION RECORDS\n",
+        "OFFSET           TYPE                     VALUE\n",
+        "000000000007b520 R_X86_64_RELATIVE        *ABS*+0x12340\n",
+    );
+    let raw_disasm = concat!(
+        "0000000000012340 <subtle::black_box>:\n",
+        "   12340: c3                    retq\n",
+        "0000000000012380 <libc_memcmp>:\n",
+        "   12380: c3                    retq\n",
+        "00000000000311d0 <ct3_target_b::auth_crypto::ct_eq>:\n",
+        "   311d0: 4c 8b 25 49 a3 04 00  movq    0x4a349(%rip), %r12 # 0x7b520 <write+0x7b520>\n",
+        "   311e3: 41 ff d4              callq   *%r12\n",
+        "   311e6: c3                    retq\n",
+    );
+
+    let err_raw = verify_branchless_ct(
+        raw_disasm,
+        "ct3_target_b::auth_crypto::ct_eq",
+        Arch::X86_64,
+        loop_policy(),
+    )
+    .unwrap_err();
+    assert!(
+        err_raw.contains("indirect control flow") && err_raw.contains("callq *%r12"),
+        "err_raw={err_raw}"
+    );
+
+    let rel_ok = parse_relative_relocs(reloc_ok);
+    assert_eq!(rel_ok.get(&0x7b520).copied(), Some(0x12340));
+    let sym_addrs = parse_disasm_symbol_addrs(raw_disasm);
+    assert_eq!(sym_addrs.get(&0x12340).map(String::as_str), Some("subtle::black_box"));
+    assert_eq!(sym_addrs.get(&0x12380).map(String::as_str), Some("libc_memcmp"));
+
+    let mut resolved_ok = parse_dynamic_relocs(reloc_ok);
+    for (got_addr, target_addr) in &rel_ok {
+        if let Some(sym) = sym_addrs.get(target_addr) {
+            resolved_ok.insert(*got_addr, sym.clone());
+        }
+    }
+    let annotated_ok = annotate_got_relocs(raw_disasm, &resolved_ok);
+    assert!(annotated_ok.contains("# 0x7b520 <subtle::black_box>"), "annotated_ok={annotated_ok}");
+    assert!(verify_branchless_ct(
+        &annotated_ok,
+        "ct3_target_b::auth_crypto::ct_eq",
+        Arch::X86_64,
+        loop_policy(),
+    )
+    .is_ok());
+
+    let reloc_bad = "000000000007b520 R_X86_64_RELATIVE *ABS*+0x12380\n";
+    let rel_bad = parse_relative_relocs(reloc_bad);
+    let mut resolved_bad = parse_dynamic_relocs(reloc_bad);
+    for (got_addr, target_addr) in &rel_bad {
+        if let Some(sym) = sym_addrs.get(target_addr) {
+            resolved_bad.insert(*got_addr, sym.clone());
+        }
+    }
+    let annotated_bad = annotate_got_relocs(raw_disasm, &resolved_bad);
+    assert!(annotated_bad.contains("# 0x7b520 <libc_memcmp>"), "annotated_bad={annotated_bad}");
+    assert!(verify_branchless_ct(
+        &annotated_bad,
+        "ct3_target_b::auth_crypto::ct_eq",
+        Arch::X86_64,
+        loop_policy(),
+    )
+    .is_err());
 }

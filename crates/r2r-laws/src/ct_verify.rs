@@ -116,7 +116,7 @@ pub fn disassemble_symbol(bin: &Path, symbol: &str) -> Result<String, String> {
         }
         match extract_symbol_block(&String::from_utf8_lossy(&out.stdout), symbol) {
             Ok(block) => {
-                let relocs = read_dynamic_relocs(&tool, bin);
+                let relocs = resolve_all_got_relocs(&tool, bin, None);
                 return Ok(annotate_got_relocs(&block, &relocs));
             }
             Err(e) => last_err = e,
@@ -257,7 +257,7 @@ pub fn verify_branchless_ct(
             rip_got_regs.retain(|r| r != &clob);
         }
         if is_indirect_control_flow(insn, arch, &rip_got_regs) {
-            return Err(format!("CT violation in `{symbol}`: indirect control flow `{} {}` at 0x{:x}", insn.mnemonic, insn.operands, insn.pc));
+            return Err(format!("CT violation in `{symbol}`: indirect control flow `{} {}` at 0x{:x} [{}]", insn.mnemonic, insn.operands, insn.pc, format_insn_preview(&insns)));
         }
         if is_loop_or_jcxz(&insn.mnemonic, arch) {
             return Err(format!("CT violation in `{symbol}`: variable-time loop/cxz branch `{}` at 0x{:x}", insn.mnemonic, insn.pc));
@@ -271,7 +271,7 @@ pub fn verify_branchless_ct(
         if is_call_mnemonic(&insn.mnemonic, arch) {
             let is_got_barrier = is_rip_got_call(insn, arch, &rip_got_regs) && is_got_barrier_label(&insn.operands);
             if !is_got_barrier && !is_allowlisted_ct_callee(&insn.operands) {
-                return Err(format!("CT violation in `{symbol}`: non-allowlisted call `{} {}` at 0x{:x}", insn.mnemonic, insn.operands, insn.pc));
+                return Err(format!("CT violation in `{symbol}`: non-allowlisted call `{} {}` at 0x{:x} [{}]", insn.mnemonic, insn.operands, insn.pc, format_insn_preview(&insns)));
             }
             if arch == Arch::X86_64 {
                 rip_got_regs.retain(|r| matches!(r.as_str(), "bx" | "bp" | "sp" | "r12" | "r13" | "r14" | "r15"));
@@ -467,11 +467,27 @@ pub(super) fn is_intra_function_jump(insn: &Insn, symbol: &str, min_pc: u64, max
     parse_branch_target(&insn.operands).is_some_and(|t| t >= min_pc && t <= max_pc)
 }
 
+fn format_insn_preview(insns: &[Insn]) -> String {
+    let preview: Vec<String> = insns
+        .iter()
+        .take(32)
+        .map(|i| {
+            if i.operands.is_empty() {
+                i.mnemonic.clone()
+            } else {
+                format!("{} {}", i.mnemonic, i.operands)
+            }
+        })
+        .collect();
+    preview.join("; ")
+}
+
 fn is_allowlisted_ct_callee(operands: &str) -> bool {
     let low = operands.to_ascii_lowercase();
     [
         "ct_eq", "ct_ne", "constanttimeeq", "subtle", "zeroize", "explicit_bzero",
-        "scrub_bytes", "scrub_u32s", "compiler_fence", "black_box", "hex_nibble_ct",
+        "scrub_bytes", "scrub_u32s", "compiler_fence", "black_box", "read_volatile",
+        "volatile_load", "core::ptr::read_volatile", "hex_nibble_ct",
         "format_hex32", "hex_decode_fixed", "core::panicking", "panic_bounds_check",
         "slice_index_len_fail", "rust_begin_unwind", "__stack_chk_fail",
     ]

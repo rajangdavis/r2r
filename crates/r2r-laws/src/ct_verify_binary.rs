@@ -117,6 +117,163 @@ pub fn parse_dynamic_relocs(raw: &str) -> BTreeMap<u64, String> {
     relocs
 }
 
+/// Parse ELF `RELATIVE` dynamic relocations (`*ABS*+0x<target>`) into `got_offset -> target_addr`.
+pub fn parse_relative_relocs(raw: &str) -> BTreeMap<u64, u64> {
+    let mut relocs = BTreeMap::new();
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(off_raw) = parts.next() else { continue };
+        let Some(reloc_type) = parts.next() else { continue };
+        let Some(sym_raw) = parts.next() else { continue };
+        if !reloc_type.ends_with("RELATIVE") {
+            continue;
+        }
+        let Some(target_raw) = sym_raw.strip_prefix("*ABS*+") else {
+            continue;
+        };
+        let off_hex = off_raw
+            .strip_prefix("0x")
+            .or_else(|| off_raw.strip_prefix("0X"))
+            .unwrap_or(off_raw);
+        let target_hex = target_raw
+            .strip_prefix("0x")
+            .or_else(|| target_raw.strip_prefix("0X"))
+            .unwrap_or(target_raw);
+        if off_hex.is_empty()
+            || target_hex.is_empty()
+            || !off_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || !target_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        if let (Ok(offset), Ok(target)) = (
+            u64::from_str_radix(off_hex, 16),
+            u64::from_str_radix(target_hex, 16),
+        ) {
+            relocs.insert(offset, target);
+        }
+    }
+    relocs
+}
+
+/// Extract `<addr> <sym>:` header addresses from disassembly into `addr -> sym`.
+pub fn parse_disasm_symbol_addrs(disasm: &str) -> BTreeMap<u64, String> {
+    let mut syms = BTreeMap::new();
+    for line in disasm.lines() {
+        let Some(sym) = parse_symbol_header(line) else { continue };
+        let trimmed = line.trim();
+        let Some(lt) = trimmed.find('<') else { continue };
+        let addr_raw = trimmed[..lt].trim();
+        let hex = addr_raw
+            .strip_prefix("0x")
+            .or_else(|| addr_raw.strip_prefix("0X"))
+            .unwrap_or(addr_raw);
+        if let Ok(addr) = u64::from_str_radix(hex, 16) {
+            syms.insert(addr, sym.to_string());
+        }
+    }
+    syms
+}
+
+fn parse_symtab_addrs(raw: &str) -> BTreeMap<u64, String> {
+    let mut syms = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(first_ws) = trimmed.find(char::is_whitespace) else { continue };
+        let addr_raw = &trimmed[..first_ws];
+        let addr_hex = addr_raw
+            .strip_prefix("0x")
+            .or_else(|| addr_raw.strip_prefix("0X"))
+            .unwrap_or(addr_raw);
+        if addr_hex.is_empty() || !addr_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(addr) = u64::from_str_radix(addr_hex, 16) else { continue };
+        if addr == 0 {
+            continue;
+        }
+        let rest = trimmed[first_ws..].trim_start();
+        if rest.contains("*UND*") || rest.contains("*ABS*") {
+            continue;
+        }
+        let mut after_size: Option<&str> = None;
+        let mut scan = rest;
+        while !scan.is_empty() {
+            let tok_end = scan.find(char::is_whitespace).unwrap_or(scan.len());
+            let tok = &scan[..tok_end];
+            let tail = scan[tok_end..].trim_start();
+            if tok.len() >= 4 && tok.bytes().all(|b| b.is_ascii_hexdigit()) && !tail.is_empty() {
+                after_size = Some(tail);
+                break;
+            }
+            scan = tail;
+        }
+        let Some(mut sym) = after_size else { continue };
+        for vis in [".hidden", ".protected", ".internal"] {
+            if let Some(s) = sym.strip_prefix(vis) {
+                if s.starts_with(char::is_whitespace) {
+                    sym = s.trim_start();
+                }
+            }
+        }
+        let sym = sym.trim();
+        if sym.is_empty() || sym.starts_with('$') || sym.starts_with('.') {
+            continue;
+        }
+        let is_func = rest.split_whitespace().any(|t| t == "F");
+        if is_func || !syms.contains_key(&addr) {
+            syms.insert(addr, sym.to_string());
+        }
+    }
+    syms
+}
+
+fn read_symtab_addrs(tool: &str, bin: &Path) -> BTreeMap<u64, String> {
+    let attempts: [&[&str]; 3] = [&["-t", "--demangle"], &["-t", "-C"], &["-t"]];
+    for flags in attempts {
+        let Ok(out) = Command::new(tool).args(flags).arg(bin).output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let parsed = parse_symtab_addrs(&String::from_utf8_lossy(&out.stdout));
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    BTreeMap::new()
+}
+
+/// Read ELF dynamic and PIE relative GOT relocations, resolving `*ABS*+0xADDR` via `full_disasm` or `<tool> -t`.
+pub fn resolve_all_got_relocs(
+    tool: &str,
+    bin: &Path,
+    full_disasm: Option<&str>,
+) -> BTreeMap<u64, String> {
+    let Ok(out) = Command::new(tool).args(["-R"]).arg(bin).output() else {
+        return BTreeMap::new();
+    };
+    if !out.status.success() {
+        return BTreeMap::new();
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut relocs = parse_dynamic_relocs(&raw);
+    let rel_targets = parse_relative_relocs(&raw);
+    if !rel_targets.is_empty() {
+        let addr_to_sym = match full_disasm {
+            Some(disasm) => parse_disasm_symbol_addrs(disasm),
+            None => read_symtab_addrs(tool, bin),
+        };
+        for (got_addr, target_addr) in rel_targets {
+            if let Some(sym) = addr_to_sym.get(&target_addr) {
+                relocs.insert(got_addr, sym.clone());
+            }
+        }
+    }
+    relocs
+}
+
 /// Read ELF dynamic relocations via `<tool> -R <bin>`, returning empty on unsupported formats.
 pub fn read_dynamic_relocs(tool: &str, bin: &Path) -> BTreeMap<u64, String> {
     let Ok(out) = Command::new(tool).args(["-R"]).arg(bin).output() else {
@@ -190,7 +347,7 @@ pub fn disassemble_binary_demangled(bin: &Path) -> Result<String, String> {
             last_err = format!("{tool} {:?} produced empty disassembly", flags);
             continue;
         }
-        let relocs = read_dynamic_relocs(&tool, bin);
+        let relocs = resolve_all_got_relocs(&tool, bin, Some(&stdout));
         return Ok(annotate_got_relocs(&stdout, &relocs));
     }
     Err(format!(

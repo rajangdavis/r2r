@@ -337,6 +337,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(16)]
     fn kani_semantic_token_delta_roundtrip_two_tokens() {
         let l1: u32 = kani::any();
         let s1: u32 = kani::any();
@@ -360,6 +361,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(16)]
     fn kani_utf16_width_bounds() {
         let c0_choice: u8 = kani::any();
         let c1_choice: u8 = kani::any();
