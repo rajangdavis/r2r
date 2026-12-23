@@ -19,6 +19,7 @@ pub enum CableOut {
 pub struct CableConn {
     pub id: u64,
     pub user: CableUser,
+    pub identity: CableIdentity,
     pub tx: tokio::sync::mpsc::Sender<CableOut>,
 }
 
@@ -198,6 +199,12 @@ pub fn broadcast_turbo(
     broadcast(stream, msg_json);
 }
 
+/// Return `true` when at least one active connection is subscribed to any stream.
+pub fn cable_any_subscribers() -> bool {
+    let guard = hub().lock().unwrap_or_else(|e| e.into_inner());
+    guard.streams.values().any(|v| !v.is_empty())
+}
+
 /// Return `true` when at least one active connection is subscribed to `stream`.
 pub fn cable_subscribers(stream: &str) -> bool {
     let guard = hub().lock().unwrap_or_else(|e| e.into_inner());
@@ -313,6 +320,7 @@ async fn send_unauthorized_and_close(mut socket: axum::extract::ws::WebSocket) {
 async fn run_cable_session(
     socket: axum::extract::ws::WebSocket,
     user: CableUser,
+    identity: CableIdentity,
     db: CableDb,
 ) {
     use axum::extract::ws::Message;
@@ -329,7 +337,7 @@ async fn run_cable_session(
 
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<CableOut>(256);
     let conn_id = hub_register_conn(user.key.clone(), out_tx.clone());
-    let conn = CableConn { id: conn_id, user, tx: out_tx };
+    let conn = CableConn { id: conn_id, user, identity, tx: out_tx };
     let mut subs: std::collections::BTreeMap<String, CableSub> = std::collections::BTreeMap::new();
     let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(3));
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

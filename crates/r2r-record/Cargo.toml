@@ -1,0 +1,16 @@
+[package]
+name = "r2r-record"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+autotests = false
+
+[dependencies]
+r2r-core = { path = "../r2r-core" }
+ruby-prism.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

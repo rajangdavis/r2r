@@ -323,3 +323,65 @@ fn inspect_manifest_text_and_json() {
     assert_eq!(prof_doc["manifest_version"], 1);
     assert!(prof_doc["profile"].is_object(), "expected profile object");
 }
+
+#[test]
+fn env_fips_strict_enforces_policy_and_doctor_fails_closed_on_bad_provenance() {
+    let dir = temp_dir("env-fips-doctor-fail");
+    let bad_crate = dir.join("bad_env_fips.rbst");
+    fs::write(
+        &bad_crate,
+        r#"cli "bad_env_fips", version: "0.1.0" do
+  rust_crate "md5", "0.7"
+  command :ping do
+    run do
+      "pong"
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+    let (code, _out, err) = run_r2r(
+        &["check", bad_crate.to_str().unwrap()],
+        &[("R2R_NO_RUBY_FALLBACK", "1"), ("R2R_FIPS", "strict")],
+        &[],
+    );
+    assert_ne!(code, 0, "R2R_FIPS=strict must enforce E-FIPS-CRATE without --fips");
+    assert!(err.contains("E-FIPS-CRATE"), "stderr={err}");
+
+    // Bad local r2r-manifest.json in cwd makes r2r doctor fail closed (exit non-zero)
+    fs::write(
+        dir.join("r2r-manifest.json"),
+        r#"{
+  "manifest_version": 1,
+  "r2r_version": "0.2.0",
+  "compiler": "r2r-zero-dsl",
+  "domain": "core",
+  "root_keyword": "core",
+  "unit_name": "bad_prov",
+  "unit_version": "0.1.0",
+  "source": "bad_prov.rbst",
+  "schema_fp": "r2r1:0000",
+  "policy": { "pure_dsl": true, "fips_strict": false, "pqc_strict": false, "forbid_vacuous_laws": true },
+  "invariants_passed": [],
+  "laws_witness": { "total_laws": 0, "property_laws": 0, "total_cases": 0, "non_vacuous": false },
+  "crates": [],
+  "lockfile_present": false,
+  "lockfile_audit": null,
+  "artifacts": []
+}"#,
+    )
+    .unwrap();
+    let out = Command::new(r2r_bin())
+        .args(["doctor", "--format", "json"])
+        .current_dir(&dir)
+        .env("R2R_NO_RUBY_FALLBACK", "1")
+        .output()
+        .expect("run doctor");
+    assert!(!out.status.success(), "doctor must exit non-zero on failing provenance");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let js = stderr.find('{').unwrap_or_else(|| panic!("expected doctor JSON on stderr: {stderr}"));
+    let doc: serde_json::Value = serde_json::from_str(&stderr[js..]).expect("valid doctor JSON");
+    assert_eq!(doc["ok"], false, "doc={doc}");
+    assert_eq!(doc["provenance"]["passed"], false, "doc={doc}");
+}

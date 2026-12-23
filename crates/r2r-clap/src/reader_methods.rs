@@ -12,8 +12,8 @@ use r2r_core::body::infer::{
     LoweredMethodsOutput, SharedBodyEnv,
 };
 use r2r_core::body::struct_methods::{MethodCompileCtx, MethodKind};
-use r2r_core::diagnostic::CompileError;
-use r2r_core::prism_util::ParsedFile;
+use r2r_core::diagnostic::{CompileError, Diagnostic};
+use r2r_core::prism_util::{as_string, loc_byte_range, DslCall, ParsedFile};
 use r2r_core::type_defs::{LoweredMethod, ModuleSpec, StructImplSpec};
 use r2r_core::types::Type;
 use r2r_core::{ExternSig, HelperSig};
@@ -33,6 +33,7 @@ pub(crate) struct MethodsWiring {
     pub modules: Vec<ModuleSpec>,
     pub struct_impls: Vec<StructImplSpec>,
     pub ctx: MethodCompileCtx,
+    pub uses_http_client: bool,
 }
 
 /// Build typed probe bodies from pending helpers, commands, and laws.
@@ -133,6 +134,7 @@ impl<'a> Reader<'a> {
                 modules: Vec::new(),
                 struct_impls: Vec::new(),
                 ctx: MethodCompileCtx::default(),
+                uses_http_client: false,
             });
         }
         let probes = probes_from(helpers, commands, laws);
@@ -178,7 +180,7 @@ impl<'a> Reader<'a> {
         };
         let mut seeds: Vec<InferredCallSite> = Vec::new();
         {
-            let ext = ClapBodyExt::new(sql, false);
+            let ext = ClapBodyExt::new(sql, false, true);
             let env = SharedBodyEnv::new(
                 structs,
                 &tagged,
@@ -204,21 +206,22 @@ impl<'a> Reader<'a> {
         }
         let lower = |sigs: &BTreeMap<String, HelperSig>,
                      seeds: &[InferredCallSite]|
-         -> Result<LoweredMethodsOutput, CompileError> {
-            let ext = ClapBodyExt::new(sql, false);
+         -> Result<(LoweredMethodsOutput, bool), CompileError> {
+            let ext = ClapBodyExt::new(sql, false, true);
             let env = SharedBodyEnv::new(structs, &tagged, &newtypes, sigs, externs, embedded, &ext);
-            lower_modules_and_methods(
+            let lowered = lower_modules_and_methods(
                 &env,
                 &units,
                 &lang2.parsed_modules,
                 &lang2.struct_methods,
                 seeds,
-            )
+            )?;
+            Ok((lowered, ext.uses_http_client()))
         };
-        let mut out = lower(&*helper_sigs, &seeds)?;
+        let (mut out, mut uses_http_client) = lower(&*helper_sigs, &seeds)?;
         let mut ctx = ctx_from(&out, &known_structs, &known_modules);
         {
-            let ext = ClapBodyExt::new(sql, false);
+            let ext = ClapBodyExt::new(sql, false, true);
             let env = SharedBodyEnv::new(
                 structs,
                 &tagged,
@@ -244,7 +247,7 @@ impl<'a> Reader<'a> {
             }
             if !more.is_empty() {
                 seeds.extend(more);
-                out = lower(&*helper_sigs, &seeds)?;
+                (out, uses_http_client) = lower(&*helper_sigs, &seeds)?;
                 ctx = ctx_from(&out, &known_structs, &known_modules);
             }
         }
@@ -255,7 +258,7 @@ impl<'a> Reader<'a> {
             if !changed {
                 break;
             }
-            out = lower(&*helper_sigs, &seeds)?;
+            (out, uses_http_client) = lower(&*helper_sigs, &seeds)?;
             ctx = ctx_from(&out, &known_structs, &known_modules);
         }
         for spec in out.struct_impls.iter_mut() {
@@ -272,6 +275,7 @@ impl<'a> Reader<'a> {
             modules: out.modules,
             struct_impls: out.struct_impls,
             ctx,
+            uses_http_client,
         })
     }
 
@@ -295,7 +299,7 @@ impl<'a> Reader<'a> {
             };
             let pf = &parsed_units[p.unit_idx];
             let ur = Reader { path: pf.path.as_str(), source: pf.source, index: &pf.index };
-            let body = ur.lower_body_block(
+            let (body, _) = ur.lower_body_block(
                 p.block,
                 p.params.clone(),
                 p.returns.clone(),
@@ -319,4 +323,107 @@ impl<'a> Reader<'a> {
         }
         Ok(changed)
     }
+}
+
+fn plain_str(node: &ruby_prism::Node<'_>) -> Option<String> {
+    if let Some(s) = as_string(node) {
+        return Some(s);
+    }
+    let interp = node.as_interpolated_string_node()?;
+    let mut out = String::new();
+    for part in interp.parts().iter() {
+        out.push_str(&as_string(&part)?);
+    }
+    Some(out)
+}
+
+/// Validate a CLI command name or alias against `[a-z0-9][a-z0-9:_-]*`.
+pub(crate) fn is_valid_cli_command_token(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b':' || b == b'_' || b == b'-')
+}
+
+/// Parse and validate optional `as:` and `aliases:` keywords on `command`.
+pub(crate) fn parse_command_cli_names(
+    path: &str,
+    source: &str,
+    call: &DslCall<'_>,
+    internal_name: &str,
+    existing: &[PendingCommand<'_>],
+) -> Result<(Option<String>, Vec<String>), CompileError> {
+    let bad = |loc: &ruby_prism::Location<'_>, code: &str, msg: String| {
+        let (s, e) = loc_byte_range(source, loc);
+        Diagnostic::bad(path, source, s, e, code, msg, None, std::iter::empty::<&str>())
+    };
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    for c in existing {
+        if let Some(ref cn) = c.cli_name {
+            used.insert(cn.clone());
+        } else {
+            used.insert(c.name.clone());
+            let kebab = c.name.replace('_', "-");
+            if kebab != c.name {
+                used.insert(kebab);
+            }
+        }
+        for al in &c.aliases {
+            used.insert(al.clone());
+        }
+    }
+
+    let cli_name = match call.kw_get("as") {
+        Some(node) => {
+            let Some(val) = plain_str(node) else {
+                return Err(bad(&node.location(), "E-READER", "expected a plain string literal for `as:`".to_string()));
+            };
+            if !is_valid_cli_command_token(&val) {
+                return Err(bad(&node.location(), "E-READER", format!("invalid command `as:` `{val}`: must match `[a-z0-9][a-z0-9:_-]*`")));
+            }
+            if used.contains(&val) {
+                return Err(bad(&node.location(), "E-CLI-DUPLICATE-COMMAND", format!("duplicate command `{val}`")));
+            }
+            Some(val)
+        }
+        None => None,
+    };
+
+    if let Some(ref cn) = cli_name {
+        used.insert(cn.clone());
+    } else {
+        if used.contains(internal_name) {
+            return Err(bad(&call.loc, "E-CLI-DUPLICATE-COMMAND", format!("duplicate command `{internal_name}`")));
+        }
+        used.insert(internal_name.to_string());
+        let kebab = internal_name.replace('_', "-");
+        if kebab != internal_name {
+            if used.contains(&kebab) {
+                return Err(bad(&call.loc, "E-CLI-DUPLICATE-COMMAND", format!("duplicate command `{kebab}`")));
+            }
+            used.insert(kebab);
+        }
+    }
+
+    let mut aliases = Vec::new();
+    if let Some(node) = call.kw_get("aliases") {
+        let Some(arr) = node.as_array_node() else {
+            return Err(bad(&node.location(), "E-READER", "`aliases:` must be an array of strings".to_string()));
+        };
+        for el in arr.elements().iter() {
+            let Some(val) = plain_str(&el) else {
+                return Err(bad(&el.location(), "E-READER", "`aliases:` entries must be plain string literals".to_string()));
+            };
+            if !is_valid_cli_command_token(&val) {
+                return Err(bad(&el.location(), "E-READER", format!("invalid command alias `{val}`: must match `[a-z0-9][a-z0-9:_-]*`")));
+            }
+            if !used.insert(val.clone()) {
+                return Err(bad(&el.location(), "E-CLI-DUPLICATE-COMMAND", format!("duplicate command or alias `{val}`")));
+            }
+            aliases.push(val);
+        }
+    }
+    Ok((cli_name, aliases))
 }

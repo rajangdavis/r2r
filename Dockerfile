@@ -14,7 +14,7 @@ RUN cargo auditable build --release --locked -p r2r-cli --bin r2r
 FROM rust:1.100.0-bookworm AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/rajangdavis/r2r" \
-      org.opencontainers.image.licenses="AGPL-3.0-only" \
+      org.opencontainers.image.licenses="LicenseRef-MITNCO-1.0" \
       org.opencontainers.image.title="r2r" \
       org.opencontainers.image.description="r2r Ruby* (.rbst) to Rust compiler toolchain"
 

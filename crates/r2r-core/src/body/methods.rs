@@ -20,6 +20,9 @@ const NUM_METHODS: &[&str] = &[
 ];
 
 const BOOL_METHODS: &[&str] = &["to_s"];
+const DURATION_METHODS: &[&str] = &[
+    "in_seconds", "to_i", "in_milliseconds", "in_minutes", "in_hours", "in_days", "zero?", "to_s",
+];
 
 const RUBY_STRIP_PRED: &str =
     "|c: char| matches!(c, '\\u{0}' | '\\t' | '\\n' | '\\u{b}' | '\\u{c}' | '\\r' | ' ')";
@@ -80,8 +83,13 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             Type::Opt(inner) => self.lower_opt_method(call, name, recv, *inner, pos_args, env),
             Type::Result(ok, err) => self.lower_result_method(call, name, recv, *ok, *err, pos_args, env),
             Type::Newtype { name: nt, inner } => self.lower_newtype_method(call, name, recv, nt, inner, pos_args),
+            Type::Secret(_) => self.lower_secret_method(call, name, recv, pos_args),
             Type::Opaque(ref n) if n == "R2rProcOutput" => self.lower_proc_output_method(call, name, recv, pos_args),
             Type::Opaque(ref n) if n == "R2rJson" => self.lower_json_value_method(call, name, recv, pos_args, env),
+            Type::Opaque(ref n) if n == "R2rJsonSlots" => self.lower_json_slots_method(call, name, recv, pos_args, env),
+            Type::Opaque(ref n) if n == crate::duration::DURATION_TYPE => {
+                self.lower_duration_method(call, name, recv, pos_args)
+            }
             other => Err(self.bad(
                 &loc,
                 format!("method `{name}` is not supported on type `{}`", other.rust_type()),
@@ -411,6 +419,42 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         } else {
             recv.ty.clone()
         };
+        if let Some(unit) = crate::duration::DurationUnit::from_method_name(name) {
+            self.require_arity(&loc, name, args, 0)?;
+            if recv_ty == Type::f64() {
+                return Err(self.bad(
+                    &loc,
+                    format!("duration unit `.{name}` requires an integer receiver"),
+                ));
+            }
+            let dur_ty = Type::Opaque(crate::duration::DURATION_TYPE.to_string());
+            if is_int_lit {
+                if let Some(v) = recv.int_lit {
+                    if v < 0 {
+                        return Err(self.bad(
+                            &loc,
+                            format!("duration literal `.{name}` must not be negative"),
+                        ));
+                    }
+                    let amount = i64::try_from(v).map_err(|_| {
+                        self.bad(&loc, format!("duration literal `.{name}` overflows supported range"))
+                    })?;
+                    let millis = amount.checked_mul(unit.millis_multiplier()).ok_or_else(|| {
+                        self.bad(&loc, format!("duration literal `.{name}` overflows supported range"))
+                    })?;
+                    let lit = crate::duration::DurationLiteral { amount, unit, millis };
+                    return Ok(LoweredExpr::new(lit.rust_duration_expr(), dur_ty, true));
+                }
+            }
+            let r = recv.wrap();
+            let code = match unit.secs_multiplier() {
+                None => format!("std::time::Duration::from_millis({r}.max(0) as u64)"),
+                Some(mult) => format!(
+                    "std::time::Duration::from_secs(({r}.max(0) as u64).saturating_mul({mult}_u64))"
+                ),
+            };
+            return Ok(LoweredExpr::new(code, dur_ty, true));
+        }
         if let Some(res) = self.lower_num_nicety(call, name, &recv, &recv_ty, is_int_lit, args, env)? {
             return Ok(res);
         }
@@ -518,7 +562,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 &loc,
                 format!("unknown method `{name}` on `{}`", recv_ty.rust_type()),
                 name,
-                NUM_METHODS.iter().copied(),
+                NUM_METHODS.iter().chain(crate::duration::DURATION_UNIT_METHODS.iter()).copied(),
             )),
         }
     }
@@ -546,6 +590,58 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 format!("unknown method `{name}` on `bool`"),
                 name,
                 BOOL_METHODS.iter().copied(),
+            )),
+        }
+    }
+
+    fn lower_duration_method(
+        &self,
+        call: &ruby_prism::CallNode<'a>,
+        name: &str,
+        recv: LoweredExpr,
+        args: &[ruby_prism::Node<'a>],
+    ) -> Result<LoweredExpr, CompileError> {
+        let loc = call.location();
+        self.require_no_block(call, name)?;
+        let r = recv.wrap();
+        match name {
+            "in_seconds" | "to_i" => {
+                self.require_arity(&loc, name, args, 0)?;
+                Ok(LoweredExpr::new(format!("({r}.as_secs() as i64)"), Type::i64(), true))
+            }
+            "in_milliseconds" => {
+                self.require_arity(&loc, name, args, 0)?;
+                Ok(LoweredExpr::new(format!("({r}.as_millis() as i64)"), Type::i64(), true))
+            }
+            "in_minutes" => {
+                self.require_arity(&loc, name, args, 0)?;
+                Ok(LoweredExpr::new(format!("(({r}.as_secs() / 60) as i64)"), Type::i64(), true))
+            }
+            "in_hours" => {
+                self.require_arity(&loc, name, args, 0)?;
+                Ok(LoweredExpr::new(format!("(({r}.as_secs() / 3_600) as i64)"), Type::i64(), true))
+            }
+            "in_days" => {
+                self.require_arity(&loc, name, args, 0)?;
+                Ok(LoweredExpr::new(format!("(({r}.as_secs() / 86_400) as i64)"), Type::i64(), true))
+            }
+            "zero?" => {
+                self.require_arity(&loc, name, args, 0)?;
+                Ok(LoweredExpr::new(format!("{r}.is_zero()"), Type::bool(), true))
+            }
+            "to_s" => {
+                self.require_arity(&loc, name, args, 0)?;
+                Ok(LoweredExpr::new(
+                    format!("format!(\"{{}}s\", {r}.as_secs())"),
+                    Type::string(),
+                    true,
+                ))
+            }
+            _ => Err(self.bad_suggest(
+                &loc,
+                format!("unknown method `{name}` on `Duration`"),
+                name,
+                DURATION_METHODS.iter().copied(),
             )),
         }
     }

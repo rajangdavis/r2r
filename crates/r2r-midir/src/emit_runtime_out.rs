@@ -2,6 +2,90 @@
 /// appended to the emitted `src/runtime.rs`.
 pub const RUNTIME_OUT_BODY: &str = r#"
 static SESSION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LAST_PACE: OnceLock<Mutex<HashMap<String, (std::time::Instant, Duration)>>> =
+    OnceLock::new();
+static RESOLVED_NAMES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static TX_QUEUE: OnceLock<Mutex<Option<std::sync::mpsc::Sender<TxCmd>>>> = OnceLock::new();
+
+enum TxCmd {
+    Send { query: String, bytes: Vec<u8> },
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+fn last_pace() -> &'static Mutex<HashMap<String, (std::time::Instant, Duration)>> {
+    LAST_PACE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn resolved_names() -> &'static Mutex<HashMap<String, String>> {
+    RESOLVED_NAMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Return `true` if `port_name` looks like a Bluetooth / BLE MIDI port.
+pub fn is_bluetooth_port(port_name: &str) -> bool {
+    let low = port_name.to_ascii_lowercase();
+    low.contains("bluetooth")
+        || low
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "ble")
+}
+
+/// Compute inter-frame pacing delay in ms for `port_name` and `byte_len`.
+pub fn frame_pace_ms(port_name: &str, byte_len: usize) -> u64 {
+    if byte_len == 0 {
+        return 0;
+    }
+    let bt = is_bluetooth_port(port_name);
+    if byte_len <= 3 {
+        if bt { 15 } else { 6 }
+    } else if bt {
+        (byte_len as u64).max(35)
+    } else {
+        (byte_len as u64 / 2).max(20)
+    }
+}
+
+fn enqueue_quiet(query: &str, bytes: Vec<u8>) {
+    let slot = TX_QUEUE.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel::<TxCmd>();
+        thread::spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    TxCmd::Send { query, bytes } => {
+                        if let Err(e) = send_bytes(&query, &bytes) {
+                            eprintln!("midi: {e}");
+                        }
+                    }
+                    TxCmd::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+        });
+        *guard = Some(tx);
+    }
+    if let Some(tx) = guard.as_ref() {
+        let _ = tx.send(TxCmd::Send {
+            query: query.to_string(),
+            bytes,
+        });
+    }
+}
+
+/// Wait for any queued asynchronous `send_*_quiet` messages to finish sending.
+pub fn flush_quiet() {
+    let Some(slot) = TX_QUEUE.get() else {
+        return;
+    };
+    let tx = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if let Some(tx) = tx {
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        if tx.send(TxCmd::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+}
 
 fn open_output_query(query: &str) -> Result<(String, MidiOutputConnection), String> {
     if query.trim().is_empty() {
@@ -95,7 +179,18 @@ pub fn connect(query: &str) -> bool {
         return true;
     }
     match open_output_query(query) {
-        Ok((_resolved, conn)) => {
+        Ok((resolved, conn)) => {
+            let bt = is_bluetooth_port(&resolved);
+            resolved_names()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(query.to_string(), resolved);
+            if bt {
+                last_pace().lock().unwrap_or_else(|p| p.into_inner()).insert(
+                    query.to_string(),
+                    (std::time::Instant::now(), Duration::from_millis(30)),
+                );
+            }
             map.insert(query.to_string(), conn);
             true
         }
@@ -103,30 +198,85 @@ pub fn connect(query: &str) -> bool {
     }
 }
 
-/// Drop all cached MIDI output connections so subsequent connects/sends reopen fresh ports.
+/// Flush queued quiet sends and drop cached MIDI output connections + pacing state.
 pub fn reset() {
+    flush_quiet();
     out_cache().lock().unwrap_or_else(|p| p.into_inner()).clear();
+    last_pace().lock().unwrap_or_else(|p| p.into_inner()).clear();
+    resolved_names().lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
-/// Send raw bytes to a cached MIDI output port, evicting the cached handle on send error.
+/// Send raw bytes to a cached MIDI output port with BLE settle & per-port pacing.
 pub fn send_bytes(query: &str, bytes: &[u8]) -> Result<usize, String> {
     if query.trim().is_empty() {
         return Err("port name cannot be empty".to_string());
     }
-    let mut map = out_cache().lock().unwrap_or_else(|p| p.into_inner());
-    if !map.contains_key(query) {
-        let (_resolved, conn) = open_output_query(query)?;
-        map.insert(query.to_string(), conn);
+    let mut just_opened_bt = false;
+    {
+        let mut map = out_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if !map.contains_key(query) {
+            let (resolved, conn) = open_output_query(query)?;
+            just_opened_bt = is_bluetooth_port(&resolved);
+            resolved_names()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(query.to_string(), resolved);
+            map.insert(query.to_string(), conn);
+        }
     }
-    let res = map
-        .get_mut(query)
-        .unwrap()
-        .send(bytes)
-        .map_err(|e| format!("send to {query:?} failed: {e}"));
-    if res.is_err() {
-        map.remove(query);
+    let mut settle = if just_opened_bt { Duration::from_millis(30) } else { Duration::ZERO };
+    if let Some(&(at, win)) = last_pace().lock().unwrap_or_else(|p| p.into_inner()).get(query) {
+        if let Some(rem) = win.checked_sub(at.elapsed()) {
+            if rem > settle {
+                settle = rem;
+            }
+        }
     }
-    res?;
+    if !settle.is_zero() {
+        thread::sleep(settle);
+    }
+    let res = {
+        let mut map = out_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if !map.contains_key(query) {
+            let (resolved, conn) = open_output_query(query)?;
+            resolved_names()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(query.to_string(), resolved);
+            map.insert(query.to_string(), conn);
+        }
+        let res = map
+            .get_mut(query)
+            .unwrap()
+            .send(bytes)
+            .map_err(|e| format!("send to {query:?} failed: {e}"));
+        if res.is_err() {
+            map.remove(query);
+        }
+        res
+    };
+    if let Err(e) = res {
+        resolved_names()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(query);
+        last_pace()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(query);
+        return Err(e);
+    }
+    let pace_name = resolved_names()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(query)
+        .cloned()
+        .unwrap_or_else(|| query.to_string());
+    let pace = Duration::from_millis(frame_pace_ms(&pace_name, bytes.len()));
+    last_pace()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(query.to_string(), (std::time::Instant::now(), pace));
     Ok(bytes.len())
 }
 
@@ -201,33 +351,29 @@ pub fn send_cc_quiet(query: &str, channel: i64, cc: i64, value: i64) {
     if query.trim().is_empty() || !(1..=16).contains(&channel) {
         return;
     }
-    let msg = [
+    let msg = vec![
         0xB0 | (((channel - 1) & 0x0F) as u8),
         (cc & 0x7F) as u8,
         (value & 0x7F) as u8,
     ];
-    if let Err(e) = send_bytes(query, &msg) {
-        eprintln!("midi: {e}");
-    }
+    enqueue_quiet(query, msg);
 }
 
-/// Send a Program Change message for UI bindings: silent no-op if `query` is empty or
-/// `channel` is outside `1..=16`; logs transport errors to stderr.
+/// Queue a Program Change message on the paced TX worker: silent no-op if `query` is
+/// empty or `channel` is outside `1..=16`; logs transport errors to stderr.
 pub fn send_pc_quiet(query: &str, channel: i64, program: i64) {
     if query.trim().is_empty() || !(1..=16).contains(&channel) {
         return;
     }
-    let msg = [
+    let msg = vec![
         0xC0 | (((channel - 1) & 0x0F) as u8),
         (program & 0x7F) as u8,
     ];
-    if let Err(e) = send_bytes(query, &msg) {
-        eprintln!("midi: {e}");
-    }
+    enqueue_quiet(query, msg);
 }
 
-/// Decode and send hex bytes for UI bindings: silent no-op if `query` is empty;
-/// logs hex or transport errors to stderr.
+/// Decode and queue hex bytes on the paced TX worker: silent no-op if `query` is
+/// empty; logs hex or transport errors to stderr.
 pub fn send_hex_quiet(query: &str, hex: &str) {
     if query.trim().is_empty() {
         return;
@@ -240,9 +386,7 @@ pub fn send_hex_quiet(query: &str, hex: &str) {
             return;
         }
     };
-    if let Err(e) = send_bytes(query, &bytes) {
-        eprintln!("midi: {e}");
-    }
+    enqueue_quiet(query, bytes);
 }
 
 /// Send newline-separated hex frames to `query` on a fresh connection, serializing
@@ -263,14 +407,26 @@ pub fn send_session(query: &str, frames: &str, delay_ms: i64) -> String {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    flush_quiet();
     {
         let mut map = out_cache().lock().unwrap_or_else(|p| p.into_inner());
         map.remove(query);
     }
+    resolved_names()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(query);
+    last_pace()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(query);
     let (resolved, mut conn) = match open_output_query(query) {
         Ok(v) => v,
         Err(e) => return format!("error: {e}"),
     };
+    if is_bluetooth_port(&resolved) {
+        thread::sleep(Duration::from_millis(30));
+    }
     let pause = Duration::from_millis(delay_ms.clamp(0, 2000) as u64);
     let mut total_bytes = 0usize;
     for (i, frame) in list.iter().enumerate() {
@@ -345,6 +501,35 @@ mod runtime_out_tests {
         send_pc_quiet("", 1, 2);
         send_pc_quiet("port", 17, 2);
         send_hex_quiet("", "F0 F7");
+        flush_quiet();
+    }
+
+    #[test]
+    fn pacing_helpers_cover_wired_and_bluetooth_boundaries() {
+        assert!(is_bluetooth_port("WIDI Master Bluetooth"));
+        assert!(is_bluetooth_port("ble-midi"));
+        assert!(is_bluetooth_port("WIDI BLE"));
+        assert!(is_bluetooth_port("BLE_MIDI"));
+        assert!(!is_bluetooth_port("Ableton Live"));
+        assert!(!is_bluetooth_port("USB Cable"));
+        assert!(!is_bluetooth_port("Alpha Synth"));
+        assert!(!is_bluetooth_port(""));
+
+        let cases = [
+            (0, 0, 0),
+            (1, 6, 15),
+            (2, 6, 15),
+            (3, 6, 15),
+            (4, 20, 35),
+            (16, 20, 35),
+            (39, 20, 39),
+            (100, 50, 100),
+        ];
+        for (len, wired, bt) in cases {
+            assert_eq!(frame_pace_ms("Alpha Synth", len), wired, "wired len={len}");
+            assert_eq!(frame_pace_ms("WIDI Bluetooth", len), bt, "bt len={len}");
+        }
+        flush_quiet();
     }
 }
 "#;

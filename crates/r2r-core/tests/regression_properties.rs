@@ -75,6 +75,8 @@ const NON_PURE_EFFECTS: &[Effect] = &[
     Effect::Elicit,
     Effect::Crypto,
     Effect::Proc,
+    Effect::Secret,
+    Effect::ConstantTime,
 ];
 
 fn fresh_temp_dir(label: &str) -> PathBuf {
@@ -1044,6 +1046,7 @@ fn prop_build_manifest_determinism_and_bit_flip_tamper() {
             forbid_impure_laws: true,
             fips_strict: rng.next_bool(),
             pqc_strict: rng.next_bool(),
+            release: false,
         };
 
         let unit = CompiledUnit {

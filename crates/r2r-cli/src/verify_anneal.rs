@@ -1,10 +1,11 @@
-use crate::runtime::read_source_file;
+use r2r_core::r2r_laws::KaniRunStatus;
 use r2r_core::{
-    AnnealBundle, AnnealLedger, AnnealProfile, AnnealRunResult, AnnealRunStatus, BuildManifest,
-    DomainRegistry, KaniLedger, PccLedger, ReflectionTable, Tier0Ledger,
+    AnnealBundle, AnnealLedger, AnnealRunResult, BuildManifest, KaniLedger, PccLedger,
+    ReflectionTable, Tier0Ledger,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub(super) struct AnnealOutcome {
     pub(super) profile: &'static str,
@@ -33,58 +34,6 @@ pub(super) enum AnnealProfileChoice {
     Auto,
 }
 
-fn anneal_profile_label(profile: AnnealProfile) -> &'static str {
-    match profile {
-        AnnealProfile::V1Scalar => "profile_v1_scalar",
-        AnnealProfile::V2Memory => "profile_v2_memory",
-    }
-}
-
-fn resolve_anneal_source(
-    target: &str,
-    manifest: &BuildManifest,
-    out_dir: Option<&Path>,
-) -> Result<String, String> {
-    if Path::new(target).extension().and_then(|s| s.to_str()) == Some("rbst") {
-        return Ok(target.to_string());
-    }
-    let candidate = Path::new(&manifest.source);
-    let found = if candidate.is_file() {
-        Some(candidate.to_path_buf())
-    } else {
-        out_dir
-            .map(|d| d.join(&manifest.source))
-            .filter(|p| p.is_file())
-    };
-    found
-        .map(|p| p.to_string_lossy().into_owned())
-        .ok_or_else(|| {
-            format!(
-                "--anneal requires a .rbst source file or an emitted directory whose manifest source resolves (source '{}' not found)",
-                manifest.source
-            )
-        })
-}
-
-fn resolve_anneal_work_dir(out_dir: Option<&Path>) -> Result<AnnealWorkDir, String> {
-    if let Some(dir) = out_dir {
-        let wd = dir.join("anneal");
-        let _ = fs::remove_dir_all(&wd);
-        fs::create_dir_all(&wd)
-            .map_err(|e| format!("failed to create anneal bundle dir '{}': {e}", wd.display()))?;
-        return Ok(AnnealWorkDir(wd, false));
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let wd = std::env::temp_dir().join(format!("r2r_anneal_cli_{}_{nanos}", std::process::id()));
-    let _ = fs::remove_dir_all(&wd);
-    fs::create_dir_all(&wd)
-        .map_err(|e| format!("failed to create anneal temp dir '{}': {e}", wd.display()))?;
-    Ok(AnnealWorkDir(wd, true))
-}
-
 pub(super) fn parse_anneal_profile(raw: &str) -> Result<AnnealProfileChoice, String> {
     match raw {
         "" | "v1" => Ok(AnnealProfileChoice::V1),
@@ -97,172 +46,314 @@ pub(super) fn parse_anneal_profile(raw: &str) -> Result<AnnealProfileChoice, Str
 }
 
 pub(super) fn resolve_anneal_result(
-    target: &str,
-    manifest: &BuildManifest,
-    out_dir: Option<&Path>,
-    strict: bool,
-    profile_choice: AnnealProfileChoice,
+    _target: &str,
+    _manifest: &BuildManifest,
+    _out_dir: Option<&Path>,
+    _strict: bool,
+    _profile_choice: AnnealProfileChoice,
 ) -> Result<AnnealOutcome, String> {
-    let src_path = resolve_anneal_source(target, manifest, out_dir)?;
-    let src = read_source_file(&src_path)?;
-    let root = DomainRegistry::detect_root(&src).map_err(|e| e.to_string())?;
-    let bundle = match root.as_deref() {
-        Some("dsp") => {
-            if profile_choice == AnnealProfileChoice::V2 {
-                return Err(
-                    "--anneal-profile v2 is not supported for dsp domain yet; use v1 or auto"
-                        .to_string(),
+    Err("--anneal synthetic rfl/concrete-vector emitters were removed in Wave 2A-0 (anti-theater); universal emitted-crate Lean 4 extraction is planned for CT-5b".to_string())
+}
+fn kani_command(subargs: &[&str]) -> Option<Command> {
+    if std::env::var("R2R_SIMULATE_NO_KANI").ok().as_deref() == Some("1") {
+        return None;
+    }
+    if let Ok(bin) = std::env::var("R2R_KANI_BIN") {
+        let trimmed = bin.trim();
+        if !trimmed.is_empty() {
+            let mut cmd = Command::new(trimmed);
+            if Path::new(trimmed).file_name().and_then(|s| s.to_str()) == Some("cargo") {
+                cmd.arg("kani");
+            }
+            cmd.args(subargs);
+            return Some(cmd);
+        }
+    }
+    let mut cmd = Command::new("cargo");
+    cmd.arg("kani").args(subargs);
+    Some(cmd)
+}
+
+fn probe_kani_version() -> Option<String> {
+    let out = kani_command(&["--version"])?.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let base = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if base.is_empty() {
+        return None;
+    }
+    if let Ok(bin) = std::env::var("R2R_KANI_BIN") {
+        let trimmed = bin.trim();
+        if !trimmed.is_empty() {
+            return Some(format!("{base} [bin={trimmed}]"));
+        }
+    }
+    Some(base)
+}
+
+pub(super) fn probe_kani_available() -> bool {
+    probe_kani_version().is_some()
+}
+
+fn create_kani_temp_crate(kani_src: &str) -> Result<AnnealWorkDir, String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let wd = std::env::temp_dir().join(format!("r2r_kani_cli_{}_{nanos}", std::process::id()));
+    let _ = fs::remove_dir_all(&wd);
+    let src_dir = wd.join("src");
+    fs::create_dir_all(&src_dir)
+        .map_err(|e| format!("failed to create kani temp dir '{}': {e}", wd.display()))?;
+    let guard = AnnealWorkDir(wd, true);
+    fs::write(
+        guard.0.join("Cargo.toml"),
+        r#"[package]
+name = "r2r_kani_verify"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+"#,
+    )
+    .map_err(|e| format!("failed to write kani Cargo.toml: {e}"))?;
+    fs::write(src_dir.join("lib.rs"), kani_src)
+        .map_err(|e| format!("failed to write kani src/lib.rs: {e}"))?;
+    Ok(guard)
+}
+
+fn run_single_kani_cmd(work_dir: &Path, subargs: &[&str]) -> (KaniRunStatus, String) {
+    let Some(mut cmd) = kani_command(subargs) else {
+        return (
+            KaniRunStatus::ToolchainMissing,
+            "--kani --strict FAILED (fail-closed): cargo-kani is not installed".to_string(),
+        );
+    };
+    match cmd.current_dir(work_dir).output() {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            match parse_kani_output_vacuity(&stdout, &stderr) {
+                Ok(()) => (KaniRunStatus::Proved, "proved".to_string()),
+                Err(reason) => (
+                    KaniRunStatus::Failed,
+                    format!("--kani --strict FAILED (fail-closed): {reason}"),
+                ),
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let detail = stderr.trim();
+            let detail = if detail.is_empty() { stdout.trim() } else { detail };
+            (
+                KaniRunStatus::Failed,
+                format!("--kani --strict FAILED (fail-closed): cargo-kani exited {}: {}", out.status, detail),
+            )
+        }
+        Err(e) => (
+            KaniRunStatus::Failed,
+            format!("--kani --strict FAILED (fail-closed): failed to execute cargo-kani: {e}"),
+        ),
+    }
+}
+
+pub(super) fn read_emitted_crate_kani_src(dir: &Path) -> Result<Option<String>, String> {
+    if !dir.join("Cargo.toml").is_file() {
+        return Ok(None);
+    }
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let root_kani = dir.join("kani_proofs.rs");
+    if root_kani.is_file() {
+        files.push(("kani_proofs.rs".to_string(), root_kani));
+    }
+    if dir.join("src").is_dir() {
+        collect_rs_files(dir, &dir.join("src"), &mut files);
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.dedup_by(|a, b| a.0 == b.0);
+    let mut matched = Vec::new();
+    for (_rel, path) in files {
+        let s = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+        if !r2r_core::r2r_laws::extract_kani_harness_names(&s).is_empty() {
+            matched.push(s);
+        }
+    }
+    Ok((!matched.is_empty()).then(|| matched.join("\n")))
+}
+
+fn crate_has_kani_harnesses(dir: &Path) -> bool {
+    read_emitted_crate_kani_src(dir)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn collect_rs_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else { return; };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_rs_files(root, &p, out);
+        } else if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("rs") {
+            if let Ok(rel) = p.strip_prefix(root) {
+                out.push((rel.to_string_lossy().replace('\\', "/"), p));
+            }
+        }
+    }
+}
+
+fn compute_emitted_crate_sha256(dir: &Path) -> String {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let toml = dir.join("Cargo.toml");
+    if toml.is_file() { files.push(("Cargo.toml".to_string(), toml)); }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                if let Some(n) = p.file_name().and_then(|s| s.to_str()) { files.push((n.to_string(), p)); }
+            }
+        }
+    }
+    if dir.join("src").is_dir() { collect_rs_files(dir, &dir.join("src"), &mut files); }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.dedup_by(|a, b| a.0 == b.0);
+    let mut buf = Vec::new();
+    for (rel, path) in files {
+        let bytes = fs::read(&path).unwrap_or_default();
+        buf.extend_from_slice(rel.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(bytes.len().to_string().as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&bytes);
+        buf.push(b'\n');
+    }
+    r2r_core::r2r_laws::sha256_hex(&buf)
+}
+
+pub(super) fn execute_kani_harness(
+    kani_src: &str,
+    harness_count: usize,
+    out_dir: Option<&Path>,
+    cache_root: &Path,
+    no_cache: bool,
+) -> (KaniRunStatus, String) {
+    if harness_count == 0 {
+        return (
+            KaniRunStatus::Empty,
+            "[kani] status=empty; 0 #[kani::proof] harnesses emitted".to_string(),
+        );
+    }
+    let Some(kani_ver) = probe_kani_version() else {
+        return (
+            KaniRunStatus::ToolchainMissing,
+            "--kani --strict FAILED (fail-closed): cargo-kani is not installed".to_string(),
+        );
+    };
+    let existing_crate = out_dir.filter(|d| crate_has_kani_harnesses(d));
+    let harness_names = r2r_core::r2r_laws::extract_kani_harness_names(kani_src);
+    let src_sha = existing_crate
+        .map(compute_emitted_crate_sha256)
+        .unwrap_or_else(|| r2r_core::r2r_laws::sha256_hex(kani_src.as_bytes()));
+    let mut cached_hits = 0usize;
+    let mut uncached: Vec<(String, String)> = Vec::new();
+    for name in &harness_names {
+        let key = crate::proof_cache::kani_harness_cache_key(&src_sha, name, &kani_ver);
+        if !no_cache
+            && crate::proof_cache::load_kani_cache_entry(cache_root, &key, &src_sha, name, &kani_ver).is_some()
+        {
+            cached_hits += 1;
+        } else {
+            uncached.push((name.clone(), key));
+        }
+    }
+    if uncached.is_empty() && !harness_names.is_empty() {
+        return (
+            KaniRunStatus::Proved,
+            format!("[kani] status=proved; cargo-kani proved {harness_count} harness(es) ({cached_hits} cached)"),
+        );
+    }
+    let _temp_guard: Option<AnnealWorkDir>;
+    let work_dir = if let Some(d) = existing_crate {
+        _temp_guard = None;
+        d.to_path_buf()
+    } else {
+        let dir = match create_kani_temp_crate(kani_src) {
+            Ok(dir) => dir,
+            Err(e) => return (KaniRunStatus::Failed, e),
+        };
+        let p = dir.0.clone();
+        _temp_guard = Some(dir);
+        p
+    };
+    if harness_names.len() <= 1 {
+        let (status, msg) = run_single_kani_cmd(&work_dir, &[]);
+        if status != KaniRunStatus::Proved {
+            return (status, msg);
+        }
+        let note = format!("[kani] status=proved; cargo-kani proved {harness_count} harness(es)");
+        if !no_cache {
+            for (name, key) in &uncached {
+                crate::proof_cache::store_kani_cache_entry(
+                    cache_root, key, &src_sha, name, &kani_ver, KaniRunStatus::Proved, &note,
                 );
             }
-            let ir = r2r_dsp::compile(&src_path, &src)
-                .map_err(|e| format!("--anneal failed to compile dsp unit '{src_path}': {e}"))?;
-            r2r_dsp::anneal::emit_dsp_anneal_bundle(&ir)
         }
-        Some("core") => {
-            let ir = r2r_zero_dsl::compile(&src_path, &src)
-                .map_err(|e| format!("--anneal failed to compile core unit '{src_path}': {e}"))?;
-            match profile_choice {
-                AnnealProfileChoice::V1 => r2r_zero_dsl::anneal::emit_zero_anneal_bundle(&ir),
-                AnnealProfileChoice::V2 => {
-                    if !r2r_zero_dsl::anneal::has_v2_memory_constructs(&ir) {
-                        return Err(
-                            "--anneal-profile v2 requires a core unit declaring frame or fixed-array/bytes state fields"
-                                .to_string(),
+        return (KaniRunStatus::Proved, note);
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(uncached.len())
+        .max(1);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let failure: std::sync::Mutex<Option<(KaniRunStatus, String)>> = std::sync::Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if failure.lock().is_ok_and(|g| g.is_some()) {
+                    break;
+                }
+                let pos = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if pos >= uncached.len() {
+                    break;
+                }
+                let (ref name, ref key) = uncached[pos];
+                let (status, msg) = run_single_kani_cmd(&work_dir, &["--harness", name]);
+                if status == KaniRunStatus::Proved {
+                    if !no_cache {
+                        let note = format!("[kani] status=proved; harness={name}");
+                        crate::proof_cache::store_kani_cache_entry(
+                            cache_root, key, &src_sha, name, &kani_ver, KaniRunStatus::Proved, &note,
                         );
                     }
-                    r2r_zero_dsl::anneal::emit_zero_anneal_v2_bundle(&ir)
-                }
-                AnnealProfileChoice::Auto => {
-                    if r2r_zero_dsl::anneal::has_v2_memory_constructs(&ir) {
-                        r2r_zero_dsl::anneal::emit_zero_anneal_v2_bundle(&ir)
-                    } else {
-                        r2r_zero_dsl::anneal::emit_zero_anneal_bundle(&ir)
+                } else if let Ok(mut guard) = failure.lock() {
+                    if guard.is_none() {
+                        *guard = Some((status, msg));
                     }
                 }
-            }
+            });
         }
-        Some("slm") => {
-            if profile_choice == AnnealProfileChoice::V2 {
-                return Err(
-                    "--anneal-profile v2 is not supported for slm domain yet; use v1 or auto"
-                        .to_string(),
-                );
-            }
-            let ir = r2r_slm::compile(&src_path, &src)
-                .map_err(|e| format!("--anneal failed to compile slm unit '{src_path}': {e}"))?;
-            r2r_slm::anneal::emit_slm_anneal_bundle(&ir)
-        }
-        Some("laws") => {
-            let ir = r2r_core::laws_domain::compile(&src_path, &src)
-                .map_err(|e| format!("--anneal failed to compile laws unit '{src_path}': {e}"))?;
-            match profile_choice {
-                AnnealProfileChoice::V1 => {
-                    r2r_core::laws_domain::emit_laws_anneal_bundle(&ir, AnnealProfile::V1Scalar)
-                        .map_err(|e| format!("--anneal {e}"))?
-                }
-                AnnealProfileChoice::V2 => {
-                    r2r_core::laws_domain::emit_laws_anneal_bundle(&ir, AnnealProfile::V2Memory)
-                        .map_err(|e| format!("--anneal {e}"))?
-                }
-                AnnealProfileChoice::Auto => {
-                    let prof = if r2r_core::laws_domain::has_v2_memory_constructs(&ir) {
-                        AnnealProfile::V2Memory
-                    } else {
-                        AnnealProfile::V1Scalar
-                    };
-                    r2r_core::laws_domain::emit_laws_anneal_bundle(&ir, prof)
-                        .map_err(|e| format!("--anneal {e}"))?
-                }
-            }
-        }
-        _ => {
-            let detected = root.as_deref().unwrap_or("unknown");
-            return Err(format!(
-                "--anneal targets supported domains (dsp, core, slm, laws); detected unsupported domain '{detected}' in '{src_path}'"
-            ));
-        }
-    };
-    r2r_core::anneal_emit::preflight_bundle(&bundle)
-        .map_err(|errs| format!("--anneal preflight failed (fail-closed): {}", errs.join("; ")))?;
-    let work = resolve_anneal_work_dir(out_dir)?;
-    let run = r2r_core::anneal_emit::verify_bundle_with_cargo_anneal(&bundle, &work.0);
-    let profile = anneal_profile_label(bundle.profile);
-    let profile_name = match bundle.profile {
-        AnnealProfile::V1Scalar => "Profile v1",
-        AnnealProfile::V2Memory => "Profile v2",
-    };
-    let roots = bundle.roots.clone();
-    let receipt = run.receipt.clone();
-    let (status, note) = match run.status {
-        AnnealRunStatus::Failed => {
-            return Err(format!(
-                "--anneal cargo-anneal verification FAILED (fail-closed): {}",
-                run.detail
-            ));
-        }
-        AnnealRunStatus::Verified => {
-            let tool = run.tool_version.as_deref().unwrap_or("unknown");
-            let mut msg = format!(
-                "[anneal] cargo-anneal verified {profile_name} bundle for '{}' (roots: {}; tool: {tool}; receipt schema v3)",
-                bundle.unit_name,
-                roots.join(", ")
-            );
-            if let Some(rcpt) = &receipt {
-                if !rcpt.assumptions.is_empty() {
-                    msg.push_str(&format!("; assumptions: {}", rcpt.assumptions.join("; ")));
-                }
-            }
-            ("verified", msg)
-        }
-        AnnealRunStatus::ToolchainMissing => {
-            if strict {
-                return Err(format!(
-                    "--anneal --strict FAILED (fail-closed): {}",
-                    run.detail
-                ));
-            }
-            (
-                "toolchain_missing",
-                format!(
-                    "[anneal] cargo-anneal not installed; emitted preflighted {profile_name} Lean 4 bundle (roots: {}) - install cargo-anneal@0.2.0-alpha.17 and run cargo anneal setup to verify live",
-                    roots.join(", ")
-                ),
-            )
-        }
-        AnnealRunStatus::SetupRequired => {
-            if strict {
-                return Err(format!(
-                    "--anneal --strict FAILED (fail-closed): {}",
-                    run.detail
-                ));
-            }
-            (
-                "setup_required",
-                format!(
-                    "[anneal] cargo-anneal present but setup required; emitted preflighted {profile_name} Lean 4 bundle (roots: {}) - run cargo anneal setup to verify live",
-                    roots.join(", ")
-                ),
-            )
-        }
-    };
-    Ok(AnnealOutcome {
-        profile,
-        status,
-        roots,
-        note,
-        receipt,
-        bundle,
-        run,
-    })
+    });
+    if let Ok(Some(err)) = failure.into_inner() {
+        return err;
+    }
+    (
+        KaniRunStatus::Proved,
+        format!(
+            "[kani] status=proved; cargo-kani proved {harness_count} harness(es) ({cached_hits} cached, {} executed)",
+            uncached.len()
+        ),
+    )
 }
 
 pub(super) fn build_pcc_ledger(
     reflection: Option<&ReflectionTable>,
-    kani_source: Option<&str>,
+    kani_outcome: Option<(&str, KaniRunStatus)>,
     anneal: Option<&AnnealOutcome>,
 ) -> PccLedger {
-    // r2r verify reflects declared laws but does not execute Tier-0 (run `r2r law` / `--diff`);
-    // never fabricate executed case counts or invariants_passed without a real Tier-0 witness.
     let tier0 = match reflection {
         Some(r) => Tier0Ledger {
             total_laws: r.laws.len(),
@@ -279,11 +370,112 @@ pub(super) fn build_pcc_ledger(
             invariants_passed: Vec::new(),
         },
     };
-    let kani = kani_source.map(KaniLedger::from_source);
+    let kani = kani_outcome.map(|(src, status)| KaniLedger::from_run(src, status));
     let anneal = anneal.map(|a| AnnealLedger::from_bundle_and_run(&a.bundle, &a.run));
     PccLedger {
         tier0,
         kani,
         anneal,
+    }
+}
+
+pub(super) fn parse_kani_output_vacuity(stdout: &str, stderr: &str) -> Result<(), String> {
+    let combined = format!("{stdout}\n{stderr}");
+    if combined.contains("UNSATISFIABLE") {
+        return Err("cargo-kani reported UNSATISFIABLE cover property (vacuous proof)".to_string());
+    }
+    if has_zero_cover_properties(&combined) {
+        return Err("cargo-kani reported 0 cover properties satisfied (vacuous proof)".to_string());
+    }
+    if combined.contains("VERIFICATION:- FAILED") {
+        return Err("cargo-kani reported VERIFICATION:- FAILED".to_string());
+    }
+    let successful_markers = combined.matches("VERIFICATION:- SUCCESSFUL").count();
+    let summary_verified = parse_complete_verified_count(&combined);
+    let executed_ok = successful_markers > 0 || summary_verified.is_some_and(|n| n > 0);
+    if !executed_ok || summary_verified == Some(0) {
+        return Err(
+            "cargo-kani exited 0 without verifying >= 1 proof harness (0 harnesses executed)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn has_zero_cover_properties(text: &str) -> bool {
+    let needle = "0 of ";
+    let mut rest = text;
+    while let Some(idx) = rest.find(needle) {
+        let after = &rest[idx + needle.len()..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() && after[digits.len()..].starts_with(" cover propert") {
+            return true;
+        }
+        rest = &rest[idx + needle.len()..];
+    }
+    false
+}
+
+fn parse_complete_verified_count(text: &str) -> Option<usize> {
+    for line in text.lines() {
+        if let Some(idx) = line.find("Complete - ") {
+            let after = line[idx + "Complete - ".len()..].trim_start();
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() && after[digits.len()..].contains("successfully verified") {
+                if let Ok(n) = digits.parse::<usize>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{crate_has_kani_harnesses, compute_emitted_crate_sha256, parse_kani_output_vacuity};
+    use std::fs;
+
+    #[test]
+    fn kani_output_accepts_non_vacuous_verified_harness() {
+        let out = "Checking harness kani_ok...\nStatus: SATISFIED\n1 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n";
+        assert!(parse_kani_output_vacuity(out, "").is_ok());
+
+        let multi = "Complete - 2 successfully verified harnesses, 0 failures, 2 total.\n";
+        assert!(parse_kani_output_vacuity(multi, "").is_ok());
+    }
+
+    #[test]
+    fn kani_output_rejects_unsatisfiable_zero_cover_and_zero_harnesses() {
+        let unsat = "Checking harness kani_vac...\nStatus: UNSATISFIABLE\nVERIFICATION:- SUCCESSFUL\n";
+        assert!(parse_kani_output_vacuity(unsat, "").is_err());
+
+        let zero_cover = "Checking harness kani_vac...\n0 of 2 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n";
+        assert!(parse_kani_output_vacuity(zero_cover, "").is_err());
+
+        assert!(parse_kani_output_vacuity("", "").is_err());
+        assert!(parse_kani_output_vacuity("Complete - 0 successfully verified harnesses, 0 failures, 0 total.", "").is_err());
+    }
+    #[test]
+    fn external_kani_proofs_crate_discovered_and_sha_covers_all_rs_files() {
+        let td = std::env::temp_dir().join(format!("r2r_va_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(td.join("src")).unwrap();
+        fs::write(td.join("Cargo.toml"), "[package]\nname=\"x\"\nversion=\"0.1.0\"\nedition=\"2021\"\n").unwrap();
+        fs::write(td.join("src/lib.rs"), "pub fn f() -> u8 { 1 }\n").unwrap();
+        assert!(!crate_has_kani_harnesses(&td));
+        fs::write(td.join("src/kani_proofs.rs"), "#[kani::proof] fn k_ok() {}\n").unwrap();
+        assert!(super::crate_has_kani_harnesses(&td));
+        let h1 = compute_emitted_crate_sha256(&td);
+        fs::write(td.join("src/lib.rs"), "pub fn f() -> u8 { 2 }\n").unwrap();
+        let h2 = super::compute_emitted_crate_sha256(&td);
+        assert_ne!(h1, h2);
+        fs::remove_file(td.join("src/kani_proofs.rs")).unwrap();
+        fs::create_dir_all(td.join("src/nested")).unwrap();
+        fs::write(td.join("src/nested/proofs.rs"), "#[kani::proof] fn k_nested() {}\n").unwrap();
+        assert!(super::crate_has_kani_harnesses(&td));
+        let nested_src = super::read_emitted_crate_kani_src(&td).unwrap().expect("nested kani src");
+        assert!(nested_src.contains("k_nested"));
+        let _ = fs::remove_dir_all(&td);
     }
 }

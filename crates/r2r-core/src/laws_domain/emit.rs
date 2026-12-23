@@ -169,7 +169,7 @@ fn emit_c_abi_shim(out: &mut String, crate_name: &str, f: &LawsFnIr) {
 }
 
 fn needs_rebind(ty: &Type) -> bool {
-    matches!(ty, Type::Scalar(ScalarType::String) | Type::List(_) | Type::Map(_) | Type::Struct(_) | Type::Opaque(_) | Type::Result(_, _) | Type::TaggedEnum(_) | Type::Newtype { inner: ScalarType::String, .. } | Type::Enum { scalar: ScalarType::String, .. })
+    matches!(ty, Type::Scalar(ScalarType::String) | Type::List(_) | Type::Map(_) | Type::Struct(_) | Type::Opaque(_) | Type::Secret(_) | Type::Result(_, _) | Type::TaggedEnum(_) | Type::Newtype { inner: ScalarType::String, .. } | Type::Enum { scalar: ScalarType::String, .. })
         || matches!(ty, Type::Opt(inner) if needs_rebind(inner))
 }
 
@@ -178,11 +178,11 @@ fn param_rebind(name: &str, ty: &Type, needs_mut: bool) -> Option<String> {
     match ty {
         Type::Scalar(ScalarType::String) | Type::Enum { scalar: ScalarType::String, .. } => Some(format!("    let {m}{name} = {name}.to_string();")),
         Type::List(_) => Some(format!("    let {m}{name} = {name}.to_vec();")),
-        Type::Map(_) | Type::Struct(_) | Type::Opaque(_) | Type::Result(_, _) | Type::TaggedEnum(_) | Type::Newtype { inner: ScalarType::String, .. } => Some(format!("    let {m}{name} = {name}.clone();")),
+        Type::Map(_) | Type::Struct(_) | Type::Opaque(_) | Type::Secret(_) | Type::Result(_, _) | Type::TaggedEnum(_) | Type::Newtype { inner: ScalarType::String, .. } => Some(format!("    let {m}{name} = {name}.clone();")),
         Type::Opt(inner) => match inner.as_ref() {
             Type::Scalar(ScalarType::String) => Some(format!("    let {m}{name} = {name}.map(|__v| __v.to_string());")),
             Type::List(_) => Some(format!("    let {m}{name} = {name}.map(|__v| __v.to_vec());")),
-            Type::Map(_) | Type::Struct(_) | Type::Opaque(_) | Type::Result(_, _) | Type::TaggedEnum(_) | Type::Newtype { inner: ScalarType::String, .. } => Some(format!("    let {m}{name} = {name}.cloned();")),
+            Type::Map(_) | Type::Struct(_) | Type::Opaque(_) | Type::Secret(_) | Type::Result(_, _) | Type::TaggedEnum(_) | Type::Newtype { inner: ScalarType::String, .. } => Some(format!("    let {m}{name} = {name}.cloned();")),
             _ => None,
         },
         _ => None,
@@ -438,11 +438,13 @@ pub fn build_reflection(ir: &LawsUnitIr) -> ReflectionTable {
         cases: l.cases, is_property: l.is_property,
         target_effects: if l.fallible { vec![Effect::Fallible] } else { vec![Effect::Pure] },
     }).collect();
+    let c_abi_shim_count = ir.fns.iter().filter(|f| f.is_c_abi_scalar()).count();
     ReflectionTable {
         schema_version: REFLECTION_SCHEMA_VERSION, compiler: "r2r-laws".to_string(),
         domain: "laws".to_string(), root_keyword: "laws".to_string(),
         unit_name: ir.name.clone(), version: ir.version.clone(), source: ir.source_path.clone(),
-        pure_dsl: true, fips_strict: false, pqc_strict: false, rust_items_count: 0,
+        pure_dsl: c_abi_shim_count == 0, fips_strict: false, pqc_strict: false,
+        rust_items_count: c_abi_shim_count,
         types, entrypoints, helpers, externs: Vec::new(), crates: Vec::new(), laws,
         resource_budget: None, schema_fp: String::new(),
     }.with_computed_fp()

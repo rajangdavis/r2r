@@ -79,7 +79,7 @@ pub fn part_files(ir: &TuiIr) -> PartOutput {
     }
     for b in &ir.bindings {
         for c in &b.crates {
-            deps.insert(c.name.clone(), c.req.clone());
+            deps.insert(c.name.clone(), c.cargo_toml_value());
         }
     }
     if !ir.used_effects.is_empty() || !sse_client_mods(ir, true).is_empty() {
@@ -189,6 +189,7 @@ fn render_binding_literal(lit: &BindingLiteral, ty: &Ty) -> String {
             }
         }
         (BindingLiteral::Bool(b), _) => if *b { "true" } else { "false" }.to_string(),
+        (BindingLiteral::Nil, _) => "None".to_string(),
     }
 }
 

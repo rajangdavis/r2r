@@ -31,6 +31,9 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         let l = self.lower_expr(&node.left(), env, None)?;
         if let Type::Opt(inner) = l.ty.clone() {
             let r = self.lower_expr(&node.right(), env, Some(&inner))?;
+            if inner.is_secret() && r.ty == Type::bool() {
+                self.check_secret_cond(&node.left().location(), &l.ty, "||")?;
+            }
             let plain_place = !l.code.is_empty()
                 && l.code.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.');
             let field = plain_place && l.code.contains('.');
@@ -101,7 +104,9 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             return Ok(LoweredExpr::new(code, *inner, is_simple));
         }
 
+        self.check_secret_cond(&node.left().location(), &l.ty, "||")?;
         let r = self.lower_expr(&node.right(), env, expected.or(Some(&Type::bool())))?;
+        self.check_secret_cond(&node.right().location(), &r.ty, "||")?;
         if l.ty != Type::bool() {
             return Err(self.bad(
                 &node.left().location(),
@@ -177,6 +182,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         expected: Option<&Type>,
     ) -> Result<LoweredExpr, CompileError> {
         let pred = self.lower_expr(&node.predicate(), env, Some(&Type::bool()))?;
+        self.check_secret_cond(&node.predicate().location(), &pred.ty, "if")?;
         if pred.ty != Type::bool() {
             return Err(self.bad(
                 &node.predicate().location(),
@@ -243,6 +249,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         expected: Option<&Type>,
     ) -> Result<LoweredExpr, CompileError> {
         let pred = self.lower_expr(&node.predicate(), env, Some(&Type::bool()))?;
+        self.check_secret_cond(&node.predicate().location(), &pred.ty, "unless")?;
         if pred.ty != Type::bool() {
             return Err(self.bad(
                 &node.predicate().location(),

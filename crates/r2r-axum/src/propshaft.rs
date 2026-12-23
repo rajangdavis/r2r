@@ -1,7 +1,7 @@
 use crate::ir::{AxumIr, StaticAssetEntry};
+pub(crate) use crate::propshaft_emit::{emit_static_handlers, rewrite_preload_csv};
 use r2r_core::diagnostic::{CompileError, Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 const PROPSHAFT_VERSION: &[u8] = b"1.0";
@@ -83,18 +83,24 @@ pub fn sha1_hex(data: &[u8]) -> String {
 pub fn mime_for_path(path: &str) -> &'static str {
     let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
-        "css" => "text/css; charset=utf-8",
-        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
         "woff2" => "font/woff2",
         "woff" => "font/woff",
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
         "ico" => "image/x-icon",
-        "json" => "application/json",
-        "xml" => "application/xml; charset=utf-8",
-        "txt" | "rbst" => "text/plain; charset=utf-8",
-        "html" => "text/html; charset=utf-8",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "xml" => "application/xml",
+        "txt" | "rbst" | "glsl" | "wgsl" => "text/plain",
+        "html" => "text/html",
         _ => "application/octet-stream",
     }
 }
@@ -314,24 +320,36 @@ pub fn hydrate_assets(path: &str, app_root: Option<&Path>, ir: &mut AxumIr) -> R
                 } else {
                     ir.html.options.asset_digests.push((logical_rel.clone(), url_path));
                 }
+                let source_rel = format!("{dir_trim}/{logical_rel}");
                 let etag = format!("\"{}\"", &sha1_hex(&compiled)[..16]);
                 ir.emitted_binaries.insert(disk_rel.clone(), compiled);
                 ir.static_assets.push(StaticAssetEntry {
-                    mount_idx, url_rel: fingerprinted.clone(), disk_rel, content_type: mime_for_path(logical_rel).to_string(), etag,
+                    mount_idx, url_rel: fingerprinted.clone(), disk_rel, source_rel, content_type: mime_for_path(logical_rel).to_string(), etag,
                 });
             }
         } else {
             for (logical_rel, raw_bytes) in &raw_files {
                 let disk_rel = format!("{dir_trim}/{logical_rel}");
+                let source_rel = format!("{dir_trim}/{logical_rel}");
                 let etag = format!("\"{}\"", &sha1_hex(raw_bytes)[..16]);
                 ir.emitted_binaries.insert(disk_rel.clone(), raw_bytes.clone());
                 ir.static_assets.push(StaticAssetEntry {
-                    mount_idx, url_rel: logical_rel.clone(), disk_rel, content_type: mime_for_path(logical_rel).to_string(), etag,
+                    mount_idx, url_rel: logical_rel.clone(), disk_rel, source_rel, content_type: mime_for_path(logical_rel).to_string(), etag,
                 });
             }
         }
     }
 
+    for ef in &ir.embedded_files {
+        let full = root.join(validate_rel_path(path, &ef.path, "file")?);
+        if full.symlink_metadata().is_err() { continue; }
+        let canon = std::fs::canonicalize(&full).map_err(|e| static_err(path, format!("failed to resolve `file` `{}`: {e}", ef.path)))?;
+        if !canon.starts_with(&canon_root) { return Err(static_err(path, format!("`file` `{}` escapes application root via symlink", ef.path))); }
+        if canon.is_file() {
+            let bytes = std::fs::read(&canon).map_err(|e| static_err(path, format!("failed to read `file` `{}`: {e}", ef.path)))?;
+            ir.emitted_binaries.insert(ef.path.clone(), bytes);
+        }
+    }
     for sf in &ir.serve_files {
         let full = root.join(validate_rel_path(path, &sf.from, "serve_file")?);
         if full.symlink_metadata().is_err() { continue; }
@@ -349,108 +367,55 @@ pub fn hydrate_assets(path: &str, app_root: Option<&Path>, ir: &mut AxumIr) -> R
     Ok(())
 }
 
-fn rust_str_lit(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
-}
+#[cfg(test)]
+mod tests {
+    use super::{emit_static_handlers, hydrate_assets};
+    use crate::ir::StaticSpec;
 
-/// Emit `STATIC_ASSETS_{idx}` tables and ETag/304-aware `serve_static_{idx}` handlers.
-pub(crate) fn emit_static_handlers(ir: &AxumIr, out: &mut String) {
-    if ir.statics.is_empty() {
-        return;
-    }
-    out.push_str("fn static_etag_matches(headers: &axum::http::HeaderMap, etag: &str) -> bool {\n");
-    out.push_str("    let target = etag.strip_prefix(\"W/\").unwrap_or(etag);\n");
-    out.push_str("    for val in headers.get_all(axum::http::header::IF_NONE_MATCH) {\n");
-    out.push_str("        if let Ok(raw) = val.to_str() {\n");
-    out.push_str("            for part in raw.split(',') {\n");
-    out.push_str("                let tag = part.trim();\n");
-    out.push_str("                if tag == \"*\" || tag.strip_prefix(\"W/\").unwrap_or(tag) == target {\n");
-    out.push_str("                    return true;\n");
-    out.push_str("                }\n");
-    out.push_str("            }\n");
-    out.push_str("        }\n");
-    out.push_str("    }\n");
-    out.push_str("    false\n");
-    out.push_str("}\n\n");
-    for (idx, spec) in ir.statics.iter().enumerate() {
-        let _ = writeln!(out, "pub const STATIC_ASSETS_{idx}: &[(&str, &str, &str, &str)] = &[");
-        for asset in ir.static_assets.iter().filter(|a| a.mount_idx == idx) {
-            let _ = writeln!(
-                out,
-                "    ({}, {}, {}, {}),",
-                rust_str_lit(&asset.url_rel),
-                rust_str_lit(&asset.disk_rel),
-                rust_str_lit(&asset.content_type),
-                rust_str_lit(&asset.etag),
-            );
-        }
-        out.push_str("];\n\n");
-        let _ = writeln!(
-            out,
-            "pub async fn serve_static_{idx}(headers: axum::http::HeaderMap, axum::extract::Path(rest): axum::extract::Path<String>) -> axum::response::Response {{"
-        );
-        out.push_str("    let key = rest.trim_start_matches('/');\n");
-        let _ = writeln!(out, "    for &(url_rel, disk_rel, content_type, etag) in STATIC_ASSETS_{idx} {{");
-        out.push_str("        if url_rel == key {\n");
-        let max_age = spec.max_age.unwrap_or(0);
-        let cc = if max_age > 0 {
-            if spec.digest {
-                Some(format!("public, max-age={max_age}, immutable"))
-            } else {
-                Some(format!("public, max-age={max_age}"))
-            }
-        } else {
-            None
-        };
-        out.push_str("            if !std::path::Path::new(disk_rel).is_file() {\n");
-        out.push_str("                return axum::http::StatusCode::NOT_FOUND.into_response();\n");
-        out.push_str("            }\n");
-        out.push_str("            if !etag.is_empty() && static_etag_matches(&headers, etag) {\n");
-        if let Some(ref cc_val) = cc {
-            out.push_str("                return (\n");
-            out.push_str("                    axum::http::StatusCode::NOT_MODIFIED,\n");
-            out.push_str("                    [\n");
-            out.push_str("                        (axum::http::header::ETAG, etag),\n");
-            let _ = writeln!(out, "                        (axum::http::header::CACHE_CONTROL, {}),", rust_str_lit(cc_val));
-            out.push_str("                    ],\n");
-            out.push_str("                )\n");
-            out.push_str("                    .into_response();\n");
-        } else {
-            out.push_str("                return (\n");
-            out.push_str("                    axum::http::StatusCode::NOT_MODIFIED,\n");
-            out.push_str("                    [(axum::http::header::ETAG, etag)],\n");
-            out.push_str("                )\n");
-            out.push_str("                    .into_response();\n");
-        }
-        out.push_str("            }\n");
-        out.push_str("            if let Ok(bytes) = std::fs::read(disk_rel) {\n");
-        if let Some(ref cc_val) = cc {
-            out.push_str("                return (\n");
-            out.push_str("                    axum::http::StatusCode::OK,\n");
-            out.push_str("                    [\n");
-            out.push_str("                        (axum::http::header::CONTENT_TYPE, content_type),\n");
-            out.push_str("                        (axum::http::header::ETAG, etag),\n");
-            let _ = writeln!(out, "                        (axum::http::header::CACHE_CONTROL, {}),", rust_str_lit(cc_val));
-            out.push_str("                    ],\n");
-            out.push_str("                    bytes,\n");
-            out.push_str("                )\n");
-            out.push_str("                    .into_response();\n");
-        } else {
-            out.push_str("                return (\n");
-            out.push_str("                    axum::http::StatusCode::OK,\n");
-            out.push_str("                    [\n");
-            out.push_str("                        (axum::http::header::CONTENT_TYPE, content_type),\n");
-            out.push_str("                        (axum::http::header::ETAG, etag),\n");
-            out.push_str("                    ],\n");
-            out.push_str("                    bytes,\n");
-            out.push_str("                )\n");
-            out.push_str("                    .into_response();\n");
-        }
-        out.push_str("            }\n");
-        out.push_str("            return axum::http::StatusCode::NOT_FOUND.into_response();\n");
-        out.push_str("        }\n");
-        out.push_str("    }\n");
-        out.push_str("    axum::http::StatusCode::NOT_FOUND.into_response()\n");
-        out.push_str("}\n\n");
+    #[test]
+    fn hydrate_assets_populates_source_rel_and_live_emission() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("r2r-propshaft-live-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(root.join("public")).unwrap();
+        std::fs::create_dir_all(root.join("static")).unwrap();
+        std::fs::write(root.join("public/site.css"), "body { color: #111; }\n").unwrap();
+        std::fs::write(root.join("static/robots.txt"), "User-agent: *\n").unwrap();
+
+        let src = "application \"plain\", version: \"0.1.0\" do\n  set :rust, :none\n  get \"/health\" do\n    text \"ok\"\n  end\nend\n";
+        let mut ir = crate::compile("app.rbst", src).expect("spec should compile");
+        ir.statics.push(StaticSpec {
+            mount: "/assets".to_string(),
+            dir: "public".to_string(),
+            digest: true,
+            max_age: Some(3600),
+            skip_actions: Vec::new(),
+            line: 1,
+        });
+        ir.statics.push(StaticSpec {
+            mount: "/static".to_string(),
+            dir: "static".to_string(),
+            digest: false,
+            max_age: None,
+            skip_actions: Vec::new(),
+            line: 2,
+        });
+        hydrate_assets("app.rbst", Some(&root), &mut ir).expect("hydrate should succeed");
+        assert_eq!(ir.static_assets.len(), 2);
+        assert_eq!(ir.static_assets[0].source_rel, "public/site.css");
+        assert_ne!(ir.static_assets[0].disk_rel, "public/site.css");
+        assert_eq!(ir.static_assets[1].source_rel, "static/robots.txt");
+        assert_eq!(ir.static_assets[1].disk_rel, "static/robots.txt");
+
+        let mut out = String::new();
+        emit_static_handlers(&ir, &mut out);
+        assert!(out.contains("\"public/site.css\""));
+        assert!(out.contains("\"static/robots.txt\""));
+        assert!(out.contains("source_rel.strip_prefix(\"public/\")"));
+        assert!(out.contains("source_rel.strip_prefix(\"static/\")"));
+        assert!(out.contains("\"no-store\""));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

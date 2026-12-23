@@ -1,7 +1,7 @@
 //! Reader and semantic validator for `cable` WebSocket / ActionCable declarations.
 
 use crate::ir::{AxumIr, CookieFormat};
-use crate::ir_cable::{action_cable_channel_name, CableChannelSpec, CablePerformSpec, CableSpec};
+use crate::ir_cable::{action_cable_channel_name, CableChannelSpec, CableConnectSpec, CablePerformSpec, CableSpec};
 use crate::reader::decl::{bad_loc, bad_suggest};
 use r2r_core::diagnostic::{CompileError, Diagnostic, LineIndex, Span};
 use r2r_core::prism_util::{self, DslCall};
@@ -14,6 +14,66 @@ fn line_err(path: &str, line: usize, code: &str, msg: impl Into<String>) -> Comp
 
 fn err(path: &str, source: &str, loc: &ruby_prism::Location<'_>, msg: impl Into<String>) -> CompileError {
     bad_loc(path, source, loc, "E-CABLE", msg)
+}
+
+fn is_valid_snake_ident(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else { return false; };
+    first.is_ascii_lowercase() && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+struct RejectScopeFinder {
+    found: bool,
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for RejectScopeFinder {
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        if node.receiver().is_none() && node.name().as_slice() == b"reject_unauthorized_connection" {
+            self.found = true;
+            return;
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+}
+
+fn check_no_reject_in_body(path: &str, source: &str, loc: &ruby_prism::Location<'_>, body: &str) -> Result<(), CompileError> {
+    let parsed = ruby_prism::parse(body.as_bytes());
+    let mut finder = RejectScopeFinder { found: false };
+    ruby_prism::Visit::visit(&mut finder, &parsed.node());
+    if finder.found {
+        return Err(bad_loc(
+            path,
+            source,
+            loc,
+            "E-CABLE-REJECT-SCOPE",
+            "`reject_unauthorized_connection` is only valid inside `cable` `connect do ... end`, not inside a channel",
+        ));
+    }
+    Ok(())
+}
+
+struct SelfAssignChecker<'a> {
+    declared: &'a BTreeSet<String>,
+    undeclared: Option<String>,
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for SelfAssignChecker<'_> {
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        if self.undeclared.is_some() {
+            return;
+        }
+        if node.receiver().is_some_and(|recv| recv.as_self_node().is_some()) {
+            if let Ok(cname) = std::str::from_utf8(node.name().as_slice()) {
+                if let Some(attr) = cname.strip_suffix('=') {
+                    if !attr.is_empty() && attr.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !self.declared.contains(attr) {
+                        self.undeclared = Some(attr.to_string());
+                        return;
+                    }
+                }
+            }
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
 }
 
 fn req_nonempty_sym(path: &str, source: &str, node: &ruby_prism::Node<'_>, label: &str) -> Result<String, CompileError> {
@@ -104,20 +164,28 @@ fn parse_channel_call(path: &str, source: &str, call: &DslCall<'_>, index: &Line
                         return Err(err(path, source, &inner.loc, "`stream_from` is mutually exclusive with `signed_stream:` and `room_param:`"));
                     }
                     if stream_from.is_some() { return Err(err(path, source, &inner.loc, format!("duplicate `stream_from` in channel `{class_name}`"))); }
-                    stream_from = Some(parse_callback_block(path, source, &inner, "stream_from")?);
+                    let parsed_cb = parse_callback_block(path, source, &inner, "stream_from")?;
+                    check_no_reject_in_body(path, source, &inner.loc, &parsed_cb.1)?;
+                    stream_from = Some(parsed_cb);
                 }
                 "stream_for" => {
                     if room_param.is_none() { return Err(err(path, source, &inner.loc, "`stream_for` requires `room_param:` on the channel")); }
                     if stream_for.is_some() { return Err(err(path, source, &inner.loc, format!("duplicate `stream_for` in channel `{class_name}`"))); }
-                    stream_for = Some(parse_callback_block(path, source, &inner, "stream_for")?);
+                    let parsed_cb = parse_callback_block(path, source, &inner, "stream_for")?;
+                    check_no_reject_in_body(path, source, &inner.loc, &parsed_cb.1)?;
+                    stream_for = Some(parsed_cb);
                 }
                 "after_subscribe" => {
                     if after_subscribe.is_some() { return Err(err(path, source, &inner.loc, format!("duplicate `after_subscribe` in channel `{class_name}`"))); }
-                    after_subscribe = Some(parse_callback_block(path, source, &inner, "after_subscribe")?);
+                    let parsed_cb = parse_callback_block(path, source, &inner, "after_subscribe")?;
+                    check_no_reject_in_body(path, source, &inner.loc, &parsed_cb.1)?;
+                    after_subscribe = Some(parsed_cb);
                 }
                 "on_unsubscribe" => {
                     if on_unsubscribe.is_some() { return Err(err(path, source, &inner.loc, format!("duplicate `on_unsubscribe` in channel `{class_name}`"))); }
-                    on_unsubscribe = Some(parse_callback_block(path, source, &inner, "on_unsubscribe")?);
+                    let parsed_cb = parse_callback_block(path, source, &inner, "on_unsubscribe")?;
+                    check_no_reject_in_body(path, source, &inner.loc, &parsed_cb.1)?;
+                    on_unsubscribe = Some(parsed_cb);
                 }
                 "perform" => {
                     if inner.pos.len() > 1 || !inner.kw.is_empty() {
@@ -133,6 +201,7 @@ fn parse_channel_call(path: &str, source: &str, call: &DslCall<'_>, index: &Line
                     };
                     let params = extract_block_params(path, source, pblock)?;
                     let body_source = extract_block_body(source, pblock);
+                    check_no_reject_in_body(path, source, &inner.loc, &body_source)?;
                     let line = prism_util::node_span(index, source, &inner.loc).line;
                     performs.push(CablePerformSpec { action, params, body_source, line });
                 }
@@ -157,37 +226,126 @@ pub fn parse_cable_call(path: &str, source: &str, call: &DslCall<'_>, index: &Li
         return Err(err(path, source, &call.pos[0].location(), format!("cable path `{cable_path}` must start with `/` and contain no whitespace, `?`, or `#`")));
     }
     let mut authenticate_with = None;
+    let mut turbo_streams = None;
     for (k, kloc, v) in &call.kw {
         match k.as_str() {
             "authenticate_with" => authenticate_with = Some(req_nonempty_sym(path, source, v, "authenticate_with:")?),
-            other => return Err(bad_suggest(path, source, kloc, "E-CABLE", format!("unknown `cable` option `{other}:`"), other, ["authenticate_with"])),
+            "turbo_streams" => turbo_streams = Some(req_nonempty_sym(path, source, v, "turbo_streams:")?),
+            other => return Err(bad_suggest(path, source, kloc, "E-CABLE", format!("unknown `cable` option `{other}:`"), other, ["authenticate_with", "turbo_streams"])),
         }
     }
-    let Some(ref block) = call.block else {
-        return Err(err(path, source, &call.loc, "`cable` requires a `do ... end` block"));
-    };
     let mut channels = Vec::new();
     let (mut seen_classes, mut seen_names) = (BTreeSet::new(), BTreeSet::new());
-    for inner in collect_block_calls(path, source, block, index, "cable")? {
-        if inner.name != "channel" {
-            return Err(bad_suggest(path, source, &inner.loc, "E-CABLE", format!("unknown declaration `{}` inside `cable`", inner.name), &inner.name, ["channel"]));
+    if let Some(secret_sym) = turbo_streams {
+        let line = prism_util::node_span(index, source, &call.loc).line;
+        let class_name = "Turbo::StreamsChannel".to_string();
+        let channel_name = action_cable_channel_name(&class_name);
+        seen_classes.insert(class_name.clone());
+        seen_names.insert(channel_name.clone());
+        channels.push(CableChannelSpec {
+            class_name, channel_name, signed_stream: Some(secret_sym),
+            room_param: None, member_of: None, on_subscribe: None,
+            stream_from: None, stream_for: None, after_subscribe: None, on_unsubscribe: None,
+            performs: Vec::new(), line,
+        });
+    }
+    let mut identified_by = Vec::new();
+    let mut seen_idents = BTreeSet::new();
+    let mut connect: Option<CableConnectSpec> = None;
+    let mut connect_span: Option<Span> = None;
+    if let Some(ref block) = call.block {
+        for inner in collect_block_calls(path, source, block, index, "cable")? {
+            match inner.name.as_str() {
+                "identified_by" => {
+                    if inner.pos.is_empty() || !inner.kw.is_empty() || inner.block.is_some() {
+                        return Err(err(path, source, &inner.loc, "`identified_by` requires one or more identifier symbols and no block or keyword arguments"));
+                    }
+                    for arg in &inner.pos {
+                        let ident = req_nonempty_sym(path, source, arg, "identified_by")?;
+                        if !is_valid_snake_ident(&ident) {
+                            return Err(err(path, source, &arg.location(), format!("`identified_by` identifier `{ident}` must be lowercase snake_case")));
+                        }
+                        if !seen_idents.insert(ident.clone()) {
+                            return Err(bad_loc(path, source, &arg.location(), "E-CABLE-DUP-IDENT", format!("duplicate `identified_by` identifier `:{ident}`")));
+                        }
+                        identified_by.push(ident);
+                    }
+                }
+                "connect" => {
+                    if !inner.pos.is_empty() || !inner.kw.is_empty() {
+                        return Err(err(path, source, &inner.loc, "`connect` does not accept positional or keyword arguments"));
+                    }
+                    let Some(ref cblock) = inner.block else {
+                        return Err(err(path, source, &inner.loc, "`connect` requires a `do ... end` block"));
+                    };
+                    if connect.is_some() {
+                        return Err(bad_loc(path, source, &inner.loc, "E-CABLE-DUP-CONNECT", "duplicate `connect` block inside `cable`"));
+                    }
+                    let body_source = extract_block_body(source, cblock);
+                    let cspan = prism_util::node_span(index, source, &inner.loc);
+                    connect_span = Some(cspan);
+                    connect = Some(CableConnectSpec { body_source, line: cspan.line });
+                }
+                "channel" => {
+                    let ch = parse_channel_call(path, source, &inner, index)?;
+                    if !seen_classes.insert(ch.class_name.clone()) {
+                        return Err(err(path, source, &inner.loc, format!("duplicate cable channel `{}`", ch.class_name)));
+                    }
+                    if !seen_names.insert(ch.channel_name.clone()) {
+                        return Err(err(path, source, &inner.loc, format!("cable channel `{}` collides on normalized name `{}`", ch.class_name, ch.channel_name)));
+                    }
+                    channels.push(ch);
+                }
+                other => {
+                    return Err(bad_suggest(path, source, &inner.loc, "E-CABLE", format!("unknown declaration `{other}` inside `cable`"), other, ["channel", "identified_by", "connect"]));
+                }
+            }
         }
-        let ch = parse_channel_call(path, source, &inner, index)?;
-        if !seen_classes.insert(ch.class_name.clone()) {
-            return Err(err(path, source, &inner.loc, format!("duplicate cable channel `{}`", ch.class_name)));
+    }
+    if let (Some(ref c), Some(cspan)) = (&connect, connect_span) {
+        let parsed = ruby_prism::parse(c.body_source.as_bytes());
+        let mut checker = SelfAssignChecker { declared: &seen_idents, undeclared: None };
+        ruby_prism::Visit::visit(&mut checker, &parsed.node());
+        if let Some(attr) = checker.undeclared {
+            return Err(CompileError::from_diagnostic(Diagnostic::at(
+                path,
+                cspan,
+                "E-CABLE-UNDECLARED-IDENT",
+                format!("`self.{attr} = ...` inside `connect` is not declared in `identified_by`"),
+            )));
         }
-        if !seen_names.insert(ch.channel_name.clone()) {
-            return Err(err(path, source, &inner.loc, format!("cable channel `{}` collides on normalized name `{}`", ch.class_name, ch.channel_name)));
-        }
-        channels.push(ch);
     }
     let line = prism_util::node_span(index, source, &call.loc).line;
-    ir.cable = Some(CableSpec { path: cable_path, authenticate_with, channels, line });
+    ir.cable = Some(CableSpec { path: cable_path, authenticate_with, identified_by, connect, channels, line });
     Ok(())
 }
 
-/// Cross-validate `cable` settings/SQL references and Rails cookie settings after fragments load.
-pub fn validate_cable(path: &str, ir: &AxumIr) -> Result<(), CompileError> {
+/// Parse a standalone top-level `channel "Name", ... do ... end` inside `app/channels/*.rbst`.
+pub fn parse_standalone_channel_call(path: &str, source: &str, call: &DslCall<'_>, index: &LineIndex, ir: &mut AxumIr) -> Result<(), CompileError> {
+    let ch = parse_channel_call(path, source, call, index)?;
+    ir.pending_cable_channels.push(ch);
+    Ok(())
+}
+
+/// Merge standalone `app/channels/*.rbst` declarations into `ir.cable` and cross-validate.
+pub fn validate_cable(path: &str, ir: &mut AxumIr) -> Result<(), CompileError> {
+    let pending = std::mem::take(&mut ir.pending_cable_channels);
+    if !pending.is_empty() {
+        let Some(ref mut cable) = ir.cable else {
+            return Err(line_err(path, pending[0].line, "E-CABLE", format!("standalone cable channel `{}` requires a `cable \"/cable\"` mount in `config/routes.rbst`", pending[0].class_name)));
+        };
+        let mut seen_classes: BTreeSet<String> = cable.channels.iter().map(|c| c.class_name.clone()).collect();
+        let mut seen_names: BTreeSet<String> = cable.channels.iter().map(|c| c.channel_name.clone()).collect();
+        for ch in pending {
+            if !seen_classes.insert(ch.class_name.clone()) {
+                return Err(line_err(path, ch.line, "E-CABLE", format!("duplicate cable channel `{}`", ch.class_name)));
+            }
+            if !seen_names.insert(ch.channel_name.clone()) {
+                return Err(line_err(path, ch.line, "E-CABLE", format!("cable channel `{}` collides on normalized name `{}`", ch.class_name, ch.channel_name)));
+            }
+            cable.channels.push(ch);
+        }
+    }
     if let Some(ref c) = ir.cookies {
         if matches!(c.format, CookieFormat::Rails | CookieFormat::Rails7) {
             if let Some(ref sname) = c.secret_setting {

@@ -10,8 +10,8 @@ struct LockPackage {
     dependencies: Vec<(String, Option<String>)>,
 }
 
-/// Honor `R2R_LOCK=<path>` by writing a Cargo.lock tailored to the emitted `Cargo.toml`
-/// (falling back to verbatim copy if any direct dependency is outside the vetted lockfile).
+/// Honor `R2R_LOCK=<path>` by writing a Cargo.lock tailored to the emitted `Cargo.toml`.
+/// Fails closed if `Cargo.toml` is present and any direct dependency cannot be pinned or lacks a registry checksum.
 pub(crate) fn apply_r2r_lock(files: &mut BTreeMap<String, String>) -> Result<(), String> {
     let Some(lock_path) = std::env::var("R2R_LOCK")
         .ok()
@@ -19,12 +19,24 @@ pub(crate) fn apply_r2r_lock(files: &mut BTreeMap<String, String>) -> Result<(),
     else {
         return Ok(());
     };
-    let raw_lock = std::fs::read_to_string(lock_path.trim())
-        .map_err(|e| format!("failed to read R2R_LOCK `{lock_path}`: {e}"))?;
-    let pinned = files
-        .get("Cargo.toml")
-        .and_then(|manifest| pin_lock_for_manifest(manifest, &raw_lock))
-        .unwrap_or(raw_lock);
+    apply_r2r_lock_from_path(files, std::path::Path::new(lock_path.trim()))
+}
+
+pub(crate) fn apply_r2r_lock_from_path(
+    files: &mut BTreeMap<String, String>,
+    lock_path: &std::path::Path,
+) -> Result<(), String> {
+    let raw_lock = std::fs::read_to_string(lock_path)
+        .map_err(|e| format!("failed to read R2R_LOCK `{}`: {e}", lock_path.display()))?;
+    let pinned = match files.get("Cargo.toml") {
+        Some(manifest) => pin_lock_for_manifest(manifest, &raw_lock).ok_or_else(|| {
+            format!(
+                "R2R_LOCK `{}` failed closed: cannot pin all direct dependencies and registry checksums for emitted Cargo.toml",
+                lock_path.display()
+            )
+        })?,
+        None => raw_lock,
+    };
     files.insert("Cargo.lock".to_string(), pinned);
     Ok(())
 }
@@ -96,6 +108,14 @@ pub(crate) fn pin_lock_for_manifest(manifest_toml: &str, vetted_lock: &str) -> O
                     queue.push_back(next_idx);
                 }
             }
+        }
+    }
+
+    for &idx in &visited {
+        let pkg = &all[idx];
+        let is_registry = pkg.source.as_deref().is_some_and(|s| s.starts_with("registry+"));
+        if is_registry && pkg.checksum.as_deref().is_none_or(|c| c.trim().is_empty()) {
+            return None;
         }
     }
 
@@ -207,8 +227,37 @@ fn select_pkg_index(
         {
             return Some(matched);
         }
+        if let Some(&compat) = pool
+            .iter()
+            .rev()
+            .find(|&&i| is_caret_compatible(cleaned, &all[i].version))
+        {
+            return Some(compat);
+        }
+        return None;
     }
     pool.last().copied()
+}
+
+fn is_caret_compatible(req: &str, ver: &str) -> bool {
+    let parse_nums = |s: &str| -> Option<(u64, u64, u64)> {
+        let core = s.split('-').next().unwrap_or(s);
+        let mut parts = core.split('.');
+        let maj = parts.next()?.parse().ok()?;
+        let min = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        let pat = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        Some((maj, min, pat))
+    };
+    let (Some(r), Some(v)) = (parse_nums(req), parse_nums(ver)) else {
+        return false;
+    };
+    if r.0 > 0 {
+        v.0 == r.0 && v >= r
+    } else if r.1 > 0 {
+        v.0 == 0 && v.1 == r.1 && v >= r
+    } else {
+        v == r
+    }
 }
 
 fn cmp_semver(a: &str, b: &str) -> std::cmp::Ordering {
@@ -398,5 +447,48 @@ local-text = { path = "../local-text" }
         let pinned = pin_lock_for_manifest(manifest, &vetted).expect("pin ok");
         assert!(pinned.contains("name = \"local-text\""));
         assert!(!pinned.contains("name = \"gamma\""));
+    }
+
+    #[test]
+    fn apply_r2r_lock_fails_closed_on_unresolvable_direct_dep_or_missing_checksum() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let lock_path = std::env::temp_dir().join(format!("r2r_lock_fail_{}_{nanos}.lock", std::process::id()));
+        std::fs::write(&lock_path, SAMPLE_VETTED).expect("write temp lock");
+
+        let missing_dep_manifest = r#"[package]
+name = "demo_app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+nonexistent-crate = "1.0"
+"#;
+        let mut files = BTreeMap::from([("Cargo.toml".to_string(), missing_dep_manifest.to_string())]);
+        let err = apply_r2r_lock_from_path(&mut files, &lock_path)
+            .expect_err("missing direct dep must fail closed instead of falling back to raw lock");
+        assert!(err.contains("failed closed"), "err={err}");
+        assert!(!files.contains_key("Cargo.lock"), "must not write fallback Cargo.lock on error");
+        let _ = std::fs::remove_file(&lock_path);
+
+        let no_cs_lock = r#"version = 4
+
+[[package]]
+name = "alpha"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+        let ok_manifest = r#"[package]
+name = "demo_app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+alpha = "1"
+"#;
+        assert!(pin_lock_for_manifest(ok_manifest, no_cs_lock).is_none());
+        assert!(pin_lock_for_manifest(ok_manifest, "").is_none());
     }
 }

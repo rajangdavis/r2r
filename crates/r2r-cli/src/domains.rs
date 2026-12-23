@@ -1,9 +1,13 @@
+#[cfg(feature = "full")]
 #[path = "domains_gpui.rs"]
 mod domains_gpui;
+#[cfg(feature = "full")]
 #[path = "domains_tui.rs"]
 mod domains_tui;
 
+#[cfg(feature = "full")]
 use domains_gpui::{compile_gpui_part, WorkspaceGpuiDomain};
+#[cfg(feature = "full")]
 use domains_tui::{compile_tui_part, WorkspaceRatatuiDomain};
 use r2r_compose::{
     AnalyzedLink, McpClientArtifact, PartArtifact, PartKind, PartProvider, PartSpec,
@@ -23,18 +27,16 @@ pub(crate) fn default_registry() -> DomainRegistry {
         .expect("register r2r-clap");
     reg.register(Box::new(r2r_jiff::JiffDomain))
         .expect("register r2r-jiff");
-    reg.register(Box::new(r2r_glsl::GlslDomain))
-        .expect("register r2r-glsl");
-    reg.register(Box::new(r2r_fframes::FframesDomain))
-        .expect("register r2r-fframes");
-    reg.register(Box::new(WorkspaceRatatuiDomain))
-        .expect("register r2r-ratatui");
+    #[cfg(feature = "full")]
+    {
+        reg.register(Box::new(r2r_glsl::GlslDomain)).expect("register r2r-glsl");
+        reg.register(Box::new(r2r_fframes::FframesDomain)).expect("register r2r-fframes");
+        reg.register(Box::new(WorkspaceRatatuiDomain)).expect("register r2r-ratatui");
+        reg.register(Box::new(WorkspaceGpuiDomain)).expect("register r2r-gpui");
+        reg.register(Box::new(r2r_nsh::NshDomain)).expect("register r2r-nsh");
+    }
     reg.register(Box::new(r2r_rmcp::RmcpDomain))
         .expect("register r2r-rmcp");
-    reg.register(Box::new(WorkspaceGpuiDomain))
-        .expect("register r2r-gpui");
-    reg.register(Box::new(r2r_nsh::NshDomain))
-        .expect("register r2r-nsh");
     reg.register(Box::new(r2r_axum::AxumDomain))
         .expect("register r2r-axum");
     reg.register(Box::new(r2r_axum::AxumServerDomain))
@@ -51,14 +53,13 @@ pub(crate) fn default_registry() -> DomainRegistry {
         .expect("register r2r-jobs");
     reg.register(Box::new(r2r_zero_dsl::ZeroCoreDomain))
         .expect("register r2r-zero-dsl");
-    reg.register(Box::new(r2r_midir::MidirDomain))
-        .expect("register r2r-midir");
-    reg.register(Box::new(r2r_audio::AudioDomain))
-        .expect("register r2r-audio");
-    reg.register(Box::new(r2r_dsp::DspDomain))
-        .expect("register r2r-dsp");
-    reg.register(Box::new(r2r_slm::SlmDomain))
-        .expect("register r2r-slm");
+    #[cfg(feature = "full")]
+    {
+        reg.register(Box::new(r2r_midir::MidirDomain)).expect("register r2r-midir");
+        reg.register(Box::new(r2r_audio::AudioDomain)).expect("register r2r-audio");
+        reg.register(Box::new(r2r_dsp::DspDomain)).expect("register r2r-dsp");
+        reg.register(Box::new(r2r_slm::SlmDomain)).expect("register r2r-slm");
+    }
     reg.register(Box::new(r2r_core::LawsDomain))
         .expect("register r2r-laws");
     reg.register(Box::new(r2r_compose::ComposeDomain::with_provider(
@@ -90,13 +91,16 @@ impl PartProvider for NativePartProvider {
             return compile_mcp_part(resolved_path, source).map(Some);
         }
         if dsl == "ui" && crate_name.as_deref() == Some("nsh") {
-            return compile_nsh_part(resolved_path, source).map(Some);
+            #[cfg(feature = "full")] return compile_nsh_part(resolved_path, source).map(Some);
+            #[cfg(not(feature = "full"))] return Err(full_feature_required("nsh"));
         }
         if dsl == "ui" {
-            return compile_gpui_part(resolved_path, source, &[]).map(Some);
+            #[cfg(feature = "full")] return compile_gpui_part(resolved_path, source, &[]).map(Some);
+            #[cfg(not(feature = "full"))] return Err(full_feature_required("ui"));
         }
         if dsl == "tui" {
-            return compile_tui_part(resolved_path, source, &[]).map(Some);
+            #[cfg(feature = "full")] return compile_tui_part(resolved_path, source, &[]).map(Some);
+            #[cfg(not(feature = "full"))] return Err(full_feature_required("tui"));
         }
 
         let (emitted, emitted_binaries) = if dsl.as_str() == "web" {
@@ -162,19 +166,17 @@ impl PartProvider for NativePartProvider {
         // Preserve them at the composed crate root, but never leak the standalone
         // part's Cargo.toml/Cargo.lock (the composed manifest owns those).
         let mut assets = BTreeMap::new();
+        let mut binary_assets = BTreeMap::new();
         if dsl.as_str() == "web" {
             for (rel, body) in &emitted {
-                if rel.starts_with("src/") || rel == "Cargo.toml" || rel == "Cargo.lock" {
-                    continue;
-                }
+                if rel.starts_with("src/") || rel == "Cargo.toml" || rel == "Cargo.lock" { continue; }
                 assets.insert(rel.clone(), body.clone());
             }
             for (rel, bytes) in emitted_binaries {
-                if rel.starts_with("src/") || rel == "Cargo.toml" || rel == "Cargo.lock" {
-                    continue;
-                }
-                if let Ok(text) = String::from_utf8(bytes) {
-                    assets.insert(rel, text);
+                if rel.starts_with("src/") || rel == "Cargo.toml" || rel == "Cargo.lock" { continue; }
+                match String::from_utf8(bytes) {
+                    Ok(text) => { assets.insert(rel, text); }
+                    Err(e) => { binary_assets.insert(rel, e.into_bytes()); }
                 }
             }
         }
@@ -205,6 +207,7 @@ impl PartProvider for NativePartProvider {
             deps,
             dev_deps,
             assets,
+            binary_assets,
             features,
             entry_fn: "run".to_string(),
             entry_from_fn,
@@ -220,7 +223,7 @@ impl PartProvider for NativePartProvider {
         part: &PartSpec,
         resolved_path: &str,
         source: &str,
-        links: &[AnalyzedLink],
+        #[cfg_attr(not(feature = "full"), allow(unused_variables))] links: &[AnalyzedLink],
     ) -> Result<Option<PartArtifact>, CompileError> {
         let PartKind::DomainFile { dsl, crate_name, .. } = &part.kind else {
             return Ok(None);
@@ -229,10 +232,12 @@ impl PartProvider for NativePartProvider {
             return Ok(None);
         }
         if dsl == "ui" && crate_name.as_deref() != Some("nsh") {
-            return compile_gpui_part(resolved_path, source, links).map(Some);
+            #[cfg(feature = "full")] return compile_gpui_part(resolved_path, source, links).map(Some);
+            #[cfg(not(feature = "full"))] return Err(full_feature_required("ui"));
         }
         if dsl == "tui" {
-            return compile_tui_part(resolved_path, source, links).map(Some);
+            #[cfg(feature = "full")] return compile_tui_part(resolved_path, source, links).map(Some);
+            #[cfg(not(feature = "full"))] return Err(full_feature_required("tui"));
         }
         self.compile_part(part, resolved_path, source)
     }
@@ -277,9 +282,6 @@ impl PartProvider for NativePartProvider {
             "zero_core" => Some(r2r_zero_dsl::ZeroCoreDomain.compile_check(resolved_path, source, &mut profiler)),
             "temporal" => Some(r2r_jiff::JiffDomain.compile_check(resolved_path, source, &mut profiler)),
             "mcp" => Some(r2r_rmcp::RmcpDomain.compile_check(resolved_path, source, &mut profiler)),
-            "ui" if crate_name.as_deref() == Some("nsh") => Some(r2r_nsh::NshDomain.compile_check(resolved_path, source, &mut profiler)),
-            "ui" => Some(WorkspaceGpuiDomain.compile_check(resolved_path, source, &mut profiler)),
-            "tui" => Some(r2r_ratatui::RatatuiDomain.compile_check(resolved_path, source, &mut profiler)),
             "web" => {
                 if DomainRegistry::detect_root(source).ok().flatten().as_deref() == Some("server") {
                     Some(r2r_axum::AxumServerDomain.compile_check(resolved_path, source, &mut profiler))
@@ -287,14 +289,19 @@ impl PartProvider for NativePartProvider {
                     Some(r2r_axum::AxumDomain.compile_check(resolved_path, source, &mut profiler))
                 }
             }
-            "shader" => Some(r2r_glsl::GlslDomain.compile_check(resolved_path, source, &mut profiler)),
-            "slm" => Some(r2r_slm::SlmDomain.compile_check(resolved_path, source, &mut profiler)),
-            "video" => Some(r2r_fframes::FframesDomain.compile_check(resolved_path, source, &mut profiler)),
-            "audio" => match DomainRegistry::detect_root(source).ok().flatten().as_deref() {
+            #[cfg(feature = "full")] "ui" if crate_name.as_deref() == Some("nsh") => Some(r2r_nsh::NshDomain.compile_check(resolved_path, source, &mut profiler)),
+            #[cfg(feature = "full")] "ui" => Some(WorkspaceGpuiDomain.compile_check(resolved_path, source, &mut profiler)),
+            #[cfg(feature = "full")] "tui" => Some(r2r_ratatui::RatatuiDomain.compile_check(resolved_path, source, &mut profiler)),
+            #[cfg(feature = "full")] "shader" => Some(r2r_glsl::GlslDomain.compile_check(resolved_path, source, &mut profiler)),
+            #[cfg(feature = "full")] "slm" => Some(r2r_slm::SlmDomain.compile_check(resolved_path, source, &mut profiler)),
+            #[cfg(feature = "full")] "video" => Some(r2r_fframes::FframesDomain.compile_check(resolved_path, source, &mut profiler)),
+            #[cfg(feature = "full")] "audio" => match DomainRegistry::detect_root(source).ok().flatten().as_deref() {
                 Some("audio") => Some(r2r_audio::AudioDomain.compile_check(resolved_path, source, &mut profiler)),
                 Some("dsp") => Some(r2r_dsp::DspDomain.compile_check(resolved_path, source, &mut profiler)),
                 _ => Some(r2r_midir::MidirDomain.compile_check(resolved_path, source, &mut profiler)),
             },
+            #[cfg(not(feature = "full"))] "ui" if crate_name.as_deref() == Some("nsh") => Some(Err(full_feature_required("nsh"))),
+            #[cfg(not(feature = "full"))] "ui" | "tui" | "shader" | "slm" | "video" | "audio" => Some(Err(full_feature_required(dsl.as_str()))),
             _ => None,
         };
         res.transpose()
@@ -324,6 +331,7 @@ fn compile_mcp_part(resolved_path: &str, source: &str) -> Result<PartArtifact, C
         deps,
         dev_deps: BTreeMap::new(),
         assets: BTreeMap::new(),
+        binary_assets: BTreeMap::new(),
         features: BTreeMap::new(),
         entry_fn: "run".to_string(),
         entry_from_fn: None,
@@ -334,6 +342,7 @@ fn compile_mcp_part(resolved_path: &str, source: &str) -> Result<PartArtifact, C
     })
 }
 
+#[cfg(feature = "full")]
 fn compile_nsh_part(resolved_path: &str, source: &str) -> Result<PartArtifact, CompileError> {
     let ir = r2r_nsh::compile(resolved_path, source)?;
     let pf = r2r_nsh::emit::part_files(&ir);
@@ -344,6 +353,7 @@ fn compile_nsh_part(resolved_path: &str, source: &str) -> Result<PartArtifact, C
         deps: pf.deps,
         dev_deps: pf.dev_deps,
         assets: pf.assets,
+        binary_assets: BTreeMap::new(),
         features: pf.features,
         entry_fn: "run".to_string(),
         entry_from_fn: None,
@@ -364,8 +374,6 @@ fn emit_native_part(
         "zero_core" => Some(r2r_zero_dsl::ZeroCoreDomain.emit(path, source)),
         "temporal" => Some(r2r_jiff::JiffDomain.emit(path, source)),
         "mcp" => Some(r2r_rmcp::RmcpDomain.emit(path, source)),
-        "ui" => Some(WorkspaceGpuiDomain.emit(path, source)),
-        "tui" => Some(r2r_ratatui::RatatuiDomain.emit(path, source)),
         "web" => {
             if DomainRegistry::detect_root(source).ok().flatten().as_deref() == Some("server") {
                 Some(r2r_axum::AxumServerDomain.emit(path, source))
@@ -373,16 +381,24 @@ fn emit_native_part(
                 Some(r2r_axum::AxumDomain.emit(path, source))
             }
         }
-        "shader" => Some(r2r_glsl::GlslDomain.emit(path, source)),
-        "slm" => Some(r2r_slm::SlmDomain.emit(path, source)),
-        "video" => Some(r2r_fframes::FframesDomain.emit(path, source)),
-        "audio" => match DomainRegistry::detect_root(source).ok().flatten().as_deref() {
+        #[cfg(feature = "full")] "ui" => Some(WorkspaceGpuiDomain.emit(path, source)),
+        #[cfg(feature = "full")] "tui" => Some(r2r_ratatui::RatatuiDomain.emit(path, source)),
+        #[cfg(feature = "full")] "shader" => Some(r2r_glsl::GlslDomain.emit(path, source)),
+        #[cfg(feature = "full")] "slm" => Some(r2r_slm::SlmDomain.emit(path, source)),
+        #[cfg(feature = "full")] "video" => Some(r2r_fframes::FframesDomain.emit(path, source)),
+        #[cfg(feature = "full")] "audio" => match DomainRegistry::detect_root(source).ok().flatten().as_deref() {
             Some("audio") => Some(r2r_audio::AudioDomain.emit(path, source)),
             Some("dsp") => Some(r2r_dsp::DspDomain.emit(path, source)),
             _ => Some(r2r_midir::MidirDomain.emit(path, source)),
         },
+        #[cfg(not(feature = "full"))] "ui" | "tui" | "shader" | "slm" | "video" | "audio" => Some(Err(full_feature_required(dsl))),
         _ => None,
     }
+}
+
+#[cfg(not(feature = "full"))]
+fn full_feature_required(name: &str) -> CompileError {
+    CompileError::new(format!("domain `{name}` requires the `full` feature of `r2r-cli`"))
 }
 
 fn collect_local_mods(extra_files: &BTreeMap<String, String>) -> Vec<String> {
@@ -550,5 +566,24 @@ end
         let (rel, body) = css.expect("fingerprinted public/app-<hash>.css preserved in PartArtifact.assets");
         assert!(rel.len() > "public/app-.css".len());
         assert!(body.contains("--ink: #111"));
+    }
+
+    #[test]
+    fn default_registry_registers_web_and_sokuryu_domains() {
+        let reg = default_registry();
+        for (root, expected) in [
+            ("application", "r2r-axum"),
+            ("sql", "r2r-sql"),
+            ("views", "r2r-html"),
+            ("jobs", "r2r-jobs"),
+            ("cli", "r2r-clap"),
+            ("mcp", "r2r-rmcp"),
+            ("compose", "r2r-compose"),
+            ("core", "r2r-zero-dsl"),
+            ("temporal", "r2r-jiff"),
+            ("laws", "r2r-laws"),
+        ] {
+            assert_eq!(reg.get_by_root(root).map(|d| d.name()), Some(expected), "missing root {root}");
+        }
     }
 }

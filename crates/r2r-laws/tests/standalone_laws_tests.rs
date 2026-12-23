@@ -1,8 +1,10 @@
 use r2r_laws::{
-    emit_kani_harnesses_from_specs, emit_proptest_suite, extract_kani_harness_names,
+    collect_kani_assumptions_from_specs, emit_kani_harnesses_from_specs, emit_proptest_suite,
+    extract_kani_assumptions_from_source, extract_kani_harness_names,
     fnv1a64_seed, preflight_bundle, sha256_hex, AnnealBundle, AnnealLedger, AnnealProfile,
     AnnealRunResult, AnnealRunStatus, FieldBounds, KaniLedger, LawParam, LawSpec, LawSuite,
-    LawType, LawsWitness, PccLedger, ReceiptAudit, ReceiptV3, SeededRng, Tier0Ledger,
+    KaniRunStatus, LawType, LawsWitness, PccLedger, ReceiptAudit, ReceiptV3, SeededRng,
+    Tier0Ledger,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -228,6 +230,15 @@ fn sample_specs() -> Vec<LawSpec> {
 fn emitted_kani_and_proptest_compile_cleanly_under_rustc_d_warnings() {
     let specs = sample_specs();
     let kani_src = emit_kani_harnesses_from_specs("demo_unit", &specs);
+    assert!(kani_src.contains("kani::cover!(true,"), "expected kani::cover! non-vacuity check");
+    assert!(!kani_src.contains("_cases_tested"), "must not emit _cases_tested theater");
+    let extracted_assumptions = extract_kani_assumptions_from_source(&kani_src);
+    assert_eq!(extracted_assumptions, collect_kani_assumptions_from_specs(&specs));
+    assert!(extracted_assumptions.iter().any(|a| a.contains("verify_bounded_integers_and_bool::a: i32 bounded by min=-100, max=100")));
+    assert!(extracted_assumptions.iter().any(|a| a.contains("verify_float_and_unsigned::x: f64 finite, min=-10.0, max=10.0")));
+    assert!(extracted_assumptions.iter().any(|a| a.contains("verify_strings_and_list::role: String in enum [\"reader\", \"writer\"]")));
+    assert!(extracted_assumptions.iter().any(|a| a.contains("verify_strings_and_list::tag: String len in [1, 6], charset ascii_lowercase a..=z")));
+    assert!(extracted_assumptions.iter().any(|a| a.contains("verify_strings_and_list::items: List<u32> len in [0, 3]")));
     let names = extract_kani_harness_names(&kani_src);
     assert_eq!(
         names,
@@ -261,7 +272,7 @@ fn emitted_kani_and_proptest_compile_cleanly_under_rustc_d_warnings() {
     let kani_rlib = kdir.0.join("libkani.rlib");
     std::fs::write(
         &kani_stub_rs,
-        "pub use kani_proc::proof;\npub fn any<T: Default>() -> T { T::default() }\npub fn assume(_cond: bool) {}\n",
+        "pub use kani_proc::proof;\npub fn any<T: Default>() -> T { T::default() }\npub fn assume(_cond: bool) {}\n#[macro_export] macro_rules! cover { ($cond:expr $(, $($rest:tt)*)?) => {{ let _: bool = $cond; }}; }\n",
     ).expect("write kani stub");
     let out_stub = Command::new("rustc")
         .args(["--crate-type", "lib", "--edition", "2021", "--crate-name", "kani", "--extern"])
@@ -338,9 +349,20 @@ fn pcc_ledger_json_text_html_xss_and_truthfulness() {
     let kani_src = emit_kani_harnesses_from_specs("ledger_unit", &sample_specs());
     let kani = KaniLedger::from_source(&kani_src);
     assert_eq!(kani.harness_count, 3);
-    assert_eq!(kani.status, "emitted");
+    assert_eq!(kani.status, "emitted_unproved");
     assert_eq!(kani.harness_sha256, sha256_hex(kani_src.as_bytes()));
+    assert!(kani.assumptions.iter().any(|a| a.contains("i32 bounded by")));
+    assert!(kani.assumptions.iter().any(|a| a.contains("f64 finite")));
+    assert!(kani.assumptions.iter().any(|a| a.contains("String len in [1, 6]")));
+    assert!(kani.assumptions.iter().any(|a| a.contains("List<u32> len in [0, 3]")));
     assert_eq!(KaniLedger::from_source("// empty").status, "empty");
+    assert_eq!(KaniLedger::from_run("// empty", KaniRunStatus::Proved).status, "empty");
+    let kani_proved = KaniLedger::from_run(&kani_src, KaniRunStatus::Proved);
+    assert_eq!(kani_proved.status, "proved");
+    let kani_failed = KaniLedger::from_run(&kani_src, KaniRunStatus::Failed);
+    assert_eq!(kani_failed.status, "failed");
+    let kani_missing = KaniLedger::from_run(&kani_src, KaniRunStatus::ToolchainMissing);
+    assert_eq!(kani_missing.status, "toolchain_missing");
 
     let bundle = AnnealBundle::scalar_from_rust_source(
         "demo",
@@ -371,16 +393,52 @@ fn pcc_ledger_json_text_html_xss_and_truthfulness() {
         kani: Some(kani.clone()),
         anneal: Some(AnnealLedger::from_bundle_and_run(&bundle, &verified_run)),
     };
-    assert!(ok_ledger.is_anneal_verified());
-    assert!(!ok_ledger.has_unverified_anneal_failure());
-    let json1 = serde_json::to_string(&ok_ledger).expect("serialize ledger");
+    assert!(ok_ledger.anneal.as_ref().unwrap().untainted);
+    assert!(!ok_ledger.anneal.as_ref().unwrap().universal_proof);
+    assert_eq!(ok_ledger.anneal.as_ref().unwrap().emitted_source_sha256, None);
+    assert!(!ok_ledger.is_anneal_verified());
+    assert!(ok_ledger.has_unverified_anneal_failure());
+    assert!(!ok_ledger.is_kani_proved());
+    let mut universal_ledger = ok_ledger.clone();
+    universal_ledger.anneal.as_mut().unwrap().universal_proof = true;
+    universal_ledger.anneal.as_mut().unwrap().emitted_source_sha256 = Some("ee".repeat(32));
+    assert!(universal_ledger.is_anneal_verified());
+    assert!(!universal_ledger.has_unverified_anneal_failure());
+    let proved_ledger = PccLedger {
+        tier0: tier0.clone(),
+        kani: Some(kani_proved),
+        anneal: None,
+    };
+    assert!(proved_ledger.is_kani_proved());
+    assert!(proved_ledger.render_html_section().contains(">PROVED<"));
+    let failed_kani_ledger = PccLedger {
+        tier0: tier0.clone(),
+        kani: Some(kani_failed),
+        anneal: None,
+    };
+    assert!(!failed_kani_ledger.is_kani_proved());
+    assert!(failed_kani_ledger.render_html_section().contains(">FAILED<"));
+    let missing_kani_ledger = PccLedger {
+        tier0: tier0.clone(),
+        kani: Some(kani_missing),
+        anneal: None,
+    };
+    assert!(missing_kani_ledger.render_html_section().contains(">UNPROVED (NO KANI)<"));
+    let empty_kani_ledger = PccLedger {
+        tier0: tier0.clone(),
+        kani: Some(KaniLedger::from_source("// empty")),
+        anneal: None,
+    };
+    assert!(empty_kani_ledger.render_html_section().contains(">EMPTY<"));
+    let json1 = serde_json::to_string(&universal_ledger).expect("serialize ledger");
     let roundtrip: PccLedger = serde_json::from_str(&json1).expect("deserialize ledger");
-    assert_eq!(ok_ledger, roundtrip);
+    assert_eq!(universal_ledger, roundtrip);
     assert_eq!(json1, serde_json::to_string(&roundtrip).unwrap());
-    let text = ok_ledger.format_text();
+    let text = universal_ledger.format_text();
     assert!(text.contains("verdict=VERIFIED") && text.contains("abc123def456") && text.contains("linux_landlock_seccomp"));
-    let html = ok_ledger.render_standalone_html("PCC Verification Report");
+    let html = universal_ledger.render_standalone_html("PCC Verification Report");
     assert!(html.contains("VERIFIED") && html.contains("#065f46") && html.contains("v1_scalar"));
+    assert!(html.contains(">EMITTED (UNPROVED)<") && html.contains("#92400e"));
     assert!(html.contains("demo_root") && html.contains("abc123def456") && html.contains("linux_landlock_seccomp"));
     assert_no_script_or_urls(&html);
 
@@ -470,6 +528,8 @@ fn pcc_ledger_json_text_html_xss_and_truthfulness() {
             spec_closure_sha256: Some(payload.to_string()),
             bundle_sha256: sha256_hex(b"xss"),
             tool_version: Some(payload.to_string()),
+            universal_proof: false,
+            emitted_source_sha256: None,
         }),
     };
     let xss_html = xss_ledger.render_standalone_html(payload);
@@ -509,6 +569,33 @@ fn anneal_bundle_standalone_ergonomics_from_rust_source() {
     );
     assert!(ok_v2.preflight_warnings.is_empty(), "{:?}", ok_v2.preflight_warnings);
     assert!(preflight_bundle(&ok_v2).is_ok());
+}
+
+#[test]
+fn law_suite_example_only_remains_vacuous_and_proptest_counts_post_body() {
+    let mut ex_suite = LawSuite::new();
+    ex_suite.check_example("only_example", || Ok(())).unwrap();
+    let w = ex_suite.finish();
+    assert_eq!(w.total_laws, 1);
+    assert_eq!(w.property_laws, 0);
+    assert_eq!(w.total_cases, 1);
+    assert!(!w.non_vacuous, "example-only suite must stay vacuous");
+
+    let spec = LawSpec {
+        law_name: "post_body_count".into(),
+        fn_name: "post_body_count".into(),
+        params: vec![LawParam {
+            name: "x".into(),
+            ty: LawType::I32,
+            bounds: FieldBounds { min: Some(1), max: Some(5), ..Default::default() },
+        }],
+        body_rust: "assert!(x > 10);".into(),
+        cases: 4,
+    };
+    let pt = emit_proptest_suite("post_body", "", &[spec]);
+    let assert_pos = pt.find("assert!(x > 10);").expect("body emitted");
+    let count_pos = pt.find("cases_tested.fetch_add(1").expect("counter emitted");
+    assert!(count_pos > assert_pos, "cases_tested must increment AFTER body_rust:\n{pt}");
 }
 
 fn assert_no_script_or_urls(html: &str) {

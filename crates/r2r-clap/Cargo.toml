@@ -2,11 +2,17 @@
 name = "r2r-clap"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
+autotests = false
 
 [dependencies]
 r2r-core = { path = "../r2r-core" }
+r2r-hyper = { path = "../r2r-hyper" }
 r2r-sql = { path = "../r2r-sql" }
 ruby-prism.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

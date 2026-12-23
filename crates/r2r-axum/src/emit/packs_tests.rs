@@ -5,7 +5,7 @@ use crate::reflect::build_reflection;
 #[test]
 fn happy_path_multi_pack_dag_services_organizer_and_mount() {
     let src = r#"
-application "trax_shop" do
+application "sokuryu_shop" do
   pack :accounts do
     owns_tables [:accounts]
     exports [:LookupAccount]

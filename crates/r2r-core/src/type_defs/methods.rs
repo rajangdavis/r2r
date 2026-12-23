@@ -384,6 +384,7 @@ fn type_dsl(ty: &Type) -> String {
         Type::Enum { scalar, .. } => scalar.as_dsl().to_string(),
         Type::Result(a, b) => format!("result<{}, {}>", type_dsl(a), type_dsl(b)),
         Type::Newtype { name, inner } => format!("newtype:{name}({})", inner.as_dsl()),
+        Type::Secret(k) => k.as_dsl().to_string(),
         Type::Nil => "nil".to_string(),
         Type::Unit => "()".to_string(),
         Type::IntLit => "i64".to_string(),

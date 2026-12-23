@@ -3,8 +3,9 @@ use crate::body::{
 };
 use crate::body_expr::ExprOut;
 use crate::ir::{is_valid_rust_ident, to_screaming_snake_case};
+use crate::secret_check::{crypto_byte_arg, format_ct_eq_call, BodyEnv, VarInfo};
+use r2r_core::r2r_zero::EffectMask;
 use r2r_core::CompileError;
-use std::collections::BTreeMap;
 
 pub(crate) const BITFLAGS_BINARY_METHODS: &[&str] = &[
     "contains",
@@ -61,7 +62,7 @@ impl<'a> Lowerer<'a> {
         call: &ruby_prism::CallNode<'_>,
         name: &str,
         args: &[ruby_prism::Node<'_>],
-        env: &BTreeMap<String, Option<String>>,
+        env: &BodyEnv,
     ) -> Result<ExprOut, CompileError> {
         if !self.ctx.ir.allow_float {
             return Err(body_err_code(
@@ -99,30 +100,65 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    pub(crate) fn lower_secret_bytes_call(
+        &mut self,
+        call: &ruby_prism::CallNode<'_>,
+        name: &str,
+        args: &[ruby_prism::Node<'_>],
+        env: &BodyEnv,
+    ) -> Result<ExprOut, CompileError> {
+        if name != "new" || args.len() != 1 {
+            return Err(self.err(&call.location(), format!("unsupported `SecretBytes.{name}` call in Zero-Core body")));
+        }
+        let arg = self.lower_expr(&args[0], env)?;
+        self.uses_secret = true;
+        self.uses_crypto = true;
+        self.effect_mask |= EffectMask::SECRET.bits();
+        let inner = if arg.is_secret {
+            format!("*{}.as_bytes()", arg.wrap())
+        } else {
+            strip_outer_parens(&arg.code).to_string()
+        };
+        Ok(ExprOut::secret(format!("R2rZeroSecretBytes::new({inner})"), arg.bytes_len))
+    }
+
     pub(crate) fn lower_crypto_call(
         &mut self,
         call: &ruby_prism::CallNode<'_>,
         name: &str,
         args: &[ruby_prism::Node<'_>],
-        env: &BTreeMap<String, Option<String>>,
+        env: &BodyEnv,
     ) -> Result<ExprOut, CompileError> {
         match (name, args.len()) {
             ("ct_eq", 2) => {
                 self.uses_crypto = true;
+                self.effect_mask |= EffectMask::CRYPTO.union(EffectMask::SECRET).union(EffectMask::CONSTANT_TIME).bits();
                 let a = self.lower_expr(&args[0], env)?;
                 let b = self.lower_expr(&args[1], env)?;
-                Ok(ExprOut::plain(format!("__r2r_crypto::ct_eq(&{}, &{})", a.wrap(), b.wrap()), true))
+                let code = format_ct_eq_call(&a.code, a.atomic, a.is_secret, a.bytes_len, &b.code, b.atomic, b.is_secret, b.bytes_len);
+                Ok(ExprOut::plain(code, true))
             }
             ("sha256", 1) => {
                 self.uses_crypto = true;
+                self.effect_mask |= EffectMask::CRYPTO.bits();
                 let msg = self.lower_expr(&args[0], env)?;
-                Ok(ExprOut::plain(format!("__r2r_crypto::sha256(&{})", msg.wrap()), true))
+                if msg.is_secret {
+                    self.effect_mask |= EffectMask::SECRET.bits();
+                }
+                let arg = crypto_byte_arg(&msg.code, msg.atomic, msg.is_secret);
+                Ok(ExprOut { code: format!("__r2r_crypto::sha256({arg})"), state_ty: None, is_option: false, atomic: true, is_secret: false, bytes_len: Some(32) })
             }
             ("hmac_sha256", 2) => {
                 self.uses_crypto = true;
+                self.effect_mask |= EffectMask::CRYPTO.bits();
                 let k = self.lower_expr(&args[0], env)?;
                 let msg = self.lower_expr(&args[1], env)?;
-                Ok(ExprOut::plain(format!("__r2r_crypto::hmac_sha256(&{}, &{})", k.wrap(), msg.wrap()), true))
+                if k.is_secret || msg.is_secret {
+                    self.effect_mask |= EffectMask::SECRET.bits();
+                }
+                let ka = crypto_byte_arg(&k.code, k.atomic, k.is_secret);
+                let ma = crypto_byte_arg(&msg.code, msg.atomic, msg.is_secret);
+                Ok(ExprOut { code: format!("__r2r_crypto::hmac_sha256({ka}, {ma})"), state_ty: None, is_option: false, atomic: true, is_secret: false, bytes_len: Some(32) })
             }
             _ => Err(self.err(&call.location(), format!("unsupported `Crypto.{name}` call in Zero-Core body"))),
         }
@@ -148,7 +184,7 @@ impl<'a> Lowerer<'a> {
     pub(crate) fn lower_fold(
         &mut self,
         call: &ruby_prism::CallNode<'_>,
-        env: &BTreeMap<String, Option<String>>,
+        env: &BodyEnv,
     ) -> Result<ExprOut, CompileError> {
         let Some(blk) = call.block().and_then(|b| b.as_block_node()) else {
             return Err(self.err(&call.location(), "`fold` requires a block"));
@@ -205,12 +241,23 @@ impl<'a> Lowerer<'a> {
         let saved_locals = self.declared_locals.clone();
         let saved_mutated = self.mutated.clone();
         let mut inner_env = env.clone();
-        inner_env.insert(acc_name.clone(), None);
-        inner_env.insert(idx_name.clone(), None);
+        inner_env.insert(acc_name.clone(), VarInfo { state_ty: init.state_ty.clone(), is_secret: init.is_secret, bytes_len: init.bytes_len });
+        inner_env.insert(idx_name.clone(), VarInfo::default());
         self.declared_locals.insert(acc_name.clone());
         self.declared_locals.insert(idx_name.clone());
         self.mutated.insert(acc_name.clone());
-        let body_code = self.lower_stmts_value(&stmts, &mut inner_env)?;
+        let (mut body_code, mut body_sec, mut body_len) = self.lower_stmts_value_meta(&stmts, &mut inner_env)?;
+        if !init.is_secret && body_sec {
+            self.declared_locals = saved_locals.clone();
+            self.mutated = saved_mutated.clone();
+            let mut retry_env = env.clone();
+            retry_env.insert(acc_name.clone(), VarInfo { state_ty: init.state_ty.clone(), is_secret: true, bytes_len: init.bytes_len.or(body_len) });
+            retry_env.insert(idx_name.clone(), VarInfo::default());
+            self.declared_locals.insert(acc_name.clone());
+            self.declared_locals.insert(idx_name.clone());
+            self.mutated.insert(acc_name.clone());
+            (body_code, body_sec, body_len) = self.lower_stmts_value_meta(&stmts, &mut retry_env)?;
+        }
         self.declared_locals = saved_locals;
         self.mutated = saved_mutated;
         let cmp = if exclude_end { "<" } else { "<=" };
@@ -228,7 +275,7 @@ impl<'a> Lowerer<'a> {
             "{{\n    let mut {acc_name} = {};\n    let mut {idx_name}: usize = {lo}usize;\n    while {idx_name} {cmp} {hi}usize {{\n        {update}\n        {idx_name} += 1;\n    }}\n    {acc_name}\n}}",
             strip_outer_parens(&init.code)
         );
-        Ok(ExprOut::plain(code, true))
+        Ok(ExprOut { code, state_ty: init.state_ty, is_option: false, atomic: true, is_secret: init.is_secret || body_sec, bytes_len: init.bytes_len.or(body_len) })
     }
 }
 

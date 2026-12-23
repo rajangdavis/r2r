@@ -58,7 +58,10 @@ pub fn collect_deps(ir: &McpIr) -> BTreeMap<String, String> {
         );
     }
     if ir.http_compression() {
-        deps.insert("flate2".to_string(), r#""1.1""#.to_string());
+        deps.insert(
+            "flate2".to_string(),
+            r#"{ version = "1.1", features = ["zlib-rs", "runtime_detection"] }"#.to_string(),
+        );
     }
     if ir.event_stream.is_some() {
         deps.insert("futures".to_string(), r#""0.3""#.to_string());
@@ -66,11 +69,19 @@ pub fn collect_deps(ir: &McpIr) -> BTreeMap<String, String> {
     if needs_regex(ir) {
         deps.insert("regex".to_string(), r#""1""#.to_string());
     }
+    let has_http_bearer = ir.auth.is_none()
+        && matches!(ir.transport, TransportSpec::Http { auth_setting: Some(_), .. });
     if ir.auth.is_some() || ir.has_telemetry() {
         deps.insert("ring".to_string(), r#""0.17""#.to_string());
     }
     if ir.auth.is_some() {
         deps.insert("base64".to_string(), r#""0.22""#.to_string());
+    }
+    if ir.auth.is_some() || crate::emit::secret_rt::ir_uses_secret_types(ir) {
+        deps.insert("zeroize".to_string(), r#""1""#.to_string());
+    }
+    if has_http_bearer || crate::emit::secret_rt::ir_uses_ct_eq(ir) {
+        deps.insert("subtle".to_string(), r#""2""#.to_string());
     }
 
     // D10 opt-in TLS dependencies — strictly zero banned FIPS/PQC crates.

@@ -15,6 +15,8 @@ const SKIP_DIRS: &[&str] = &[".git", ".hg", ".svn", "target", "build", "node_mod
 
 #[path = "domains.rs"]
 mod domains;
+#[path = "dev_cmd.rs"]
+pub(crate) mod dev_cmd;
 #[path = "lock_pin.rs"]
 mod lock_pin;
 
@@ -45,6 +47,8 @@ struct CheckJson<'a> {
     domain: &'a str,
     schema_fp: &'a str,
     ok: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<r2r_core::diagnostic::Diagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<ProfileReport>,
 }
@@ -129,6 +133,10 @@ struct PackGroupJson {
     compilers: Vec<DomainStatus>,
 }
 
+fn env_strict(k: &str) -> bool {
+    std::env::var(k).ok().is_some_and(|v| v.trim().eq_ignore_ascii_case("strict") || v.trim() == "1")
+}
+
 pub fn run_check(
     file: &str,
     format: &str,
@@ -137,6 +145,7 @@ pub fn run_check(
     fips: bool,
     pqc: bool,
 ) -> Result<String, String> {
+    let (fips, pqc) = (fips || env_strict("R2R_FIPS"), pqc || env_strict("R2R_PQC"));
     let src = read_source_file(file)?;
     let registry = default_registry();
 
@@ -175,32 +184,16 @@ pub fn run_check(
         pqc_strict: pqc, ..CompilePolicy::default()
     };
     let suite = default_suite();
-    let unit = registry
-        .check_unit(file, &src, &policy, &suite)
-        .map_err(|e| e.to_string())?;
-
+    let unit = registry.check_unit(file, &src, &policy, &suite).map_err(|e| e.to_string())?;
+    let warnings = registry.lint_unit(file, &src);
     if format == "json" {
-        let payload = CheckJson {
-            file,
-            compiler: &unit.reflection.compiler,
-            domain: &unit.reflection.domain,
-            schema_fp: &unit.reflection.schema_fp,
-            ok: true,
-            profile: if profile { Some(unit.profile) } else { None },
-        };
-        serde_json::to_string_pretty(&payload)
-            .map_err(|e| format!("failed to serialize check JSON: {e}"))
-    } else {
-        let mut out = format!(
-            "ok: {file} ({}) [fp={}]",
-            unit.reflection.compiler, unit.reflection.schema_fp
-        );
-        if profile {
-            out.push('\n');
-            out.push_str(unit.profile.format_text().trim_end());
-        }
-        Ok(out)
+        let payload = CheckJson { file, compiler: &unit.reflection.compiler, domain: &unit.reflection.domain, schema_fp: &unit.reflection.schema_fp, ok: true, warnings, profile: if profile { Some(unit.profile) } else { None } };
+        return serde_json::to_string_pretty(&payload).map_err(|e| format!("failed to serialize check JSON: {e}"));
     }
+    let mut out = format!("ok: {file} ({}) [fp={}]", unit.reflection.compiler, unit.reflection.schema_fp);
+    for w in &warnings { out.push('\n'); out.push_str(&w.format_short(file)); }
+    if profile { out.push('\n'); out.push_str(unit.profile.format_text().trim_end()); }
+    Ok(out)
 }
 
 pub fn run_inspect(
@@ -209,7 +202,11 @@ pub fn run_inspect(
     profile: bool,
     manifest: bool,
     catalog: bool,
+    at: &str,
 ) -> Result<String, String> {
+    if !at.is_empty() {
+        return crate::inspect_expand::run_inspect_at(file, at, format);
+    }
     let src = read_source_file(file)?;
     let registry = default_registry();
 
@@ -301,6 +298,7 @@ pub fn run_build(
     pqc: bool,
     sandbox: bool,
 ) -> Result<String, String> {
+    let (fips, pqc) = (fips || env_strict("R2R_FIPS"), pqc || env_strict("R2R_PQC"));
     let src = read_source_file(file)?;
     let registry = default_registry();
 
@@ -341,7 +339,7 @@ pub fn run_build(
         forbid_rust_escape: pure,
         forbid_vacuous_laws: true,
         fips_strict: fips,
-        pqc_strict: pqc, ..CompilePolicy::default()
+        pqc_strict: pqc, release, ..CompilePolicy::default()
     };
     let suite = default_suite();
     let mut unit = registry
@@ -349,6 +347,7 @@ pub fn run_build(
         .map_err(|e| e.to_string())?;
 
     crate::doctor_provenance::attach_ir_provenance(file, &src, &mut unit);
+    lock_pin::apply_r2r_lock(&mut unit.files)?;
     let pass_names = suite.pass_names();
     let manifest = BuildManifest::from_unit(&unit, &policy, &pass_names);
     let manifest_json = manifest
@@ -356,7 +355,6 @@ pub fn run_build(
         .map_err(|e| format!("failed to serialize r2r-manifest.json: {e}"))?;
     unit.files
         .insert("r2r-manifest.json".to_string(), manifest_json);
-    lock_pin::apply_r2r_lock(&mut unit.files)?;
 
     let out_dir = if out.is_empty() {
         let unit_name = if unit.reflection.unit_name.is_empty() {
@@ -374,6 +372,7 @@ pub fn run_build(
         PathBuf::from(out)
     };
 
+    let prev_emitted = r2r_core::read_manifest_artifact_paths(&out_dir);
     let t_write = Instant::now();
     let mut report = if unit.binary_files.is_empty() {
         r2r_core::WriteReport::default()
@@ -385,6 +384,8 @@ pub fn run_build(
         .map_err(|e| format!("failed to write emitted files to `{}`: {e}", out_dir.display()))?;
     report.written += text.written;
     report.unchanged += text.unchanged;
+    r2r_core::prune_stale_emitted_files(&out_dir, &prev_emitted, &unit.files, &unit.binary_files)
+        .map_err(|e| format!("failed to prune stale files in `{}`: {e}", out_dir.display()))?;
     let write_micros = u64::try_from(t_write.elapsed().as_micros()).unwrap_or(u64::MAX);
     unit.profile.phases.push(PhaseRecord {
         name: "write_files".to_string(),
@@ -398,6 +399,7 @@ pub fn run_build(
     let has_cargo_toml = unit.files.contains_key("Cargo.toml");
     if !emit_only && has_cargo_toml {
         let mut cmd = Command::new("cargo");
+        dev_cmd::configure_cargo_dev_env(&mut cmd, release);
         cmd.arg("build");
         if unit.files.contains_key("Cargo.lock") {
             cmd.arg("--locked");
@@ -621,7 +623,8 @@ pub fn run_doctor(format: &str, fips: bool, pqc: bool) -> Result<String, String>
     let provenance_audit = crate::doctor_provenance::discover_and_audit_manifest();
     let ok = tools_ok
         && fips_report.as_ref().is_none_or(|r| r.compiler_ready)
-        && pqc_report.as_ref().is_none_or(|r| r.compiler_ready);
+        && pqc_report.as_ref().is_none_or(|r| r.compiler_ready)
+        && provenance_audit.as_ref().is_none_or(|p| p.passed);
 
     if format == "json" {
         let payload = DoctorJson {
@@ -636,8 +639,9 @@ pub fn run_doctor(format: &str, fips: bool, pqc: bool) -> Result<String, String>
             pqc: pqc_report,
             provenance: provenance_audit,
         };
-        return serde_json::to_string_pretty(&payload)
-            .map_err(|e| format!("failed to serialize doctor JSON: {e}"));
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("failed to serialize doctor JSON: {e}"))?;
+        return if ok { Ok(json) } else { Err(json) };
     }
 
     let mut out = String::new();
@@ -749,7 +753,8 @@ pub fn run_doctor(format: &str, fips: bool, pqc: bool) -> Result<String, String>
     if let Some(prov) = &provenance_audit {
         crate::doctor_provenance::format_doctor_provenance_text(prov, &mut out);
     }
-    Ok(out.trim_end().to_string())
+    let rendered = out.trim_end().to_string();
+    if ok { Ok(rendered) } else { Err(rendered) }
 }
 
 pub fn run_packs(format: &str) -> Result<String, String> {
@@ -883,15 +888,7 @@ pub fn run_new(domain: &str, name: &str, out: &str, force: bool) -> Result<Strin
 }
 
 pub fn run_dev(file: &str, out: &str, release: bool) -> Result<String, String> {
-    let mut argv = vec!["dev".to_string(), file.to_string()];
-    if !out.is_empty() {
-        argv.push("-o".to_string());
-        argv.push(out.to_string());
-    }
-    if release {
-        argv.push("--release".to_string());
-    }
-    exec_ruby_fallback(&argv, Some("`dev` command is not yet native"))
+    dev_cmd::run_dev(file, out, release)
 }
 
 pub fn run_lsp(_stdio: bool) -> Result<String, String> {

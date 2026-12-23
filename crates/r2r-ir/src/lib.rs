@@ -28,12 +28,13 @@ pub use eval::{
     eval_fn, eval_state_invariants, eval_state_new, eval_state_step, EvalConfig,
 };
 pub use eval_gen::{
-    eval_module_laws, gen_value, LawFailure, LawResult, ModuleLawReport, SplitMix64,
+    eval_module_laws, eval_module_states, eval_single_law, gen_value, LawFailure, LawResult,
+    ModuleLawReport, SplitMix64,
     StateCheckResult, DEFAULT_LAW_SEED,
 };
 pub use eval_ops::{EvalError, IrValue};
 pub use expr::{BinOp, IrExpr, IrLit, IrPattern, IrStmt, MatchArm, UnaryOp};
-pub use hash::{canonical_encode, canonical_r2r1_frame, ir_digest, IrDigest};
+pub use hash::{canonical_encode, canonical_r2r1_frame, ir_digest, law_digest, IrDigest};
 pub use module::{validate_module, IrConst, IrFn, IrLaw, IrModule, IrParam, IrState};
 pub use opt::{optimize_and_analyze, optimize_module, OptStats};
 pub use perf::{

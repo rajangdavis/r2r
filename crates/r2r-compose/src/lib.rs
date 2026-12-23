@@ -7,6 +7,7 @@
 
 pub mod analyzer;
 pub mod boundary;
+mod boundary_verify;
 pub mod emit;
 mod emit_direct;
 mod emit_main;
@@ -19,11 +20,15 @@ pub mod packs;
 pub mod reader;
 mod reader_shapes;
 
-pub use analyzer::{analyze, AnalyzedCompose, AnalyzedLink, AnalyzedOp, ExposedOp, PartAnalysis};
+pub use analyzer::{
+    analyze, analyze_with_policy, AnalyzedCompose, AnalyzedLink, AnalyzedOp, ExposedOp,
+    PartAnalysis,
+};
 pub use boundary::{
-    build_boundary_lock, render_boundary_lock, verify_against_lock, BoundaryDigests,
-    BoundaryEntry, BoundaryField, BoundaryLock, BoundaryOp, BoundaryPack,
-    BOUNDARY_LOCK_SCHEMA_VERSION,
+    build_boundary_lock, build_boundary_lock_with_context, discover_lock_context,
+    extract_vetted_ct_primitives, render_boundary_lock, verify_against_lock, verify_self_digest,
+    BoundaryDigests, BoundaryEntry, BoundaryField, BoundaryLock, BoundaryLockContext,
+    BoundaryOp, BoundaryPack, BOUNDARY_LOCK_SCHEMA_VERSION,
 };
 pub use emit::{build_reflection, emit_crate};
 pub use ir::{
@@ -38,7 +43,7 @@ pub use ir::{
 pub use lower_ir::{lower_contract_type, lower_direct_capabilities};
 pub use reader::read;
 
-use r2r_core::{CompileError, Domain, Profiler, ReflectionTable};
+use r2r_core::{CompileError, CompilePolicy, Domain, Profiler, ReflectionTable};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -70,8 +75,17 @@ pub fn check_pure_dsl_parts(
 
 /// Parse and semantically validate a `compose :name do ... end` specification.
 pub fn compile(path: &str, source: &str) -> Result<(ComposeIr, AnalyzedCompose), CompileError> {
+    compile_with_policy(path, source, &CompilePolicy::default())
+}
+
+/// Parse and semantically validate a `compose :name do ... end` specification under `policy`.
+pub fn compile_with_policy(
+    path: &str,
+    source: &str,
+    policy: &CompilePolicy,
+) -> Result<(ComposeIr, AnalyzedCompose), CompileError> {
     let ir = reader::read(path, source)?;
-    let analyzed = analyzer::analyze(&ir)?;
+    let analyzed = analyzer::analyze_with_policy(&ir, policy)?;
     Ok((ir, analyzed))
 }
 
@@ -81,8 +95,18 @@ pub fn compile_profiled(
     source: &str,
     profiler: &mut Profiler,
 ) -> Result<(ComposeIr, AnalyzedCompose), CompileError> {
+    compile_profiled_with_policy(path, source, &CompilePolicy::default(), profiler)
+}
+
+/// Parse and validate a compose specification under `policy` while recording profiler phases.
+pub fn compile_profiled_with_policy(
+    path: &str,
+    source: &str,
+    policy: &CompilePolicy,
+    profiler: &mut Profiler,
+) -> Result<(ComposeIr, AnalyzedCompose), CompileError> {
     let ir = profiler.time("parse_and_read", || reader::read(path, source))?;
-    let analyzed = profiler.time("analyze", || analyzer::analyze(&ir))?;
+    let analyzed = profiler.time("analyze", || analyzer::analyze_with_policy(&ir, policy))?;
     Ok((ir, analyzed))
 }
 
@@ -141,9 +165,24 @@ impl Domain for ComposeDomain {
         source: &str,
         profiler: &mut Profiler,
     ) -> Result<ReflectionTable, CompileError> {
-        let (ir, analyzed) = compile_profiled(path, source, profiler)?;
+        self.compile_check_with_policy(path, source, &CompilePolicy::default(), profiler)
+    }
+
+    fn compile_check_with_policy(
+        &self,
+        path: &str,
+        source: &str,
+        policy: &CompilePolicy,
+        profiler: &mut Profiler,
+    ) -> Result<ReflectionTable, CompileError> {
+        let (ir, analyzed) = compile_profiled_with_policy(path, source, policy, profiler)?;
         check_pure_dsl_parts(&ir, &analyzed, self.provider.as_ref())?;
-        let table = profiler.time("reflect", || emit::build_reflection(&ir, &analyzed));
+        let mut table = profiler.time("reflect", || emit::build_reflection(&ir, &analyzed));
+        if policy.fips_strict || policy.pqc_strict {
+            table.fips_strict |= policy.fips_strict;
+            table.pqc_strict |= policy.pqc_strict;
+            table = table.with_computed_fp();
+        }
         Ok(table)
     }
 
@@ -153,11 +192,37 @@ impl Domain for ComposeDomain {
         source: &str,
         profiler: &mut Profiler,
     ) -> Result<(ReflectionTable, BTreeMap<String, String>), CompileError> {
-        let (ir, analyzed) = compile_profiled(path, source, profiler)?;
-        let table = profiler.time("reflect", || emit::build_reflection(&ir, &analyzed));
-        let files = profiler.time("emit_code", || {
-            emit::emit_crate(&ir, &analyzed, self.provider.as_ref())
-        })?;
+        let (table, files, _) = self.compile_emit_with_binaries(path, source, profiler)?;
         Ok((table, files))
+    }
+
+    fn compile_emit_with_binaries(
+        &self,
+        path: &str,
+        source: &str,
+        profiler: &mut Profiler,
+    ) -> Result<(ReflectionTable, BTreeMap<String, String>, BTreeMap<String, Vec<u8>>), CompileError> {
+        self.compile_emit_with_binaries_and_policy(path, source, &CompilePolicy::default(), profiler)
+    }
+
+    fn compile_emit_with_binaries_and_policy(
+        &self,
+        path: &str,
+        source: &str,
+        policy: &CompilePolicy,
+        profiler: &mut Profiler,
+    ) -> Result<(ReflectionTable, BTreeMap<String, String>, BTreeMap<String, Vec<u8>>), CompileError> {
+        let (ir, analyzed) = compile_profiled_with_policy(path, source, policy, profiler)?;
+        check_pure_dsl_parts(&ir, &analyzed, self.provider.as_ref())?;
+        let mut table = profiler.time("reflect", || emit::build_reflection(&ir, &analyzed));
+        if policy.fips_strict || policy.pqc_strict {
+            table.fips_strict |= policy.fips_strict;
+            table.pqc_strict |= policy.pqc_strict;
+            table = table.with_computed_fp();
+        }
+        let (files, binaries) = profiler.time("emit_code", || {
+            emit::emit_crate_with_binaries(&ir, &analyzed, self.provider.as_ref())
+        })?;
+        Ok((table, files, binaries))
     }
 }

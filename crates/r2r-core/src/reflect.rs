@@ -20,6 +20,8 @@ pub enum Effect {
     Elicit,
     Crypto,
     Proc,
+    Secret,
+    ConstantTime,
 }
 
 impl Effect {
@@ -38,6 +40,8 @@ impl Effect {
             "elicit" => Some(Effect::Elicit),
             "crypto" => Some(Effect::Crypto),
             "proc" => Some(Effect::Proc),
+            "secret" => Some(Effect::Secret),
+            "constant_time" => Some(Effect::ConstantTime),
             _ => None,
         }
     }
@@ -74,6 +78,8 @@ impl Effect {
             Effect::Elicit => r2r_zero::EffectMask::ELICIT,
             Effect::Crypto => r2r_zero::EffectMask::CRYPTO,
             Effect::Proc => r2r_zero::EffectMask::PROC,
+            Effect::Secret => r2r_zero::EffectMask::SECRET,
+            Effect::ConstantTime => r2r_zero::EffectMask::CONSTANT_TIME,
         }
     }
 
@@ -99,6 +105,8 @@ impl fmt::Display for Effect {
             Effect::Elicit => "elicit",
             Effect::Crypto => "crypto",
             Effect::Proc => "proc",
+            Effect::Secret => "secret",
+            Effect::ConstantTime => "constant_time",
         };
         f.write_str(s)
     }

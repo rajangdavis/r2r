@@ -1,7 +1,7 @@
 use crate::body::control::strip_single_outer_parens;
 use crate::body::result_enum::owned_expr;
 use crate::body::{BodyCompiler, LoweredExpr, MAX_EXACT_F64_INT};
-use crate::diagnostic::CompileError;
+use crate::diagnostic::{CompileError, Fix};
 use crate::domain::BodyExtension;
 use crate::types::{ScalarType, Type};
 
@@ -236,13 +236,19 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                     true,
                 ))
             }
+            _ if matches!(expr.ty, Type::Opt(_) | Type::Nil) && !matches!(target, Type::Opt(_)) => {
+                let related = self.nil_origin_related(expr.source_var.as_deref());
+                let fixes = self.nil_default_fixes(loc, &expr.ty, target);
+                Err(self.bad_with_context(
+                    loc,
+                    format!("type mismatch: expected `{}`, got `{}`", target.rust_type(), expr.ty.rust_type()),
+                    related,
+                    fixes,
+                ))
+            }
             _ => Err(self.bad(
                 loc,
-                format!(
-                    "type mismatch: expected `{}`, got `{}`",
-                    target.rust_type(),
-                    expr.ty.rust_type()
-                ),
+                format!("type mismatch: expected `{}`, got `{}`", target.rust_type(), expr.ty.rust_type()),
             )),
         }
     }
@@ -383,6 +389,20 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         lhs: LoweredExpr,
         rhs: LoweredExpr,
     ) -> Result<LoweredExpr, CompileError> {
+        self.check_secret_binary_op(loc, op, &lhs.ty, &rhs.ty)?;
+        if is_duration(&lhs.ty) && is_duration(&rhs.ty) {
+            match op {
+                "+" => return Ok(LoweredExpr::new(format!("{}.saturating_add({})", lhs.wrap(), rhs.wrap()), duration_type(), true)),
+                "-" => return Ok(LoweredExpr::new(format!("{}.saturating_sub({})", lhs.wrap(), rhs.wrap()), duration_type(), true)),
+                "==" | "!=" | "<" | "<=" | ">" | ">=" => return Ok(LoweredExpr::new(format!("({} {op} {})", lhs.wrap(), rhs.wrap()), Type::bool(), true)),
+                _ => {}
+            }
+        }
+        if op == "*" && is_duration(&lhs.ty) && matches!(rhs.ty, Type::Scalar(ScalarType::I32 | ScalarType::I64) | Type::IntLit) {
+            let rc = if rhs.ty == Type::IntLit { typed_int_lit_code(&rhs, &Type::i64()) } else { rhs.wrap() };
+            return Ok(LoweredExpr::new(format!("{}.saturating_mul(u32::try_from({rc}.max(0)).unwrap_or(u32::MAX))", lhs.wrap()), duration_type(), true));
+        }
+
         // String concatenation
         if op == "+" && is_string_like(&lhs.ty) && is_string_like(&rhs.ty) {
             return Ok(LoweredExpr::new(
@@ -528,6 +548,24 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         ))
     }
 
+    fn nil_default_fixes(&self, loc: &ruby_prism::Location<'_>, src_ty: &Type, target: &Type) -> Vec<Fix> {
+        let Type::Opt(inner) = src_ty else { return Vec::new(); };
+        if **inner != *target { return Vec::new(); }
+        let (start, end) = crate::prism_util::loc_byte_range(self.config.source, loc);
+        let slice = self.config.source.get(start..end).unwrap_or("").trim();
+        if slice.is_empty() || slice.contains('\n') { return Vec::new(); }
+        let (def, label) = match target {
+            Type::Scalar(ScalarType::String) => ("\"\"", "provide default empty string with `|| \"\"`"),
+            Type::Scalar(ScalarType::I32 | ScalarType::I64) => ("0", "provide default `0` with `|| 0`"),
+            Type::Scalar(ScalarType::F64) => ("0.0", "provide default `0.0` with `|| 0.0`"),
+            Type::Scalar(ScalarType::Bool) => ("false", "provide default `false` with `|| false`"),
+            _ => return Vec::new(),
+        };
+        let lhs = if slice.chars().any(char::is_whitespace) { format!("({slice})") } else { slice.to_string() };
+        let span = crate::prism_util::node_span(&self.index, self.config.source, loc);
+        vec![Fix { span, replacement: format!("{lhs} || {def}"), label: label.to_string() }]
+    }
+
     fn unify_result_slot(
         &self,
         loc: &ruby_prism::Location<'_>,
@@ -566,6 +604,14 @@ pub(crate) fn finalize_inferred_type(ty: Type) -> Type {
     }
 }
 
+
+fn duration_type() -> Type {
+    Type::Opaque("std::time::Duration".to_string())
+}
+
+fn is_duration(ty: &Type) -> bool {
+    matches!(ty, Type::Opaque(n) if n == "std::time::Duration")
+}
 
 pub(super) fn is_string_like(ty: &Type) -> bool {
     *ty == Type::string() || matches!(ty, Type::Enum { scalar: ScalarType::String, .. })

@@ -38,7 +38,7 @@ pub fn record_span_with_context(
     }
     let attrs_val = ::serde_json::Value::Object(attrs_obj);
 
-    if std::env::var("TRAX_OTEL_LOG").ok().as_deref() != Some("off") {
+    if std::env::var("SOKURYU_OTEL_LOG").ok().as_deref() != Some("off") {
         let record = ::serde_json::json!({
             "otel": "1.0",
             "service": svc,
@@ -247,7 +247,7 @@ pub async fn apply_trace(
     let span_name = format!("HTTP {method} {path}");
     let svc = service_name();
 
-    if std::env::var("TRAX_OTEL_LOG").ok().as_deref() != Some("off") {
+    if std::env::var("SOKURYU_OTEL_LOG").ok().as_deref() != Some("off") {
         let record = ::serde_json::json!({
             "otel": "1.0",
             "service": svc,

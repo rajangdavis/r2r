@@ -6,7 +6,7 @@ use r2r_core::profile::Profiler;
 use r2r_core::reflect::Effect;
 use r2r_hyper::TlsProfile;
 use r2r_sql::SqlAdapter;
-mod common;
+use crate::common;
 
 #[test]
 fn starter_application_hello_web() {
@@ -292,8 +292,82 @@ end
         forbid_impure_laws: true,
         fips_strict: true,
         pqc_strict: true,
+        release: false,
     };
     InvariantSuite::default_universal().run(&table, &files, &policy).unwrap();
+    let lock = files.get("Cargo.lock").expect("fortress_web Cargo.lock must be emitted");
+    assert!(lock.contains("name = \"aws-lc-rs\"\nversion = \"1.20.0\""));
+    assert!(lock.contains("name = \"aws-lc-fips-sys\"\nversion = \"0.14.6\""));
+    let fdir = make_temp_app_dir("fortress_web_oracle");
+    for (rel, content) in &files {
+        let full = fdir.join(rel);
+        if let Some(p) = full.parent() { std::fs::create_dir_all(p).unwrap(); }
+        std::fs::write(full, content).unwrap();
+    }
+    assert_cargo_locked_offline(&fdir, "fortress_web", lock);
+    assert_cargo_check_deny_warnings(&fdir, "fortress_web");
+    let _ = std::fs::remove_dir_all(&fdir);
+}
+
+#[test]
+fn fips_pqc_aws_lc_rs_locked_offline_compile_oracle() {
+    let src = r##"
+application "fips_pqc_oracle", version: "1.0.0" do
+  set :rust, :none
+  set :fips, :strict
+  set :pqc, :strict
+  set :force_ssl, true
+  set :port, 8443
+  tls :rustls_fips_pqc_hybrid, cert_env: "APP_CERT", key_env: "APP_KEY"
+  get "/" do
+    render json: { status: "ok" }
+  end
+end
+"##;
+    let ir = compile("fips_pqc_oracle.rbst", src).unwrap();
+    let table = build_reflection(&ir);
+    let files = emit_files(&ir);
+    let policy = CompilePolicy {
+        forbid_rust_escape: true,
+        forbid_vacuous_laws: true,
+        forbid_impure_laws: true,
+        fips_strict: true,
+        pqc_strict: true,
+        release: false,
+    };
+    InvariantSuite::default_universal().run(&table, &files, &policy).unwrap();
+    let lock = files.get("Cargo.lock").expect("FIPS+PQC oracle Cargo.lock must be emitted");
+    assert!(lock.contains("name = \"aws-lc-rs\"\nversion = \"1.20.0\""));
+    assert!(lock.contains("name = \"aws-lc-fips-sys\"\nversion = \"0.14.6\""));
+    let dir = make_temp_app_dir("fips_pqc_compile_oracle");
+    for (rel, content) in &files {
+        let full = dir.join(rel);
+        if let Some(p) = full.parent() { std::fs::create_dir_all(p).unwrap(); }
+        std::fs::write(full, content).unwrap();
+    }
+    assert_cargo_locked_offline(&dir, "FIPS+PQC oracle", lock);
+    let tree = common::run_cargo_offline_first(
+        &["tree", "--locked", "-e", "normal"],
+        &dir.join("Cargo.toml"),
+        None,
+        false,
+    );
+    assert!(
+        tree.status.success(),
+        "FIPS+PQC oracle cargo tree --locked --offline -e normal failed:\n{}",
+        String::from_utf8_lossy(&tree.stderr)
+    );
+    let tree_out = String::from_utf8_lossy(&tree.stdout);
+    assert!(
+        tree_out.contains("aws-lc-fips-sys v0.14.6"),
+        "FIPS+PQC normal dep tree must include aws-lc-fips-sys v0.14.6:\n{tree_out}"
+    );
+    assert!(
+        !tree_out.contains("ring v"),
+        "FIPS+PQC normal dep tree must NOT include ring:\n{tree_out}"
+    );
+    assert_cargo_check_deny_warnings(&dir, "FIPS+PQC oracle");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1149,7 +1223,7 @@ end
 
     let files = emit_files(&ir);
     let cargo_toml = &files["Cargo.toml"];
-    assert!(cargo_toml.contains("rusqlite = { version = \"0.42\", features = [\"bundled\"] }"));
+    assert!(cargo_toml.contains("rusqlite = { version = \"0.42\", features = [\"bundled\", \"hooks\"] }"));
     assert!(!cargo_toml.contains("sqlx"));
 
     let main_rs = &files["src/main.rs"];
@@ -1265,6 +1339,7 @@ fn non_sql_lockfile_pin_has_zero_sql_crate_leakage() {
         "name = \"sqlx\"",
         "name = \"sqlx-core\"",
         "name = \"sqlx-mysql\"",
+        "name = \"sqlx-postgres\"",
         "version = \"2.0.119\"",
         "version = \"0.52.0\"",
     ] {
@@ -1306,11 +1381,22 @@ end
     let cargo = &files["Cargo.toml"];
     assert!(cargo.contains("\"postgres\""), "postgres feature missing: {cargo}");
     assert!(!cargo.contains("rusqlite"), "postgres app must not pull rusqlite: {cargo}");
-    assert!(!files.contains_key("Cargo.lock"), "Postgres lock omitted until sqlx-postgres vetted");
+    let pg_lock = files.get("Cargo.lock").expect("Postgres Cargo.lock must be emitted");
+    assert!(pg_lock.contains("name = \"sqlx-postgres\"\nversion = \"0.9.1\""));
+    assert!(!pg_lock.contains("name = \"sqlx-mysql\""), "Postgres-only lock must omit sqlx-mysql");
+    let pg_dir = make_temp_app_dir("pg_wire_oracle");
+    for (rel, content) in &files {
+        let full = pg_dir.join(rel);
+        if let Some(p) = full.parent() { std::fs::create_dir_all(p).unwrap(); }
+        std::fs::write(full, content).unwrap();
+    }
+    assert_cargo_locked_offline(&pg_dir, "Postgres", pg_lock);
+    assert_cargo_check_deny_warnings(&pg_dir, "Postgres");
+    let _ = std::fs::remove_dir_all(&pg_dir);
 
     let main_rs = &files["src/main.rs"];
     assert!(main_rs.contains("db::open_db().await"));
-    assert!(main_rs.contains("cache::TraxCache::new(db.pool().clone()"));
+    assert!(main_rs.contains("cache::SokuryuCache::new(db.pool().clone()"));
     assert!(main_rs.contains("jobs::DurableJobStore::new(db.pool().clone())"));
     assert!(files["src/db.rs"].contains("::sqlx::PgPool"));
     assert!(files["src/db.rs"].contains("$1"), "postgres placeholders must be $1..$N");
@@ -1335,5 +1421,299 @@ end
     let mixed_cargo = &mixed_files["Cargo.toml"];
     assert!(mixed_cargo.contains("\"mysql\""), "mysql feature dropped: {mixed_cargo}");
     assert!(mixed_cargo.contains("\"postgres\""), "postgres feature dropped: {mixed_cargo}");
-    assert!(!mixed_files.contains_key("Cargo.lock"));
+    let mixed_lock = mixed_files.get("Cargo.lock").expect("Mixed sqlx Cargo.lock must be emitted");
+    assert!(mixed_lock.contains("name = \"sqlx-postgres\"\nversion = \"0.9.1\""));
+    assert!(mixed_lock.contains("name = \"sqlx-mysql\"\nversion = \"0.9.1\""));
 }
+
+#[test]
+fn wave_b_zero_alloc_cache_key_etag_and_oncelock_settings() {
+    let src = r##"
+application "wave_b_opt", version: "0.1.0" do
+  set :rust, :none
+  setting :secret_key, env: "WAVE_B_SECRET_KEY", default: "0123456789abcdef0123456789abcdef"
+  setting :site_name, env: "WAVE_B_SITE_NAME", default: "chirps"
+  setting :max_items, env: "WAVE_B_MAX_ITEMS", type: :i64, default: 42
+  setting :page_size, env: "WAVE_B_PAGE_SIZE", type: :i32, default: 10
+  setting :ratio, env: "WAVE_B_RATIO", type: :f64, default: "1.5"
+  setting :feature_flag, env: "WAVE_B_FLAG", type: :bool, default: true
+  use_layer :front, cache_mb: 4
+  cookies secret: :secret_key, format: :rails7
+
+  get "/cached", cache: :private do
+    render json: {
+      site: setting(:site_name),
+      max: setting(:max_items),
+      page: setting(:page_size),
+      ratio: setting(:ratio),
+      flag: setting(:feature_flag),
+      signed: cookie(:sid, signed: true) || "none"
+    }
+  end
+
+  get "/etag-demo" do
+    etag "\"v1\""
+    text("ok")
+  end
+end
+"##;
+    let ir = compile("wave_b_opt.rbst", src).unwrap();
+    let mut files = emit_files(&ir);
+
+    let cache_rs = &files["src/response_cache.rs"];
+    assert!(cache_rs.contains("fn fnv_update(hash: &mut u64, bytes: &[u8])"));
+    assert!(cache_rs.contains("eq_ignore_ascii_case(b\"gzip\")"));
+    assert!(!cache_rs.contains("fn fnv_hex("));
+    assert!(!cache_rs.contains("to_ascii_lowercase().contains(\"gzip\")"));
+
+    let cp5c_rs = &files["src/cp5c_rt.rs"];
+    assert!(cp5c_rs.contains("ETAG_ROUTES.iter().find(|(p, _)| route_pattern_matches(p, req.uri().path()))"));
+    assert!(!cp5c_rs.contains("req.uri().path().to_string()"));
+
+    let routes_rs = &files["src/routes.rs"];
+    assert!(routes_rs.contains("#[cfg(not(test))]"));
+    assert!(routes_rs.contains("std::sync::OnceLock<i64>"));
+    assert!(routes_rs.contains("std::sync::OnceLock<String>"));
+    assert!(routes_rs.contains("#[cfg(test)]"));
+
+    let crypto_rs = &files["src/rails_crypto.rs"];
+    assert!(crypto_rs.contains("#[cfg(not(test))]"));
+    assert!(crypto_rs.contains("OnceLock<std::sync::RwLock<std::collections::HashMap<String, Vec<u8>>>>"));
+    assert!(crypto_rs.contains("#[cfg(test)]"));
+
+    let app_dir = make_temp_app_dir("wave_b_opt");
+    for (rel, content) in &files {
+        let full = app_dir.join(rel);
+        if let Some(p) = full.parent() { std::fs::create_dir_all(p).unwrap(); }
+        std::fs::write(full, content).unwrap();
+    }
+    assert_cargo_check_deny_warnings(&app_dir, "wave_b_opt");
+
+    files.get_mut("src/main.rs").unwrap().push_str(WAVE_B_LIVE_TESTS);
+    std::fs::write(app_dir.join("src/main.rs"), &files["src/main.rs"]).unwrap();
+    let target_dir = common::shared_emitted_target_dir();
+    let test_out = common::run_cargo_offline_first(&["test", "--locked"], &app_dir.join("Cargo.toml"), Some(&target_dir), true);
+    let stdout = String::from_utf8_lossy(&test_out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&test_out.stderr).to_string();
+    if test_out.status.success() {
+        let _ = std::fs::remove_dir_all(&app_dir);
+    }
+    assert!(test_out.status.success(), "wave_b_opt failed cargo test --locked:\n{stdout}\n{stderr}");
+}
+
+const WAVE_B_LIVE_TESTS: &str = r##"
+#[cfg(test)]
+mod wave_b_live_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn ref_fnv(gzip: bool, cookie: &str, turbo: &str, accept: &str) -> String {
+        let mut v = Vec::new();
+        v.push(if gzip { b'1' } else { b'0' });
+        v.push(0);
+        v.extend_from_slice(cookie.as_bytes());
+        v.push(0);
+        v.extend_from_slice(turbo.as_bytes());
+        v.push(0);
+        v.extend_from_slice(accept.as_bytes());
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in v { h ^= u64::from(b); h = h.wrapping_mul(0x0000_0100_0000_01b3); }
+        format!("{h:016x}")
+    }
+
+    #[test]
+    fn cache_key_matches_ref_and_case_insensitive_gzip() {
+        let mut h1 = axum::http::HeaderMap::new();
+        h1.insert(axum::http::header::COOKIE, "sid=abc".parse().unwrap());
+        h1.insert("turbo-frame", "feed".parse().unwrap());
+        h1.insert(axum::http::header::ACCEPT, "text/html".parse().unwrap());
+        h1.insert(axum::http::header::ACCEPT_ENCODING, "br, GZip, deflate".parse().unwrap());
+        let k1 = response_cache::cache_key("GET", "/posts", Some("p=2"), &h1);
+        assert_eq!(k1, format!("GET /posts?p=2#{}", ref_fnv(true, "sid=abc", "feed", "text/html")));
+
+        let mut h2 = h1.clone();
+        h2.insert(axum::http::header::ACCEPT_ENCODING, "br".parse().unwrap());
+        let k2 = response_cache::cache_key("GET", "/posts", None, &h2);
+        assert_eq!(k2, format!("GET /posts?#{}", ref_fnv(false, "sid=abc", "feed", "text/html")));
+        assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn setting_secret_bytes_tracks_live_env_in_test_cfg() {
+        let k = "WAVE_B_LIVE_SEC_TEST";
+        std::env::remove_var(k);
+        assert_eq!(rails_crypto::setting_secret_bytes(k, Some("def")), b"def");
+        std::env::set_var(k, "");
+        assert_eq!(rails_crypto::setting_secret_bytes(k, Some("def")), b"def");
+        std::env::set_var(k, "override");
+        assert_eq!(rails_crypto::setting_secret_bytes(k, Some("def")), b"override");
+        std::env::remove_var(k);
+    }
+
+    #[tokio::test]
+    async fn settings_live_env_and_etag_route_work_end_to_end() {
+        std::env::set_var("WAVE_B_SITE_NAME", "custom-site");
+        std::env::set_var("WAVE_B_MAX_ITEMS", "99");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes::router().layer(axum::middleware::from_fn(cp5c_rt::etag_middleware));
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let req_raw = |raw: String| tokio::task::spawn_blocking(move || {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let r1 = req_raw("GET /cached HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_string()).await.unwrap();
+        assert!(r1.contains("\"site\":\"custom-site\""), "r1={r1}");
+        assert!(r1.contains("\"max\":99"), "r1={r1}");
+        std::env::set_var("WAVE_B_SITE_NAME", "");
+        let r2 = req_raw("GET /cached HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_string()).await.unwrap();
+        assert!(r2.contains("\"site\":\"\""), "empty env preserves empty string: {r2}");
+        std::env::remove_var("WAVE_B_SITE_NAME");
+        std::env::remove_var("WAVE_B_MAX_ITEMS");
+        let r3 = req_raw("GET /etag-demo HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"v1\"\r\nConnection: close\r\n\r\n".to_string()).await.unwrap();
+        assert!(r3.starts_with("HTTP/1.1 304"), "r3={r3}");
+    }
+}
+"##;
+
+
+#[test]
+fn wave_c_runtime_perf_oracles() {
+    let src = r##"
+application "wave_c_opt", version: "0.1.0" do
+  set :rust, :none
+  setting :secret_key, env: "WAVE_C_SECRET_KEY", default: "0123456789abcdef0123456789abcdef"
+  cookies secret: :secret_key, format: :rails7
+
+  post "/plain" do
+    render json: { plain: plain_text(params[:body]) }
+  end
+end
+"##;
+    let ir = compile("wave_c_opt.rbst", src).unwrap();
+    let mut files = emit_files(&ir);
+
+    let san_rs = &files["src/sanitizer.rs"];
+    assert!(san_rs.contains("fn unescape_basic_html(s: &str) -> String"));
+    assert!(san_rs.contains(".or_else(|| html.strip_prefix(\"<p>\").and_then(|s| s.strip_suffix(\"</p>\")))"));
+    assert!(!san_rs.contains(".replace(\"&nbsp;\""));
+
+    assert!(files["Cargo.toml"].contains("getrandom = \"0.3\""));
+    let wr_rs = &files["src/web_runtime.rs"];
+    assert!(wr_rs.contains("getrandom::fill"));
+    assert!(!wr_rs.contains("URANDOM_BUF"));
+    assert!(wr_rs.contains("fn r2r_fmt_utc_ms(ms: i64, iso: bool) -> String"));
+    assert!(!wr_rs.contains("format!(\"{:02x}{:02x}"));
+
+    let app_dir = make_temp_app_dir("wave_c_opt");
+    for (rel, content) in &files {
+        let full = app_dir.join(rel);
+        if let Some(p) = full.parent() { std::fs::create_dir_all(p).unwrap(); }
+        std::fs::write(full, content).unwrap();
+    }
+    assert_cargo_check_deny_warnings(&app_dir, "wave_c_opt");
+
+    files.get_mut("src/main.rs").unwrap().push_str(WAVE_C_LIVE_TESTS);
+    std::fs::write(app_dir.join("src/main.rs"), &files["src/main.rs"]).unwrap();
+    let target_dir = common::shared_emitted_target_dir();
+    let test_out = common::run_cargo_offline_first(&["test", "--locked"], &app_dir.join("Cargo.toml"), Some(&target_dir), true);
+    let stdout = String::from_utf8_lossy(&test_out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&test_out.stderr).to_string();
+    if test_out.status.success() {
+        let _ = std::fs::remove_dir_all(&app_dir);
+    }
+    assert!(test_out.status.success(), "wave_c_opt failed cargo test --locked:\n{stdout}\n{stderr}");
+}
+
+const WAVE_C_LIVE_TESTS: &str = r##"
+#[cfg(test)]
+mod wave_c_live_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn plain_text_single_pass_and_fast_paths() {
+        assert_eq!(sanitizer::plain_text("  hello world  "), "hello world");
+        assert_eq!(sanitizer::plain_text("<div>  fast div  </div>"), "fast div");
+        assert_eq!(sanitizer::plain_text("<p>  fast paragraph  </p>"), "fast paragraph");
+        assert_eq!(sanitizer::plain_text("<p><span>nested</span></p>"), "nested");
+        assert_eq!(
+            sanitizer::plain_text("<p>a&nbsp;b &lt;c&gt; &quot;d&quot; &#39;e&#39; &#x27;f&#x27; &amp; g</p>"),
+            "a\u{a0}b <c> \"d\" 'e' 'f' & g"
+        );
+        assert_eq!(
+            sanitizer::plain_text("<p>&amp;lt;script&amp;gt; &amp;amp; &amp;nbsp;</p>"),
+            "&lt;script&gt; &amp; &nbsp;"
+        );
+        assert_eq!(sanitizer::plain_text("<p>&unknown; &amp;</p>"), "&unknown; &");
+        assert_eq!(sanitizer::plain_text("  &nbsp;  "), "\u{a0}");
+        assert_eq!(sanitizer::plain_text("  &lt;x&gt;\t"), "<x>");
+        assert_eq!(sanitizer::plain_text("<p>café &amp; crème</p>"), "café & crème");
+    }
+
+    #[test]
+    fn random_uuid_and_token_format_and_uniqueness() {
+        let mut uuids = HashSet::new();
+        for _ in 0..300 {
+            let u = web_runtime::r2r_random_uuid();
+            assert_eq!(u.len(), 36, "uuid={u}");
+            let b = u.as_bytes();
+            for (i, &c) in b.iter().enumerate() {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    assert_eq!(c, b'-', "uuid={u}");
+                } else {
+                    assert!(c.is_ascii_digit() || (b'a'..=b'f').contains(&c), "non-hex in {u}");
+                }
+            }
+            assert_eq!(b[14], b'4', "v4 version nibble in {u}");
+            assert!(matches!(b[19], b'8' | b'9' | b'a' | b'b'), "RFC 4122 variant nibble in {u}");
+            assert!(uuids.insert(u), "duplicate uuid");
+        }
+        let mut tokens = HashSet::new();
+        for _ in 0..100 {
+            let t = web_runtime::r2r_random_token();
+            assert_eq!(t.len(), 32, "token={t}");
+            assert!(t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'), "token={t}");
+            assert!(tokens.insert(t), "duplicate token");
+        }
+        for _ in 0..40 {
+            let code = web_runtime::r2r_random_code(128, 0);
+            assert_eq!(code.len(), 128);
+        }
+    }
+
+    #[test]
+    fn utc_now_and_utc_ago_exact_formatting() {
+        let epoch = web_runtime::R2rUtcNow { ms: 0 };
+        assert_eq!(epoch.to_s(), "1970-01-01 00:00:00.000");
+        assert_eq!(epoch.iso8601(), "1970-01-01T00:00:00.000Z");
+
+        let leap = web_runtime::R2rUtcNow { ms: 1_709_210_096_789 };
+        assert_eq!(leap.to_s(), "2024-02-29 12:34:56.789");
+        assert_eq!(leap.iso8601(), "2024-02-29T12:34:56.789Z");
+
+        let pre = web_runtime::R2rUtcNow { ms: -1 };
+        assert_eq!(pre.to_s(), "1969-12-31 23:59:59.999");
+        assert_eq!(pre.iso8601(), "1969-12-31T23:59:59.999Z");
+
+        let y9999 = web_runtime::R2rUtcNow { ms: 253_402_300_799_999 };
+        assert_eq!(y9999.to_s(), "9999-12-31 23:59:59.999");
+        assert_eq!(y9999.iso8601(), "9999-12-31T23:59:59.999Z");
+
+        let y10000 = web_runtime::R2rUtcNow { ms: 253_402_300_800_000 };
+        assert_eq!(y10000.to_s(), "10000-01-01 00:00:00.000");
+        assert_eq!(y10000.iso8601(), "10000-01-01T00:00:00.000Z");
+
+        let ago = web_runtime::r2r_utc_ago(3600);
+        assert_eq!(ago.len(), 23, "ago={ago}");
+        let ab = ago.as_bytes();
+        assert_eq!((ab[4], ab[7], ab[10], ab[13], ab[16], ab[19]), (b'-', b'-', b' ', b':', b':', b'.'));
+        assert_eq!(web_runtime::r2r_utc_ago(i64::MAX), "1970-01-01 00:00:00.000");
+        let future = web_runtime::r2r_utc_ago(i64::MIN);
+        assert!(future.len() >= 23, "future={future}");
+    }
+}
+"##;

@@ -136,9 +136,6 @@ fn db_col_ordinal(cols: &[::sqlx::mysql::MySqlColumn], name: &str) -> Result<usi
 
 #[allow(dead_code)]
 fn db_get_borrowed_str<'r>(row: &'r ::sqlx::mysql::MySqlRow, idx: usize) -> Result<BorrowedStr<'r>, ::sqlx::Error> {
-    if let Ok(s) = ::sqlx::Row::try_get::<&'r str, usize>(row, idx) {
-        return Ok(BorrowedStr::Borrowed(s));
-    }
     if let Ok(raw) = ::sqlx::Row::try_get_raw(row, idx) {
         if !::sqlx::ValueRef::is_null(&raw) {
             let kind: u8 = {
@@ -146,15 +143,32 @@ fn db_get_borrowed_str<'r>(row: &'r ::sqlx::mysql::MySqlRow, idx: usize) -> Resu
                 match ::sqlx::TypeInfo::name(&*ti) {
                     "DATE" => 1,
                     "DATETIME" | "TIMESTAMP" => 2,
+                    "VARCHAR" | "CHAR" | "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM" | "SET" => 3,
                     _ => 0,
                 }
             };
-            if kind == 1 || kind == 2 {
-                if let Some((buf, len)) = db_decode_mysql_datetime_buf(raw, kind == 1) {
-                    return Ok(BorrowedStr::Inline { buf, len });
+            match kind {
+                1 => {
+                    if let Some((buf, len)) = db_decode_mysql_datetime_buf(raw, true) {
+                        return Ok(BorrowedStr::Inline { buf, len });
+                    }
                 }
+                2 => {
+                    if let Some((buf, len)) = db_decode_mysql_datetime_buf(raw, false) {
+                        return Ok(BorrowedStr::Inline { buf, len });
+                    }
+                }
+                3 => {
+                    if let Ok(s) = <&'r str as ::sqlx::Decode<'r, ::sqlx::MySql>>::decode(raw) {
+                        return Ok(BorrowedStr::Borrowed(s));
+                    }
+                }
+                _ => {}
             }
         }
+    }
+    if let Ok(s) = ::sqlx::Row::try_get::<&'r str, usize>(row, idx) {
+        return Ok(BorrowedStr::Borrowed(s));
     }
     db_get_string(row, idx).map(BorrowedStr::Owned)
 }
@@ -170,13 +184,27 @@ fn db_get_opt_borrowed_str<'r>(row: &'r ::sqlx::mysql::MySqlRow, idx: usize) -> 
             match ::sqlx::TypeInfo::name(&*ti) {
                 "DATE" => 1,
                 "DATETIME" | "TIMESTAMP" => 2,
+                "VARCHAR" | "CHAR" | "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM" | "SET" => 3,
                 _ => 0,
             }
         };
-        if kind == 1 || kind == 2 {
-            if let Some((buf, len)) = db_decode_mysql_datetime_buf(raw, kind == 1) {
-                return Ok(Some(BorrowedStr::Inline { buf, len }));
+        match kind {
+            1 => {
+                if let Some((buf, len)) = db_decode_mysql_datetime_buf(raw, true) {
+                    return Ok(Some(BorrowedStr::Inline { buf, len }));
+                }
             }
+            2 => {
+                if let Some((buf, len)) = db_decode_mysql_datetime_buf(raw, false) {
+                    return Ok(Some(BorrowedStr::Inline { buf, len }));
+                }
+            }
+            3 => {
+                if let Ok(s) = <&'r str as ::sqlx::Decode<'r, ::sqlx::MySql>>::decode(raw) {
+                    return Ok(Some(BorrowedStr::Borrowed(s)));
+                }
+            }
+            _ => {}
         }
     }
     if let Ok(opt) = ::sqlx::Row::try_get::<Option<&'r str>, usize>(row, idx) {

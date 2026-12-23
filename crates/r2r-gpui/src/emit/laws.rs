@@ -46,7 +46,7 @@ pub fn emit_laws_rs_for(ir: &UiIr, composed: bool) -> String {
         let mod_snake = camel_to_snake(&spec.module_name);
         for (idx, ex) in spec.examples.iter().enumerate() {
             let Some(bfn) = spec.fns.get(&ex.method).filter(|f| !f.effect) else { continue };
-            let Some(ret_ty) = bfn.returns else { continue };
+            let Some(ref ret_ty) = bfn.returns else { continue };
             let test_name = format!(
                 "binding_{}_{}_example_{}",
                 sanitize_ident(&mod_snake),
@@ -54,7 +54,7 @@ pub fn emit_laws_rs_for(ir: &UiIr, composed: bool) -> String {
                 idx + 1
             );
             let args: Vec<String> = ex.args.iter().zip(bfn.params.iter())
-                .map(|(lit, p)| render_binding_arg(lit, p.ty)).collect();
+                .map(|(lit, p)| render_binding_arg(lit, &p.ty)).collect();
             let expect = render_binding_expect(&ex.expect, ret_ty);
             let _ = writeln!(out, "#[test]");
             let _ = writeln!(out, "fn {test_name}() {{");
@@ -139,7 +139,7 @@ fn gen_param_expr(ty: &Type, case_var: &str) -> String {
     }
 }
 
-fn render_binding_arg(lit: &BindingLiteral, ty: BindingTy) -> String {
+fn render_binding_arg(lit: &BindingLiteral, ty: &BindingTy) -> String {
     match (lit, ty) {
         (BindingLiteral::String(s), BindingTy::String) => rust_string_literal(s),
         (BindingLiteral::I64(v), BindingTy::I64) => format!("{v}i64"),
@@ -150,7 +150,7 @@ fn render_binding_arg(lit: &BindingLiteral, ty: BindingTy) -> String {
     }
 }
 
-fn render_binding_expect(lit: &BindingLiteral, ty: BindingTy) -> String {
+fn render_binding_expect(lit: &BindingLiteral, ty: &BindingTy) -> String {
     match (lit, ty) {
         (BindingLiteral::String(s), BindingTy::String) => format!("String::from({})", rust_string_literal(s)),
         (BindingLiteral::I64(v), BindingTy::I64) => format!("{v}i64"),

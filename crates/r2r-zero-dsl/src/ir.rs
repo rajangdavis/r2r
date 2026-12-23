@@ -15,6 +15,7 @@ pub enum ZeroType {
     F32,
     F64,
     Bytes(usize),
+    SecretBytes(usize),
     Array(Box<ZeroType>, usize),
     Named(String),
 }
@@ -34,6 +35,7 @@ impl ZeroType {
             ZeroType::F32 => "f32".to_string(),
             ZeroType::F64 => "f64".to_string(),
             ZeroType::Bytes(n) => format!("bytes{n}"),
+            ZeroType::SecretBytes(n) => format!("secret_bytes{n}"),
             ZeroType::Array(elem, n) => format!("[{}; {n}]", elem.as_dsl()),
             ZeroType::Named(name) => name.clone(),
         }
@@ -53,6 +55,7 @@ impl ZeroType {
             ZeroType::F32 => "f32".to_string(),
             ZeroType::F64 => "f64".to_string(),
             ZeroType::Bytes(n) => format!("[u8; {n}]"),
+            ZeroType::SecretBytes(n) => format!("R2rZeroSecretBytes<{n}>"),
             ZeroType::Array(elem, n) => format!("[{}; {n}]", elem.rust_type()),
             ZeroType::Named(name) => name.clone(),
         }
@@ -61,6 +64,16 @@ impl ZeroType {
     /// Returns `true` for IEEE-754 floating-point types.
     pub fn is_float(&self) -> bool {
         matches!(self, ZeroType::F32 | ZeroType::F64)
+    }
+
+    /// Returns `true` for constant-time scrubbed secret byte buffers.
+    pub fn is_secret(&self) -> bool {
+        matches!(self, ZeroType::SecretBytes(_))
+    }
+
+    /// Returns `true` if this type contains secret byte buffers.
+    pub fn contains_secret(&self) -> bool {
+        matches!(self, ZeroType::SecretBytes(_))
     }
 
     /// Returns `true` if this type is a float or a fixed array of floats.
@@ -169,6 +182,7 @@ impl ZeroType {
             ZeroType::F32 => "0.0f32".to_string(),
             ZeroType::F64 => "0.0f64".to_string(),
             ZeroType::Bytes(n) => format!("[0u8; {n}]"),
+            ZeroType::SecretBytes(n) => format!("R2rZeroSecretBytes::new([0u8; {n}])"),
             ZeroType::Array(elem, n) => format!("[{}; {n}]", elem.default_rust_expr_with(enums, bitflags)),
             ZeroType::Named(name) => {
                 if let Some(en) = enums.iter().find(|e| e.name == *name) {
@@ -203,15 +217,22 @@ impl ZeroValue {
             ZeroValue::Bool(b) => b.to_string(),
             ZeroValue::Int(v) => format_typed_int(*v, ty),
             ZeroValue::FloatBits(bits) => format_typed_float(f64::from_bits(*bits), ty),
-            ZeroValue::ZeroBytes(n) => format!("[0u8; {n}]"),
+            ZeroValue::ZeroBytes(n) => match ty {
+                ZeroType::SecretBytes(_) => format!("R2rZeroSecretBytes::new([0u8; {n}])"),
+                _ => format!("[0u8; {n}]"),
+            },
             ZeroValue::Array(items) => {
                 let elem_ty = match ty {
                     ZeroType::Array(et, _) => et.as_ref(),
-                    ZeroType::Bytes(_) => &ZeroType::U8,
+                    ZeroType::Bytes(_) | ZeroType::SecretBytes(_) => &ZeroType::U8,
                     _ => ty,
                 };
                 let elems: Vec<String> = items.iter().map(|v| v.to_rust(elem_ty)).collect();
-                format!("[{}]", elems.join(", "))
+                if matches!(ty, ZeroType::SecretBytes(_)) {
+                    format!("R2rZeroSecretBytes::new([{}])", elems.join(", "))
+                } else {
+                    format!("[{}]", elems.join(", "))
+                }
             }
             ZeroValue::EnumVariant { enum_name, variant } => {
                 format!("{enum_name}::{}", to_pascal_case(variant))
@@ -326,6 +347,10 @@ pub struct ZeroStep {
     pub state_param_name: String,
     pub body_rust: String,
     pub has_body: bool,
+    #[serde(default)]
+    pub effect_mask: u16,
+    #[serde(default)]
+    pub callees: Vec<String>,
     pub span: Span,
 }
 
@@ -337,6 +362,10 @@ pub struct ZeroFn {
     pub params: Vec<ZeroParam>,
     pub body_rust: String,
     pub has_body: bool,
+    #[serde(default)]
+    pub effect_mask: u16,
+    #[serde(default)]
+    pub callees: Vec<String>,
     pub span: Span,
 }
 
@@ -358,6 +387,10 @@ pub struct ZeroLaw {
     pub forall: Vec<ZeroForall>,
     pub body_rust: String,
     pub has_body: bool,
+    #[serde(default)]
+    pub effect_mask: u16,
+    #[serde(default)]
+    pub callees: Vec<String>,
     pub span: Span,
 }
 
@@ -423,6 +456,8 @@ pub struct ZeroCoreIr {
     pub uses_math: bool,
     #[serde(default)]
     pub uses_crypto: bool,
+    #[serde(default)]
+    pub uses_secret: bool,
     pub consts: Vec<ZeroConst>,
     pub enums: Vec<ZeroEnum>,
     #[serde(default)]

@@ -1,13 +1,14 @@
 use crate::ir::AxumIr;
 use crate::ir_t6::{
-    CacheBackend, CacheConfig, MailInboxMode, StorageBackend, StorageConfig, TelemetryConfig,
-    DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_TTL_SECS,
+    CacheBackend, CacheConfig, MailInboxMode, MirrorMode, StorageBackend, StorageConfig,
+    TelemetryConfig, MAX_DIRECT_UPLOAD_TTL_SECS,
 };
 use crate::reader::decl::{bad_loc, bad_suggest};
 use r2r_core::diagnostic::{CompileError, LineIndex};
 use r2r_core::prism_util::{self, DslCall};
 use r2r_tower::{LayerKind, TowerLayerSpec};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 fn has_ctrl_or_nul(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f)
@@ -20,11 +21,18 @@ fn is_valid_env_name(s: &str) -> bool {
         && !s.as_bytes()[0].is_ascii_digit()
 }
 
+fn is_valid_service_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !s.as_bytes()[0].is_ascii_digit()
+}
+
 fn has_parent_traversal(path: &str) -> bool {
     path.split(['/', '\\']).any(|seg| seg == "..")
 }
 
-/// Parse `storage :local | :s3 | :gcs, ...`.
+/// Parse `storage :local | :s3 | :gcs | :<service>, ...`.
 pub fn parse_storage_call(
     path: &str,
     source: &str,
@@ -41,20 +49,34 @@ pub fn parse_storage_call(
     let raw = call.pos.first().and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
         bad_loc(path, source, &call.loc, "E-STORAGE-BACKEND", "`storage` requires a backend symbol (`:local`, `:s3`, or `:gcs`)")
     })?;
-    let backend = StorageBackend::from_dsl(&raw).ok_or_else(|| {
-        bad_suggest(
+    if !is_valid_service_name(&raw) {
+        return Err(bad_suggest(
             path, source, &call.pos[0].location(), "E-STORAGE-BACKEND",
             format!("unknown storage backend `{raw}`"),
             &raw, ["local", "s3", "gcs"],
-        )
-    })?;
+        ));
+    }
     let line = prism_util::node_token_span(index, source, &call.loc).line;
-    let mut cfg = StorageConfig::default_for(backend, line);
+    let lower = raw.to_ascii_lowercase();
+    let mut cfg = match StorageBackend::from_dsl(&lower) {
+        Some(b) if b != StorageBackend::Mirror => {
+            let mut c = StorageConfig::default_for(b, line);
+            c.active_service = Some(lower);
+            c
+        }
+        _ => {
+            let mut c = StorageConfig::default_for(StorageBackend::Local, line);
+            c.active_service = Some(raw.clone());
+            c.requires_yaml = true;
+            c
+        }
+    };
+    let mut inline_opt_loc: Option<&ruby_prism::Location<'_>> = None;
 
     for (k, kloc, val) in &call.kw {
         match k.as_str() {
             "root" => {
-                if backend != StorageBackend::Local {
+                if !cfg.requires_yaml && cfg.backend != StorageBackend::Local {
                     return Err(bad_loc(path, source, kloc, "E-STORAGE-OPT", "`root:` is only valid for `storage :local`"));
                 }
                 let root = prism_util::as_string(val).ok_or_else(|| {
@@ -67,33 +89,21 @@ pub fn parse_storage_call(
                     ));
                 }
                 cfg.root = root;
+                inline_opt_loc = Some(kloc);
             }
-            "bucket_env" => {
-                if !backend.is_sigv4() {
-                    return Err(bad_loc(path, source, kloc, "E-STORAGE-OPT", "`bucket_env:` is only valid for `:s3` or `:gcs`"));
+            "bucket_env" | "region_env" | "endpoint_env" => {
+                if !cfg.requires_yaml && !cfg.backend.is_sigv4() {
+                    return Err(bad_loc(path, source, kloc, "E-STORAGE-OPT", format!("`{k}:` is only valid for `:s3` or `:gcs`")));
                 }
                 let env = prism_util::as_string(val).filter(|s| is_valid_env_name(s)).ok_or_else(|| {
-                    bad_loc(path, source, &val.location(), "E-STORAGE-OPT", "`bucket_env:` expects a valid environment variable name")
+                    bad_loc(path, source, &val.location(), "E-STORAGE-OPT", format!("`{k}:` expects a valid environment variable name"))
                 })?;
-                cfg.bucket_env = env;
-            }
-            "region_env" => {
-                if !backend.is_sigv4() {
-                    return Err(bad_loc(path, source, kloc, "E-STORAGE-OPT", "`region_env:` is only valid for `:s3` or `:gcs`"));
+                match k.as_str() {
+                    "bucket_env" => cfg.bucket_env = env,
+                    "region_env" => cfg.region_env = env,
+                    _ => cfg.endpoint_env = env,
                 }
-                let env = prism_util::as_string(val).filter(|s| is_valid_env_name(s)).ok_or_else(|| {
-                    bad_loc(path, source, &val.location(), "E-STORAGE-OPT", "`region_env:` expects a valid environment variable name")
-                })?;
-                cfg.region_env = env;
-            }
-            "endpoint_env" => {
-                if !backend.is_sigv4() {
-                    return Err(bad_loc(path, source, kloc, "E-STORAGE-OPT", "`endpoint_env:` is only valid for `:s3` or `:gcs`"));
-                }
-                let env = prism_util::as_string(val).filter(|s| is_valid_env_name(s)).ok_or_else(|| {
-                    bad_loc(path, source, &val.location(), "E-STORAGE-OPT", "`endpoint_env:` expects a valid environment variable name")
-                })?;
-                cfg.endpoint_env = env;
+                inline_opt_loc = Some(kloc);
             }
             "max_bytes" => {
                 let n = prism_util::as_i64(val).filter(|&n| n > 0).ok_or_else(|| {
@@ -101,13 +111,61 @@ pub fn parse_storage_call(
                 })?;
                 cfg.max_bytes = n as usize;
             }
+            "config" => {
+                let rel = prism_util::as_string(val).ok_or_else(|| {
+                    bad_loc(path, source, &val.location(), "E-STORAGE-OPT", "`config:` expects a relative path string")
+                })?;
+                if rel.trim().is_empty() || has_ctrl_or_nul(&rel) || has_parent_traversal(&rel) || Path::new(&rel).is_absolute() {
+                    return Err(bad_loc(
+                        path, source, &val.location(), "E-STORAGE-OPT",
+                        format!("invalid `config:` path `{rel}`: must be a relative path without `..` traversal"),
+                    ));
+                }
+                cfg.config_path = Some(rel);
+                cfg.requires_yaml = true;
+            }
+            "direct_uploads" => {
+                cfg.direct_uploads = prism_util::as_bool(val).ok_or_else(|| {
+                    bad_loc(path, source, &val.location(), "E-STORAGE-OPT", "`direct_uploads:` expects a boolean")
+                })?;
+            }
+            "direct_upload_ttl" => {
+                let max_ttl = MAX_DIRECT_UPLOAD_TTL_SECS as i64;
+                let n = prism_util::as_i64(val).filter(|&n| (1..=max_ttl).contains(&n)).ok_or_else(|| {
+                    bad_loc(path, source, &val.location(), "E-STORAGE-OPT", format!("`direct_upload_ttl:` expects an integer in 1..={MAX_DIRECT_UPLOAD_TTL_SECS}"))
+                })?;
+                cfg.direct_upload_ttl_secs = n as u64;
+            }
+            "analyzers" => {
+                cfg.analyzers = prism_util::as_bool(val).ok_or_else(|| {
+                    bad_loc(path, source, &val.location(), "E-STORAGE-OPT", "`analyzers:` expects a boolean")
+                })?;
+            }
+            "mirror_mode" => {
+                let mode = prism_util::as_symbol_or_string(val)
+                    .and_then(|s| MirrorMode::from_dsl(&s))
+                    .ok_or_else(|| {
+                        bad_loc(path, source, &val.location(), "E-STORAGE-OPT", "`mirror_mode:` expects `:strict` or `:best_effort`")
+                    })?;
+                cfg.mirror_mode = mode;
+                cfg.mirror_mode_overridden = true;
+            }
             other => {
                 return Err(bad_suggest(
                     path, source, kloc, "E-STORAGE-OPT",
                     format!("unknown `storage` option `{other}:`"),
-                    other, ["root", "bucket_env", "region_env", "endpoint_env", "max_bytes"],
+                    other,
+                    ["root", "bucket_env", "region_env", "endpoint_env", "max_bytes", "config", "direct_uploads", "direct_upload_ttl", "analyzers", "mirror_mode"],
                 ));
             }
+        }
+    }
+    if cfg.requires_yaml {
+        if let Some(kloc) = inline_opt_loc {
+            return Err(bad_loc(
+                path, source, kloc, "E-STORAGE-OPT",
+                "inline backend options (`root:`, `bucket_env:`, `region_env:`, `endpoint_env:`) cannot be combined with YAML-backed storage",
+            ));
         }
     }
 
@@ -115,7 +173,7 @@ pub fn parse_storage_call(
     Ok(())
 }
 
-/// Parse `cache :memory | :sqlite | :mysql | :postgres, default_ttl: 60, max_entries: 1024`.
+/// Parse `cache :memory | :sqlite | :mysql | :postgres, ...`.
 pub fn parse_cache_call(
     path: &str,
     source: &str,
@@ -140,12 +198,7 @@ pub fn parse_cache_call(
         )
     })?;
     let line = prism_util::node_token_span(index, source, &call.loc).line;
-    let mut cfg = CacheConfig {
-        backend,
-        default_ttl_secs: DEFAULT_CACHE_TTL_SECS,
-        max_entries: DEFAULT_CACHE_MAX_ENTRIES,
-        line,
-    };
+    let mut cfg = CacheConfig::default_for(backend, line);
 
     for (k, kloc, val) in &call.kw {
         match k.as_str() {
@@ -161,11 +214,29 @@ pub fn parse_cache_call(
                 })?;
                 cfg.max_entries = n as usize;
             }
+            "namespace" => {
+                let ns = prism_util::as_string(val).ok_or_else(|| {
+                    bad_loc(path, source, &val.location(), "E-CACHE-OPT", "`namespace:` expects a string")
+                })?;
+                if has_ctrl_or_nul(&ns) || ns.len() > 128 || (!ns.is_empty() && ns.trim().is_empty()) {
+                    return Err(bad_loc(
+                        path, source, &val.location(), "E-CACHE-OPT",
+                        "`namespace:` must be <= 128 bytes without control characters or whitespace-only text",
+                    ));
+                }
+                cfg.namespace = ns;
+            }
+            "race_condition_ttl" => {
+                let n = prism_util::as_i64(val).filter(|&n| n >= 0).ok_or_else(|| {
+                    bad_loc(path, source, &val.location(), "E-CACHE-OPT", "`race_condition_ttl:` expects a non-negative integer (seconds)")
+                })?;
+                cfg.race_condition_ttl_secs = n as u64;
+            }
             other => {
                 return Err(bad_suggest(
                     path, source, kloc, "E-CACHE-OPT",
                     format!("unknown `cache` option `{other}:`"),
-                    other, ["default_ttl", "max_entries"],
+                    other, ["default_ttl", "max_entries", "namespace", "race_condition_ttl"],
                 ));
             }
         }

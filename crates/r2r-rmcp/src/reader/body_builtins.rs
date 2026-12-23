@@ -2,6 +2,7 @@ use crate::reader::body_calls::pass_arg;
 use crate::reader::body_ext::lower_json_literal;
 use crate::reader::body_lower::{LExpr, McpBodyLowerer, ELICIT_ANSWER_TY};
 use crate::reader::decl::bad_suggest;
+use crate::reader::secret_check::contains_secret_type;
 use r2r_core::body::rust_string_literal;
 use r2r_core::diagnostic::CompileError;
 use r2r_core::prism_util;
@@ -25,6 +26,19 @@ impl<'a> McpBodyLowerer<'a> {
         self.effects.push(Effect::Io);
         if let Some(spec) = self.ctx.settings.get(&sname) {
             self.used_settings.insert(sname.clone());
+            if contains_secret_type(&spec.ty) {
+                self.effects.push(Effect::Secret);
+                self.ctx.stdlib_runtime.borrow_mut().insert("secret_types".to_string());
+            } else if kind == "secret" {
+                self.effects.push(Effect::Secret);
+                self.ctx.stdlib_runtime.borrow_mut().insert("secret_types".to_string());
+                let (ty, code) = if spec.optional {
+                    (Type::opt(Type::secret_string()), format!("settings().{sname}.as_ref().map(|__s| R2rSecretString::new(__s.clone()))"))
+                } else {
+                    (Type::secret_string(), format!("R2rSecretString::new(settings().{sname}.clone())"))
+                };
+                return Ok(LExpr::new(code, ty, true));
+            }
             let (ty, code) = if spec.optional && !spec.ty.is_opt() {
                 let opt_ty = Type::opt(spec.ty.clone());
                 let expr = if spec.ty.is_copy_value() { format!("settings().{sname}") } else { format!("settings().{sname}.clone()") };
@@ -45,6 +59,15 @@ impl<'a> McpBodyLowerer<'a> {
                 format!("unknown setting `{sname}`"),
                 &sname,
                 self.ctx.settings.keys().map(String::as_str),
+            ));
+        }
+        if kind == "secret" {
+            self.effects.push(Effect::Secret);
+            self.ctx.stdlib_runtime.borrow_mut().insert("secret_types".to_string());
+            return Ok(LExpr::new(
+                format!("R2rSecretString::new(std::env::var({}).unwrap_or_default())", rust_string_literal(&sname)),
+                Type::secret_string(),
+                true,
             ));
         }
         Ok(LExpr::new(
@@ -142,7 +165,9 @@ impl<'a> McpBodyLowerer<'a> {
                     }
                 }
             } else {
-                msg_code = self.lower_expr(arg, env, Some(&Type::string()))?.as_owned_string();
+                let e = self.lower_expr(arg, env, Some(&Type::string()))?;
+                self.reject_secret_expr(&arg.location(), &e.ty, "elicit")?;
+                msg_code = e.as_owned_string();
             }
         }
         let code = format!(
@@ -170,10 +195,12 @@ impl<'a> McpBodyLowerer<'a> {
                         match prism_util::as_symbol_or_string(&assoc.key()).as_deref() {
                             Some("total") => {
                                 let e = self.lower_expr(&assoc.value(), env, Some(&Type::f64()))?;
+                                self.reject_secret_expr(&assoc.value().location(), &e.ty, "progress")?;
                                 total_code = format!("Some(({}) as f64)", e.code);
                             }
                             Some("message") => {
                                 let e = self.lower_expr(&assoc.value(), env, Some(&Type::string()))?;
+                                self.reject_secret_expr(&assoc.value().location(), &e.ty, "progress")?;
                                 msg_code = format!("Some({})", e.as_owned_string());
                             }
                             _ => {}
@@ -182,6 +209,7 @@ impl<'a> McpBodyLowerer<'a> {
                 }
             } else {
                 let e = self.lower_expr(arg, env, Some(&Type::f64()))?;
+                self.reject_secret_expr(&arg.location(), &e.ty, "progress")?;
                 val_code = format!("({}) as f64", e.code);
             }
         }
@@ -205,6 +233,7 @@ impl<'a> McpBodyLowerer<'a> {
                     if let Some(assoc) = el.as_assoc_node() {
                         if let Some(k) = prism_util::as_symbol_or_string(&assoc.key()) {
                             let v = self.lower_expr(&assoc.value(), env, None)?;
+                            self.reject_secret_expr(&assoc.value().location(), &v.ty, "result")?;
                             fields.push((k, v.code));
                         }
                     }
@@ -252,6 +281,7 @@ impl<'a> McpBodyLowerer<'a> {
             ));
         }
         let kind = self.lower_expr(&raw_args[0], env, Some(&Type::string()))?;
+        self.reject_secret_expr(&raw_args[0].location(), &kind.ty, "emit_event")?;
         if kind.ty != Type::string() {
             return Err(self.bad(
                 &raw_args[0].location(),
@@ -260,6 +290,7 @@ impl<'a> McpBodyLowerer<'a> {
             ));
         }
         let payload = self.lower_expr(&raw_args[1], env, Some(&Type::string()))?;
+        self.reject_secret_expr(&raw_args[1].location(), &payload.ty, "emit_event")?;
         if payload.ty != Type::string() {
             return Err(self.bad(
                 &raw_args[1].location(),

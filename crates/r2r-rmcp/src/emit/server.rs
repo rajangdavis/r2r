@@ -134,6 +134,12 @@ pub fn emit_main_rs(ir: &McpIr, with_main: bool) -> String {
     if ir.event_stream.is_some() {
         out.push_str("#[allow(dead_code)]\npub mod events;\n");
     }
+    let (uses_ct_eq, uses_secret) = (crate::emit::secret_rt::ir_uses_ct_eq(ir), crate::emit::secret_rt::ir_uses_secret_types(ir));
+    if uses_ct_eq || uses_secret {
+        out.push_str("mod secret_rt;\n");
+        if uses_ct_eq { out.push_str("#[allow(unused_imports)]\nuse secret_rt::r2r_crypto_ct_eq;\n"); }
+        if uses_secret { out.push_str("#[allow(unused_imports)]\nuse secret_rt::{R2rSecretBytes, R2rSecretString};\n"); }
+    }
     out.push_str("mod types;\n");
     for rf in &ir.rust_files {
         if rf.source.is_some() {

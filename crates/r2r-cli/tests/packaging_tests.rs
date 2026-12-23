@@ -113,7 +113,8 @@ fn release_workflow_contract_and_zero_ruby() {
     assert!(!raw.contains("render_packages.rb"), "release.yml must not invoke render_packages.rb");
     assert!(!raw.contains("python3"), "release.yml must not invoke python3");
     assert!(!raw.contains("awk"), "release.yml must not invoke awk");
-    assert!(raw.contains("law crates/r2r-cli/laws/lsp_protocol.rbst"), "release.yml must run r2r law on lsp_protocol.rbst");
+    assert!(!raw.contains("lsp_protocol.rbst"), "release.yml must not reference deleted shadow lsp_protocol.rbst");
+    assert!(raw.contains("law test/fixtures/zero_dsl/bounded_counter.rbst"), "release.yml must run r2r law on bounded_counter.rbst");
     assert!(raw.contains("lsp --stdio"), "release.yml must run lsp --stdio handshake");
     assert!(raw.contains("r2r-repo -- render-packages"), "release.yml must invoke r2r-repo render-packages");
 }
@@ -125,12 +126,31 @@ fn ci_and_release_workflows_use_laws_and_zero_python_or_awk() {
         let raw = fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
         assert!(!raw.contains("python3"), "{rel} must contain zero python3");
         assert!(!raw.contains("awk"), "{rel} must contain zero awk");
-        assert!(raw.contains("law crates/r2r-cli/laws/lsp_protocol.rbst"), "{rel} must run r2r law crates/r2r-cli/laws/lsp_protocol.rbst");
+        assert!(!raw.contains("lsp_protocol.rbst"), "{rel} must not reference deleted shadow lsp_protocol.rbst");
         assert!(raw.contains("lsp --stdio"), "{rel} must run lsp --stdio handshake");
     }
     let ci_raw = fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
-    assert!(ci_raw.contains("verify crates/r2r-cli/laws/lsp_protocol.rbst --kani"), "ci.yml must run r2r verify --kani on lsp_protocol.rbst");
+    for line in ci_raw.lines() {
+        if line.contains("verify ") && line.contains("--kani") {
+            assert!(line.contains("--strict"), "ci.yml must not invoke verify --kani without --strict: {line}");
+        }
+    }
     assert!(ci_raw.contains("render-packages --verify-cli-version --repo-root ."), "ci.yml must run r2r-repo render-packages --verify-cli-version --repo-root .");
+    for needle in [
+        "kani-proofs:",
+        "cargo kani -p r2r-zero --locked",
+        "cargo kani -p r2r-cli --no-default-features --features web --bin r2r --locked",
+        "build test/fixtures/zero_dsl/bounded_counter.rbst -o /tmp/r2r-kani-emitted",
+        "verify /tmp/r2r-kani-emitted --kani --strict",
+        "post-llvm-ct:",
+        "R2R_REQUIRE_VALGRIND: \"1\"",
+        "R2R_REQUIRE_OBJDUMP: \"1\"",
+        "make ct-verify",
+        "binsec/binsec",
+        "shopt -s nullglob",
+    ] {
+        assert!(ci_raw.contains(needle), "ci.yml must contain {needle}");
+    }
 }
 
 #[test]
@@ -191,7 +211,7 @@ fn render_packages_succeeds_and_matches_contracts() {
 
     let formula = fs::read_to_string(&formula_path).unwrap();
     assert!(formula.contains("class R2r < Formula"));
-    assert!(formula.contains("license \"AGPL-3.0-only\""));
+    assert!(formula.contains("license \"LicenseRef-MITNCO-1.0\""));
     assert!(formula.contains(&format!("version \"{ver}\"")));
     assert!(formula.contains(&format!("r2r-v{ver}-aarch64-apple-darwin.tar.gz")));
     assert!(formula.contains(&format!("r2r-v{ver}-x86_64-apple-darwin.tar.gz")));
@@ -214,7 +234,7 @@ fn render_packages_succeeds_and_matches_contracts() {
     assert!(bin_pkg.contains("pkgname=r2r-bin"));
     assert!(bin_pkg.contains(&format!("_pkgver={ver}")));
     assert!(bin_pkg.contains(&format!("pkgver={ver}")));
-    assert!(bin_pkg.contains("license=('AGPL-3.0-only')"));
+    assert!(bin_pkg.contains("license=('LicenseRef-MITNCO-1.0')"));
     assert!(bin_pkg.contains("provides=('r2r')"));
     assert!(bin_pkg.contains("conflicts=('r2r')"));
     assert!(bin_pkg.contains("optdepends=("));
@@ -225,7 +245,7 @@ fn render_packages_succeeds_and_matches_contracts() {
     assert!(bin_pkg.contains(&format!("sha256sums_aarch64=('{}')", sha_linux_aarch64())));
     assert!(bin_srcinfo.contains("pkgbase = r2r-bin"));
     assert!(bin_srcinfo.contains(&format!("\tpkgver = {ver}")));
-    assert!(bin_srcinfo.contains("\tlicense = AGPL-3.0-only"));
+    assert!(bin_srcinfo.contains("\tlicense = LicenseRef-MITNCO-1.0"));
     assert!(bin_srcinfo.contains("\tprovides = r2r"));
     assert!(bin_srcinfo.contains("\tconflicts = r2r"));
     assert!(bin_srcinfo.contains("\tsource_x86_64 = "));
@@ -406,7 +426,7 @@ fn verify_cli_version_matches_repo_and_rejects_mismatch() {
     let root = repo_root();
     let root_s = root.to_str().unwrap();
 
-    for v in ["0.1.1", "v0.1.1"] {
+    for v in ["0.2.0", "v0.2.0"] {
         let (code, out, err) = run_r2r_repo(&[
             "render-packages",
             "--version", v,
@@ -414,7 +434,7 @@ fn verify_cli_version_matches_repo_and_rejects_mismatch() {
             "--repo-root", root_s,
         ]);
         assert_eq!(code, 0, "--verify-cli-version {v} failed: out={out} err={err}");
-        assert!(out.contains("0.1.1 verified"), "out={out}");
+        assert!(out.contains("0.2.0 verified"), "out={out}");
     }
 
     let (code, _out, err) = run_r2r_repo(&[
@@ -425,9 +445,9 @@ fn verify_cli_version_matches_repo_and_rejects_mismatch() {
     ]);
     assert_ne!(code, 0, "expected --verify-cli-version 9.9.9 to fail");
     assert!(err.contains("CLI version drift"), "err={err}");
-    assert!(err.contains("crates/r2r-cli/Cargo.toml=0.1.1"), "err={err}");
-    assert!(err.contains("crates/r2r-cli/cli.rbst=0.1.1"), "err={err}");
-    assert!(err.contains("crates/r2r-cli/src/main.rs=0.1.1"), "err={err}");
+    assert!(err.contains("crates/r2r-cli/Cargo.toml=0.2.0"), "err={err}");
+    assert!(err.contains("crates/r2r-cli/cli.rbst=0.2.0"), "err={err}");
+    assert!(err.contains("crates/r2r-cli/src/main.rs=0.2.0"), "err={err}");
 
     // Without --version, --verify-cli-version auto-reads Cargo.toml and verifies cli.rbst + main.rs.
     let (code, out, err) = run_r2r_repo(&[
@@ -436,7 +456,7 @@ fn verify_cli_version_matches_repo_and_rejects_mismatch() {
         "--repo-root", root_s,
     ]);
     assert_eq!(code, 0, "--verify-cli-version without --version failed: out={out} err={err}");
-    assert!(out.contains("0.1.1 verified"), "out={out}");
+    assert!(out.contains("0.2.0 verified"), "out={out}");
 
     // Without --version and without --verify-cli-version, render-packages must fail closed.
     let (code, _out, err) = run_r2r_repo(&[
@@ -449,7 +469,7 @@ fn verify_cli_version_matches_repo_and_rejects_mismatch() {
     // With --checksums and --verify-cli-version, --version is still required fail-closed.
     let tmp = temp_dir("verify-cli-needs-ver-with-sums");
     let sums_file = tmp.join("SHA256SUMS");
-    write_valid_checksums(&sums_file, "0.1.1", true);
+    write_valid_checksums(&sums_file, "0.2.0", true);
     let (code, _out, err) = run_r2r_repo(&[
         "render-packages",
         "--verify-cli-version",

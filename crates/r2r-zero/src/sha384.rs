@@ -33,7 +33,12 @@ const K: [u64; 80] = [
     0x4cc5_d4be_cb3e_42b6, 0x597f_299c_fc65_7e2a, 0x5fcb_6fab_3ad6_faec, 0x6c44_198c_4a47_5817,
 ];
 
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+#[inline(always)]
+const fn hex_nibble(n: u8) -> u8 {
+    let n = n & 0x0f;
+    let is_alpha = (9u8.wrapping_sub(n) >> 7) & 1;
+    b'0' + n + is_alpha * (b'a' - b'0' - 10)
+}
 
 /// Streaming FIPS 180-4 SHA-384 hasher with zero heap allocation.
 #[derive(Debug, Clone)]
@@ -119,6 +124,35 @@ impl Default for Sha384 {
     }
 }
 
+#[inline]
+fn scrub_bytes(buf: &mut [u8]) {
+    let mut i = 0;
+    while i < buf.len() {
+        buf[i] = core::hint::black_box(0u8);
+        i += 1;
+    }
+    let _ = core::hint::black_box(&*buf);
+}
+
+#[inline]
+fn scrub_u64s(buf: &mut [u64]) {
+    let mut i = 0;
+    while i < buf.len() {
+        buf[i] = core::hint::black_box(0u64);
+        i += 1;
+    }
+    let _ = core::hint::black_box(&*buf);
+}
+
+impl Drop for Sha384 {
+    fn drop(&mut self) {
+        scrub_u64s(&mut self.state);
+        scrub_bytes(&mut self.buf);
+        self.buf_len = 0;
+        self.total_bytes = 0;
+    }
+}
+
 fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
     let mut w = [0u64; 80];
     let mut i = 0;
@@ -180,6 +214,7 @@ fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
     state[5] = state[5].wrapping_add(f);
     state[6] = state[6].wrapping_add(g);
     state[7] = state[7].wrapping_add(h);
+    scrub_u64s(&mut w);
 }
 
 /// Computes the one-shot SHA-384 digest of `data`.
@@ -200,8 +235,8 @@ pub fn format_hex48(digest: &[u8; 48]) -> [u8; 96] {
     let mut i = 0;
     while i < 48 {
         let b = digest[i];
-        out[i * 2] = HEX_LOWER[(b >> 4) as usize];
-        out[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+        out[i * 2] = hex_nibble(b >> 4);
+        out[i * 2 + 1] = hex_nibble(b & 0x0f);
         i += 1;
     }
     out

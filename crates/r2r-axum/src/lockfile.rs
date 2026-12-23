@@ -137,6 +137,8 @@ pub fn pin_with_dep_specs(
             }
         }
     }
+    let sqlx_pg = dep_specs.iter().any(|(n, s)| *n == "sqlx" && (s.contains("postgres") || *s == "*"));
+    let sqlx_my = dep_specs.iter().any(|(n, s)| *n == "sqlx" && (s.contains("mysql") || *s == "*"));
     if has_dep("sqlx") {
         for pkg in &mut all {
             if pkg.name == "bitflags" && !pkg.dependencies.iter().any(|(n, _)| n == "serde_core") {
@@ -147,6 +149,8 @@ pub fn pin_with_dep_specs(
                         pkg.dependencies.push((extra.to_string(), None));
                     }
                 }
+            } else if matches!(pkg.name.as_str(), "sqlx" | "sqlx-macros-core") {
+                pkg.dependencies.retain(|(n, _)| (sqlx_pg || n != "sqlx-postgres") && (sqlx_my || n != "sqlx-mysql"));
             }
         }
     }
@@ -183,18 +187,21 @@ pub fn pin_with_dep_specs(
             }
         }
     }
-    if !has_dep("rand") && !has_dep("rand_core") && !has_dep("reqwest") {
-        for pkg in &mut all {
-            if pkg.name == "getrandom" && pkg.version == "0.4.3" {
-                pkg.dependencies.retain(|(n, _)| n != "rand_core");
-            }
-        }
-    }
-    if !has_dep("hmac") && !has_dep("pbkdf2") && !has_dep("sqlx") {
-        for pkg in &mut all {
-            if pkg.name == "digest" && pkg.version == "0.10.7" {
-                pkg.dependencies.retain(|(n, _)| n != "subtle");
-            }
+    let aws_fips = dep_specs.iter().any(|(n, s)| *n == "aws-lc-rs" && s.contains("fips"));
+    let rustls_ring = dep_specs.iter().any(|(n, s)| *n == "rustls" && s.contains("ring")) || has_dep("sqlx") || has_dep("reqwest");
+    let rustls_aws = has_dep("aws-lc-rs") || dep_specs.iter().any(|(n, s)| *n == "rustls" && (s.contains("aws-lc-rs") || s.contains("fips") || *s == "*"));
+    let rustls_log = dep_specs.iter().any(|(n, s)| *n == "rustls" && (s.contains("logging") || *s == "*"));
+    for pkg in &mut all {
+        match pkg.name.as_str() {
+            "getrandom" if pkg.version == "0.4.3" => pkg.dependencies.retain(|(n, _)| (has_dep("rand") || has_dep("rand_core") || has_dep("reqwest") || sqlx_pg || n != "rand_core") && (has_dep("reqwest") || has_dep("scraper") || has_dep("wasm-bindgen-futures") || (n != "js-sys" && n != "wasm-bindgen"))),
+            "digest" if pkg.version == "0.10.7" && !has_dep("hmac") && !has_dep("pbkdf2") && !has_dep("sqlx") && !has_dep("argon2") => pkg.dependencies.retain(|(n, _)| n != "subtle"),
+            "digest" if pkg.version == "0.11.3" && !sqlx_pg => pkg.dependencies.retain(|(n, _)| n != "ctutils"),
+            "ctutils" => pkg.dependencies.retain(|(n, _)| n != "subtle"),
+            "rand_core" if pkg.version == "0.6.4" && !has_dep("scraper") && !has_dep("rand") && !has_dep("rand_core") => pkg.dependencies.retain(|(n, _)| n != "getrandom"),
+            "aws-lc-rs" if !aws_fips => pkg.dependencies.retain(|(n, _)| n != "aws-lc-fips-sys"),
+            "rustls" => pkg.dependencies.retain(|(n, _)| (rustls_ring || n != "ring") && (rustls_aws || n != "aws-lc-rs") && (rustls_log || n != "log")),
+            "rustls-webpki" => pkg.dependencies.retain(|(n, _)| rustls_aws || n != "aws-lc-rs"),
+            _ => {}
         }
     }
     if has_dep("reqwest") {
@@ -214,11 +221,25 @@ pub fn pin_with_dep_specs(
             }
         }
     }
-    if !has_dep("wasm-bindgen-futures") && !has_dep("reqwest") {
+    if !has_dep("wasm-bindgen-futures") && !has_dep("reqwest") && !sqlx_pg {
         for pkg in &mut all {
             if pkg.name == "js-sys" {
                 pkg.dependencies.retain(|(n, _)| n != "futures-util");
             }
+        }
+    }
+    let fu_sink = has_dep("sqlx") || axum_ws_active || dep_specs.iter().any(|(n, s)| *n == "futures-util" && s.contains("sink"));
+    for pkg in &mut all {
+        match pkg.name.as_str() {
+            "tokio" if !(tokio_io_util || has_dep("sqlx") || axum_ws_active || has_dep("reqwest")) => pkg.dependencies.retain(|(n, _)| n != "bytes"),
+            "cc" if !rustls_aws => pkg.dependencies.retain(|(n, _)| n != "jobserver" && n != "libc"),
+            "bitflags" if !sqlx_my => pkg.dependencies.retain(|(n, _)| n != "serde_core"),
+            "smallvec" if !sqlx_pg => pkg.dependencies.retain(|(n, _)| n != "serde"),
+            "either" if !has_dep("sqlx") => pkg.dependencies.retain(|(n, _)| n != "serde"),
+            "sqlx-core" if !sqlx_pg => pkg.dependencies.retain(|(n, _)| n != "serde_json"),
+            "futures-channel" if !sqlx_pg => pkg.dependencies.retain(|(n, _)| n != "futures-sink"),
+            "futures-util" => pkg.dependencies.retain(|(n, _)| (has_dep("sqlx") || (n != "futures-io" && n != "memchr")) && (fu_sink || n != "futures-sink")),
+            _ => {}
         }
     }
 
@@ -488,21 +509,17 @@ mod tests {
         .unwrap();
         std::fs::write(base.join("Cargo.lock"), &lock).unwrap();
         std::fs::write(base.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        assert_metadata_locked(&base, &lock);
+    }
+
+    fn assert_metadata_locked(base: &std::path::Path, lock: &str) {
         let out = run_metadata(&base.join("Cargo.toml"), true);
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).into_owned();
             let _ = run_metadata(&base.join("Cargo.toml"), false);
             let actual = std::fs::read_to_string(base.join("Cargo.lock")).unwrap_or_default();
-            let a_pkgs: BTreeMap<&str, &str> = lock
-                .split("[[package]]\n")
-                .skip(1)
-                .filter_map(|b| Some((b.lines().take(2).collect::<Vec<_>>().join(" " ).leak() as &str, b)))
-                .collect();
-            let b_pkgs: BTreeMap<&str, &str> = actual
-                .split("[[package]]\n")
-                .skip(1)
-                .filter_map(|b| Some((b.lines().take(2).collect::<Vec<_>>().join(" " ).leak() as &str, b)))
-                .collect();
+            let a_pkgs: BTreeMap<&str, &str> = lock.split("[[package]]\n").skip(1).filter_map(|b| Some((b.lines().take(2).collect::<Vec<_>>().join(" ").leak() as &str, b))).collect();
+            let b_pkgs: BTreeMap<&str, &str> = actual.split("[[package]]\n").skip(1).filter_map(|b| Some((b.lines().take(2).collect::<Vec<_>>().join(" ").leak() as &str, b))).collect();
             let mut diffs = Vec::new();
             for (k, v) in &b_pkgs {
                 if a_pkgs.get(k) != Some(v) {
@@ -510,14 +527,12 @@ mod tests {
                 }
             }
             for k in a_pkgs.keys() {
-                if !b_pkgs.contains_key(k) {
-                    diffs.push(format!("=== EXTRA IN PINNED {k} ==="));
-                }
+                if !b_pkgs.contains_key(k) { diffs.push(format!("=== EXTRA IN PINNED {k} ===")); }
             }
-            let _ = std::fs::remove_dir_all(&base);
+            let _ = std::fs::remove_dir_all(base);
             panic!("cargo metadata --locked failed:\n{err}\n{}", diffs.join("\n"));
         }
-        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     fn run_metadata(manifest: &std::path::Path, locked: bool) -> std::process::Output {
@@ -566,16 +581,11 @@ mod tests {
         std::fs::write(base.join("Cargo.toml"), toml).unwrap();
         std::fs::write(base.join("Cargo.lock"), &lock).unwrap();
         std::fs::write(base.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
-        let out = run_metadata(&base.join("Cargo.toml"), true);
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        let _ = std::fs::remove_dir_all(&base);
-        assert!(out.status.success(), "cargo metadata --locked failed:\n{stderr}");
+        assert_metadata_locked(&base, &lock);
     }
 
     #[test]
     fn pin_with_dep_specs_rejects_unmatched_semver_and_unknown_crate() {
-        assert!(pin_with_dep_specs("bad", "0.1.0", &[("base64", "\"0.99\"")], false).is_none());
-        assert!(pin_with_dep_specs("bad", "0.1.0", &[("ammonia", "\"5\"")], false).is_none());
-        assert!(pin_with_dep_specs("bad", "0.1.0", &[("not_a_vetted_crate", "\"1\"")], false).is_none());
+        for (c, v) in [("base64", "\"0.99\""), ("ammonia", "\"5\""), ("not_a_vetted_crate", "\"1\"")] { assert!(pin_with_dep_specs("bad", "0.1.0", &[(c, v)], false).is_none()); }
     }
 }

@@ -1,10 +1,11 @@
-mod common;
+use crate::common;
 
 use common::{check_unmodified_db_with_serde_proc_macro, RUSQLITE_STUB, SQLX_STUB};
 use r2r_core::types::ScalarType;
 use r2r_sql::{
-    build_destroy_plan, compile, emit_ddl, parse_schema_file, schema_col_to_scalar, AssocKind,
-    DependentAction, DestroyStep, SchemaColType, SqlAdapter, SqlDomain,
+    build_destroy_plan, compile, emit_db_rs, emit_ddl, parse_schema_file, schema_col_to_scalar,
+    AssocKind, DependentAction, DestroyStep, FilterOp, ModelQueryKind, ModelQuerySpec, OrderClause,
+    SchemaColType, SqlAdapter, SqlDomain,
 };
 use r2r_core::Domain;
 
@@ -35,7 +36,7 @@ fn schema_blob_json_and_fts5_virtual_tables() {
     let schema = parse_schema_file("schema.rbst", CAMPFIRE_SCHEMA).expect("valid schema");
     assert_eq!(schema.tables[0].columns[2].col_type, SchemaColType::Json);
     assert_eq!(schema.tables[0].columns[3].col_type, SchemaColType::Blob);
-    assert_eq!(schema.tables[1].columns[3].col_type, SchemaColType::Json);
+    assert_eq!(schema.tables[1].columns[3].col_type, SchemaColType::Jsonb);
     assert_eq!(schema.tables[1].columns[4].col_type, SchemaColType::Blob);
     assert_eq!(schema_col_to_scalar(SchemaColType::Blob), ScalarType::String);
     assert_eq!(schema_col_to_scalar(SchemaColType::Json), ScalarType::String);
@@ -58,7 +59,8 @@ fn schema_blob_json_and_fts5_virtual_tables() {
     assert!(!mysql_ddl.contains("CREATE VIRTUAL TABLE"));
 
     let pg_ddl = emit_ddl(&schema, SqlAdapter::Postgres);
-    assert!(pg_ddl.contains("settings JSONB DEFAULT '{}'"));
+    assert!(pg_ddl.contains("settings JSON DEFAULT '{}'"));
+    assert!(pg_ddl.contains("meta JSONB"));
     assert!(pg_ddl.contains("avatar_blob BYTEA DEFAULT ''"));
     assert!(!pg_ddl.contains("CREATE VIRTUAL TABLE"));
 }
@@ -278,6 +280,7 @@ fn tx_dsl(adapter_line: &str) -> String {
     field :body, :string
   end
   query :get_msg, args: {{ id: :i64 }}, returns: :Msg?, sql: "SELECT id, body FROM messages WHERE id = :id"
+  query :list_msgs, returns: list(:Msg), sql: "SELECT id, body FROM messages ORDER BY id"
   query :count_msgs, returns: :i64, sql: "SELECT COUNT(*) FROM messages"
   execute :delete_msg, args: {{ id: :i64 }}, sql: "DELETE FROM messages WHERE id = :id"
   execute :clear_msgs, sql: "DELETE FROM messages"
@@ -294,6 +297,7 @@ fn rustc_oracle_tx_helpers_sqlite_mysql_postgres() {
         let n = db::db_tx(h, |conn| {
             let _ = db::count_msgs_on_conn(conn)?;
             let _ = db::get_msg_on_conn(conn, &db::GetMsgParams { id: 1 })?;
+            let _ = db::list_msgs_on_conn(conn)?;
             let _ = db::clear_msgs_on_conn(conn)?;
             db::delete_msg_on_conn(conn, &db::DeleteMsgParams { id: 1 })
         }).await?;
@@ -311,6 +315,7 @@ fn rustc_oracle_tx_helpers_sqlite_mysql_postgres() {
         let mut tx = h.begin_tx().await?;
         let _ = db::count_msgs_on_tx(&mut *tx).await?;
         let _ = db::get_msg_on_tx(&mut *tx, &db::GetMsgParams { id: 1 }).await?;
+        let _ = db::list_msgs_on_tx(&mut *tx).await?;
         let _ = db::clear_msgs_on_tx(&mut *tx).await?;
         let n = db::delete_msg_on_tx(&mut *tx, &db::DeleteMsgParams { id: 1 }).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
@@ -327,6 +332,7 @@ fn rustc_oracle_tx_helpers_sqlite_mysql_postgres() {
         let mut tx = h.begin_tx().await?;
         let _ = db::count_msgs_on_tx(&mut *tx).await?;
         let _ = db::get_msg_on_tx(&mut *tx, &db::GetMsgParams { id: 1 }).await?;
+        let _ = db::list_msgs_on_tx(&mut *tx).await?;
         let _ = db::clear_msgs_on_tx(&mut *tx).await?;
         let n = db::delete_msg_on_tx(&mut *tx, &db::DeleteMsgParams { id: 1 }).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
@@ -335,4 +341,122 @@ fn rustc_oracle_tx_helpers_sqlite_mysql_postgres() {
     let _ = _exercise_pg;
     "#;
     check_unmodified_db_with_serde_proc_macro("tx_postgres", pg_db, "sqlx", SQLX_STUB, Some(pg_driver));
+}
+
+#[test]
+fn emitted_sqlite_writer_uses_direct_commits_and_normal_checkpointer() {
+    let sqlite_files = SqlDomain.emit("tx_sq_perf.rbst", &tx_dsl("database :sqlite, path: \"tx.sqlite3\"")).unwrap();
+    let sqlite_db = sqlite_files.get("src/db.rs").unwrap();
+    assert!(sqlite_db.contains("fn run_writer_job("));
+    assert!(sqlite_db.contains("type WriterTxJob = Box<"));
+    assert!(sqlite_db.contains("open_with_flags(target, ::rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | ::rusqlite::OpenFlags::SQLITE_OPEN_CREATE | ::rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)"));
+    assert!(sqlite_db.contains("cp_conn) = ::rusqlite::Connection::open_with_flags(target, ::rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | ::rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)"));
+    assert!(sqlite_db.contains("cp_conn.execute_batch(\"PRAGMA synchronous = NORMAL;"));
+    assert!(!sqlite_db.contains("mmap_size"));
+    assert!(!sqlite_db.contains("PRAGMA foreign_keys = ON;\nPRAGMA busy_timeout = 5000;\nPRAGMA query_only = ON;"));
+    assert!(sqlite_db.contains("writer.wal_hook(Some(db_note_wal_size))"));
+    assert!(sqlite_db.contains("reply.send(Ok(val));"));
+    assert!(sqlite_db.contains("reply.send(Err(err));"));
+    assert!(!sqlite_db.contains("deliver();"));
+    assert!(sqlite_db.contains("struct WalCheckpointState"));
+    assert!(sqlite_db.contains("wal.checkpoint_running.lock()"));
+    assert!(sqlite_db.contains("db_checkpoint_stats("));
+    assert!(sqlite_db.contains("RowIdxMsg::from_stmt(&stmt)"));
+    assert!(sqlite_db.contains("decode_row_msg_idx(r, &__idx)"));
+    assert!(sqlite_db.contains("fn run_writer_batch("));
+    assert!(sqlite_db.contains("prepare_cached(\"SAVEPOINT r2r_j\")"));
+    assert!(sqlite_db.contains("catch_unwind"));
+    assert!(sqlite_db.contains("DB_WRITE_BATCH_MAX"));
+}
+
+#[test]
+fn rustc_oracle_sqlite_hoisted_model_decoders() {
+    let mut ir = compile("campfire_hoist.rbst", CASCADE_DSL).expect("valid cascade models");
+    ir.model_queries = vec![
+        ModelQuerySpec {
+            fn_name: "list_rooms".to_string(),
+            model: "Room".to_string(),
+            kind: ModelQueryKind::List {
+                filters: vec![],
+                order: vec![OrderClause { column: "id".to_string(), desc: false }],
+                joins: vec![],
+                distinct: false,
+                has_limit: false,
+                has_offset: false,
+                reverse_rows: false,
+                eager_load: None,
+            },
+            line: 10,
+        },
+        ModelQuerySpec {
+            fn_name: "list_messages_with_room".to_string(),
+            model: "Message".to_string(),
+            kind: ModelQueryKind::List {
+                filters: vec![],
+                order: vec![OrderClause { column: "id".to_string(), desc: false }],
+                joins: vec![],
+                distinct: false,
+                has_limit: true,
+                has_offset: false,
+                reverse_rows: false,
+                eager_load: Some("room".to_string()),
+            },
+            line: 11,
+        },
+        ModelQuerySpec {
+            fn_name: "paginate_rooms".to_string(),
+            model: "Room".to_string(),
+            kind: ModelQueryKind::Paginate {
+                filters: vec![],
+                order: vec![OrderClause { column: "id".to_string(), desc: false }],
+                eager_load: None,
+            },
+            line: 12,
+        },
+        ModelQuerySpec {
+            fn_name: "rooms_with_messages".to_string(),
+            model: "Room".to_string(),
+            kind: ModelQueryKind::Includes {
+                assoc: "messages".to_string(),
+                filters: vec![],
+                order: vec![OrderClause { column: "id".to_string(), desc: false }],
+                has_limit: false,
+                has_offset: false,
+            },
+            line: 13,
+        },
+        ModelQuerySpec {
+            fn_name: "room_msg_counts".to_string(),
+            model: "Message".to_string(),
+            kind: ModelQueryKind::GroupHaving {
+                filters: vec![],
+                group_by: vec!["room_id".to_string()],
+                having_op: FilterOp::Gte,
+                having_param: "min_count".to_string(),
+                order: vec![],
+                has_limit: false,
+            },
+            line: 14,
+        },
+    ];
+    let sqlite_db = emit_db_rs(&ir);
+    assert!(sqlite_db.contains("ModelIdxRoom::from_stmt(&stmt)"));
+    assert!(sqlite_db.contains("decode_model_room_idx(r, &__idx)"));
+    assert!(sqlite_db.contains("ModelIdxMessageWithRoom::from_stmt(&stmt)"));
+    assert!(sqlite_db.contains("decode_model_message_with_room_idx(r, &__idx)"));
+    assert!(sqlite_db.contains("ModelIdxMessage::from_stmt(&cstmt)"));
+    assert!(sqlite_db.contains("decode_model_message_idx(r, &__c_idx)"));
+    let driver = r#"
+    async fn _exercise_hoisted(h: &db::DbHandle) -> Result<(), String> {
+        let _ = db::list_rooms(h).await?;
+        let _ = db::list_messages_with_room(h, &db::ListMessagesWithRoomParams { limit: 10 }).await?;
+        let _ = db::paginate_rooms(h, 1, 10).await?;
+        let _ = db::rooms_with_messages(h).await?;
+        let _ = db::room_msg_counts(h, &db::RoomMsgCountsParams { min_count: 1 }).await?;
+        let _ = db::db_tx_async(h, |conn| db::list_rooms_on_conn(conn)).await?;
+        Ok(())
+    }
+    let _ = _exercise_hoisted;
+    "#;
+    check_unmodified_db_with_serde_proc_macro("hoisted_model_idx", &sqlite_db, "rusqlite", RUSQLITE_STUB, Some(driver));
 }

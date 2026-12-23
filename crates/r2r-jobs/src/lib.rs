@@ -3,15 +3,21 @@
 pub mod emit;
 pub mod emit_cron;
 pub mod emit_mail;
+mod emit_mail_mime;
+mod emit_worker_async;
 pub mod emit_worker;
+mod emit_worker_dlq;
 mod emit_worker_postgres;
 pub mod ir;
+mod reader_body;
+mod reader_clauses;
 pub mod reader;
 pub mod reflect;
 
 pub use emit::{cargo_jobs_deps, emit_jobs_rs, emit_jobs_rs_with_otel, files as emit_files};
 pub use ir::{
-    CronSpec, JobArgSpec, JobSpec, JobsBackend, JobsIr, MailSpec, MailTransport, MailerSpec,
+    ConcurrencyLimit, CronSpec, DiscardRule, JobArgSpec, JobSpec, JobsBackend, JobsIr,
+    MailAttachmentSpec, MailSpec, MailTransport, MailerPreviewSpec, MailerSpec, RetryRule,
     DEFAULT_BACKOFF_SECS, DEFAULT_QUEUE, DEFAULT_RETRIES, MAX_BACKOFF_SECS, MAX_RETRIES,
     MIN_BACKOFF_SECS,
 };

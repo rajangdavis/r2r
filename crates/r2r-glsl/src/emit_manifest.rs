@@ -70,6 +70,10 @@ pub fn emit_files(shader: &ShaderIr) -> Result<BTreeMap<String, String>, Compile
     if let (Some(v), Some(f)) = (&vert_glsl, &frag_glsl) {
         files.insert("shader.vert.glsl".to_string(), v.clone());
         files.insert("shader.frag.glsl".to_string(), f.clone());
+        files.insert(
+            "shader.js".to_string(),
+            crate::emit_webgl2::emit_webgl2_runner(shader, v, f),
+        );
     }
     if let Some(w) = &wgsl {
         files.insert("shader.wgsl".to_string(), w.clone());

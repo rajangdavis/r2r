@@ -1,8 +1,9 @@
 use crate::reader::model::{
     kw_remove, parse_col_list, parse_having_clause, parse_on_duplicate_skip, parse_order_link,
     parse_where_link, split_args, table_col_map, unique_param, ParsedColValue, ParsedFilter,
-    ParsedInsertParam, ParsedModelChain,
+    ParsedInsertParam, ParsedModelChain, ParsedExprArg,
 };
+use crate::reader::model_ext::{apply_dynamic_link, constant_path_name, find_model};
 use r2r_core::prism_util;
 use r2r_core::types::ScalarType;
 use r2r_sql::{
@@ -13,12 +14,12 @@ use r2r_sql::{
 use std::collections::{BTreeMap, BTreeSet};
 
 const CHAIN_VERBS: &[&str] = &[
-    "all", "where", "where_not", "not", "joins", "left_joins", "distinct",
+    "all", "where", "where_not", "not", "joins", "left_joins", "distinct", "strict_loading",
     "in_ids", "not_in_ids", "like", "not_like", "order", "limit", "offset",
     "eager_load", "includes", "group", "having", "count", "find", "paginate",
     "upsert_all", "exists?", "first", "first!", "last", "find_by", "find_by!",
     "pick", "pluck", "ids", "sum", "average", "minimum", "maximum",
-    "insert", "insert!", "insert_from", "update_all", "touch_all", "delete_all", "destroy",
+    "insert", "insert!", "insert_from", "update_all", "touch_all", "delete_all", "destroy", "becomes!",
 ];
 
 enum ChainTerminal<'a> {
@@ -44,10 +45,11 @@ enum ChainTerminal<'a> {
     },
     UpdateAll { set_columns: Vec<String>, touch_updated_at: bool, values: Vec<ParsedColValue<'a>> },
     DeleteAll,
+    Becomes(String),
     Destroy(ruby_prism::Node<'a>),
 }
 
-/// Recognize and parse an inline Trax model relation chain rooted at a declared `ModelSpec`.
+/// Recognize and parse an inline Sokuryu model relation chain rooted at a declared `ModelSpec`.
 /// Returns `Ok(None)` if `node` is not a model query chain (including `Model.new(...)`).
 pub fn parse_model_chain<'a>(
     node: &ruby_prism::Node<'a>,
@@ -57,22 +59,16 @@ pub fn parse_model_chain<'a>(
     let Some(outer_call) = node.as_call_node() else { return Ok(None); };
     let outer_name = std::str::from_utf8(outer_call.name().as_slice()).unwrap_or("");
     if !CHAIN_VERBS.contains(&outer_name) {
-        if let Some(cref) = outer_call.receiver().and_then(|r| r.as_constant_read_node()) {
-            let cname = std::str::from_utf8(cref.name().as_slice()).unwrap_or("");
-            if sql.models.iter().any(|m| m.name == cname) && outer_name != "new" {
-                return Err(format!("unsupported method `{outer_name}` on model `{cname}`"));
-            }
-        }
-        return Ok(None);
+        let rooted = outer_call.receiver().and_then(|r| constant_path_name(&r)).and_then(|n| find_model(sql, &n)).is_some();
+        if !rooted || matches!(outer_name, "new" | "track" | "track_new" | "reset_counters" | "find_each" | "in_batches" | "generate_token_for" | "find_by_token_for" | "find_by_token_for!" | "authenticate_by") { return Ok(None); }
     }
 
     let mut links: Vec<ruby_prism::CallNode<'a>> = Vec::new();
     let mut cur = outer_call;
     let model_spec: &ModelSpec = loop {
         let Some(recv) = cur.receiver() else { return Ok(None); };
-        if let Some(cref) = recv.as_constant_read_node() {
-            let cname = std::str::from_utf8(cref.name().as_slice()).unwrap_or("");
-            let Some(m) = sql.models.iter().find(|m| m.name == cname) else { return Ok(None); };
+        if let Some(cname) = constant_path_name(&recv) {
+            let Some(m) = find_model(sql, &cname) else { return Ok(None); };
             links.push(cur);
             break m;
         }
@@ -94,9 +90,11 @@ pub fn parse_model_chain<'a>(
     let mname = model_spec.name.as_str();
 
     let (mut filters, mut used_params, mut joins, mut order) = (Vec::new(), BTreeSet::new(), Vec::new(), Vec::new());
-    let (mut distinct, mut reverse_rows, mut pending_negate) = (false, false, false);
-    let (mut eager_load, mut includes, mut group_by) = (None, None, Vec::new());
+    let (mut distinct, mut reverse_rows, mut pending_negate, mut strict_loading) = (false, false, false, false);
+    let (mut eager_load, mut preload_nodes, mut group_by) = (None, Vec::new(), Vec::new());
     let (mut having, mut limit, mut offset) = (None, None, None);
+    let (mut limit_lit, mut offset_lit) = (None, None);
+    let mut expr_args: Vec<ParsedExprArg> = Vec::new();
     let mut terminal = ChainTerminal::DefaultList;
 
     for (idx, link) in links.iter().enumerate() {
@@ -110,6 +108,10 @@ pub fn parse_model_chain<'a>(
             "distinct" => {
                 if !pos.is_empty() || !kw.is_empty() { return Err(format!("`{mname}.distinct` takes no arguments")); }
                 distinct = true;
+            }
+            "strict_loading" => {
+                if !pos.is_empty() || !kw.is_empty() { return Err(format!("`{mname}.strict_loading` takes no arguments")); }
+                strict_loading = true;
             }
             "joins" | "left_joins" => {
                 if pos.is_empty() || !kw.is_empty() { return Err(format!("`{mname}.{verb}` requires association symbols")); }
@@ -126,16 +128,16 @@ pub fn parse_model_chain<'a>(
                 if pos.is_empty() && kw.is_empty() && next_verb == Some("not") {
                     continue;
                 }
-                parse_where_link(model_spec, sql, pos, kw, &col_types, false, &mut used_params, &mut filters)?;
+                parse_where_link(model_spec, sql, pos, kw, &col_types, false, &mut used_params, &mut filters, &mut expr_args)?;
             }
             "where_not" => {
-                parse_where_link(model_spec, sql, pos, kw, &col_types, true, &mut used_params, &mut filters)?;
+                parse_where_link(model_spec, sql, pos, kw, &col_types, true, &mut used_params, &mut filters, &mut expr_args)?;
             }
             "not" => {
                 if pos.is_empty() && kw.is_empty() && matches!(next_verb, Some("in_ids" | "like")) {
                     pending_negate = true;
                 } else {
-                    parse_where_link(model_spec, sql, pos, kw, &col_types, true, &mut used_params, &mut filters)?;
+                    parse_where_link(model_spec, sql, pos, kw, &col_types, true, &mut used_params, &mut filters, &mut expr_args)?;
                 }
             }
             "in_ids" | "not_in_ids" => {
@@ -196,10 +198,8 @@ pub fn parse_model_chain<'a>(
                 eager_load = Some(aname);
             }
             "includes" => {
-                if pos.len() != 1 || !kw.is_empty() { return Err(format!("`{mname}.includes` requires one association symbol")); }
-                let aname = prism_util::as_symbol_or_string(&pos[0]).ok_or_else(|| format!("`{mname}.includes` requires a symbol"))?;
-                if model_spec.find_assoc(&aname).is_none() { return Err(format!("model `{mname}` has no association `{aname}`")); }
-                includes = Some(aname);
+                let nodes = crate::reader::model_r2::parse_includes_args(&pos, &kw, model_spec, sql)?;
+                preload_nodes.extend(nodes);
             }
             "group" => {
                 if pos.is_empty() || !kw.is_empty() { return Err(format!("`{mname}.group` requires column symbols")); }
@@ -251,7 +251,7 @@ pub fn parse_model_chain<'a>(
             }
             "find_by" | "find_by!" => {
                 if !is_last { return Err(format!("`{mname}.{verb}` must be terminal")); }
-                parse_where_link(model_spec, sql, pos, kw, &col_types, false, &mut used_params, &mut filters)?;
+                parse_where_link(model_spec, sql, pos, kw, &col_types, false, &mut used_params, &mut filters, &mut expr_args)?;
                 terminal = ChainTerminal::First { bang: verb == "find_by!" };
             }
             "pick" | "pluck" => {
@@ -384,12 +384,33 @@ pub fn parse_model_chain<'a>(
                     else { return Err(format!("`{mname}.destroy` requires one id argument")); };
                 terminal = ChainTerminal::Destroy(id_node);
             }
-            other => return Err(format!("unsupported method `{other}` on model `{mname}`")),
+            "becomes!" => {
+                if !is_last || pos.len() != 1 || !kw.is_empty() {
+                    return Err(format!("`{mname}.becomes!` must be terminal with one STI subclass"));
+                }
+                let target = constant_path_name(&pos[0])
+                    .or_else(|| prism_util::as_symbol_or_string(&pos[0]))
+                    .ok_or_else(|| format!("`{mname}.becomes!` requires an STI subclass"))?;
+                let tm = find_model(sql, &target)
+                    .ok_or_else(|| format!("`{mname}.becomes!` target `{target}` is not a model"))?;
+                if tm.inherits_from.is_none() {
+                    return Err(format!("`{mname}.becomes!` target `{target}` must be an STI subclass"));
+                }
+                terminal = ChainTerminal::Becomes(tm.sti_type_name());
+            }
+            other => {
+                if model_spec.methods.iter().any(|m| m.name == other) {
+                    return Ok(None);
+                }
+                if !apply_dynamic_link(sql, model_spec, other, pos, kw, &mut used_params, &mut filters, &mut joins, &mut order, &mut limit, &mut limit_lit, &mut offset, &mut offset_lit)? {
+                    return Err(format!("unsupported method `{other}` on model `{mname}`"));
+                }
+            }
         }
     }
 
     let filter_specs: Vec<WhereFilter> = filters.iter().map(|f| f.filter.clone()).collect();
-    let out = match terminal {
+    let mut out = match terminal {
         ChainTerminal::Count => {
             let mut c = ParsedModelChain::new(model_spec.name.clone(), ModelQueryKind::Count { filters: filter_specs, joins, distinct });
             c.filters = filters; c
@@ -420,7 +441,7 @@ pub fn parse_model_chain<'a>(
         }
         ChainTerminal::Pluck(column) => {
             let mut c = ParsedModelChain::new(model_spec.name.clone(), ModelQueryKind::Pluck {
-                column, distinct, filters: filter_specs, joins, order, has_limit: limit.is_some(),
+                column, distinct, filters: filter_specs, joins, order, has_limit: limit.is_some() || limit_lit.is_some(),
             });
             c.filters = filters; c.limit = limit; c
         }
@@ -430,7 +451,13 @@ pub fn parse_model_chain<'a>(
         }
         ChainTerminal::Insert { columns, returning_col, on_duplicate_skip, values } => {
             let mut c = ParsedModelChain::new(model_spec.name.clone(), ModelQueryKind::Insert { columns, returning_col, on_duplicate_skip });
-            c.col_values = values; c
+            c.col_values = values;
+            if let ModelQueryKind::Insert { columns: injected, .. } = &mut c.kind {
+                for column in crate::reader::model_ext::before_create_columns(model_spec) {
+                    if !injected.contains(&column) { injected.push(column); }
+                }
+            }
+            c
         }
         ChainTerminal::InsertFrom { source_model, source_joins, source_filters, dest_columns, select_exprs, insert_params, on_duplicate_skip } => {
             let sf_specs: Vec<WhereFilter> = source_filters.iter().map(|f| f.filter.clone()).collect();
@@ -447,14 +474,24 @@ pub fn parse_model_chain<'a>(
             let mut c = ParsedModelChain::new(model_spec.name.clone(), ModelQueryKind::DeleteAll { filters: filter_specs });
             c.filters = filters; c
         }
+        ChainTerminal::Becomes(target_type) => {
+            let mut c = ParsedModelChain::new(model_spec.name.clone(), ModelQueryKind::Becomes { filters: filter_specs, target_type });
+            c.filters = filters; c
+        }
         ChainTerminal::Destroy(id_node) => {
             let mut c = ParsedModelChain::new(model_spec.name.clone(), ModelQueryKind::Destroy);
             c.find_id = Some(id_node); c
         }
         ChainTerminal::DefaultList => {
-            if let Some(assoc) = includes {
+            if preload_nodes.len() == 1 && preload_nodes[0].children.is_empty() {
+                let assoc = preload_nodes[0].assoc.clone();
                 let mut c = ParsedModelChain::new(model_spec.name.clone(), ModelQueryKind::Includes {
-                    assoc, filters: filter_specs, order, has_limit: limit.is_some(), has_offset: offset.is_some(),
+                    assoc, filters: filter_specs, order, has_limit: limit.is_some() || limit_lit.is_some(), has_offset: offset.is_some() || offset_lit.is_some(),
+                });
+                c.filters = filters; c.limit = limit; c.offset = offset; c
+            } else if !preload_nodes.is_empty() {
+                let mut c = ParsedModelChain::new(model_spec.name.clone(), ModelQueryKind::Preload {
+                    includes: preload_nodes.clone(), filters: filter_specs, order, has_limit: limit.is_some() || limit_lit.is_some(), has_offset: offset.is_some() || offset_lit.is_some(),
                 });
                 c.filters = filters; c.limit = limit; c.offset = offset; c
             } else if !group_by.is_empty() {
@@ -463,17 +500,22 @@ pub fn parse_model_chain<'a>(
                     None => (FilterOp::Gte, "min".to_string(), None),
                 };
                 let mut c = ParsedModelChain::new(model_spec.name.clone(), ModelQueryKind::GroupHaving {
-                    filters: filter_specs, group_by, having_op, having_param, order, has_limit: limit.is_some(),
+                    filters: filter_specs, group_by, having_op, having_param, order, has_limit: limit.is_some() || limit_lit.is_some(),
                 });
                 c.filters = filters; c.having_val = having_val; c.limit = limit; c
             } else {
                 let mut c = ParsedModelChain::new(model_spec.name.clone(), ModelQueryKind::List {
-                    filters: filter_specs, joins, distinct, order, has_limit: limit.is_some(),
-                    has_offset: offset.is_some(), reverse_rows, eager_load,
+                    filters: filter_specs, joins, distinct, order, has_limit: limit.is_some() || limit_lit.is_some(),
+                    has_offset: offset.is_some() || offset_lit.is_some(), reverse_rows, eager_load,
                 });
                 c.filters = filters; c.limit = limit; c.offset = offset; c
             }
         }
     };
+    out.expr_args = expr_args;
+    out.limit_lit = limit_lit;
+    out.offset_lit = offset_lit;
+    out.preload_nodes = preload_nodes;
+    out.strict_loading = strict_loading;
     Ok(Some(out))
 }

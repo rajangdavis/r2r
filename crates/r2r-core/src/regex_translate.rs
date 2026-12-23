@@ -219,6 +219,7 @@ pub fn translate_body(src: &str) -> Result<String, RegexError> {
         } else if in_class {
             if ch == ']' {
                 in_class = false;
+                quant = false;
             }
             out.push(ch);
             i += ch.len_utf8();

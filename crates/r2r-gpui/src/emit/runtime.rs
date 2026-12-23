@@ -295,14 +295,7 @@ fn emit_effect_list_helpers(out: &mut String, ir: &UiIr) {
             let params: Vec<String> = bfn
                 .params
                 .iter()
-                .map(|p| {
-                    let rty = match p.ty {
-                        BindingTy::String => "&str",
-                        BindingTy::StringList => "&[String]",
-                        other => other.rust_type(),
-                    };
-                    format!("{}: {rty}", p.name)
-                })
+                .map(|p| format!("{}: {}", p.name, p.ty.rust_param_type()))
                 .collect();
             let _ = writeln!(out, "/// Synchronous string-list effect helper for `{}.{}`.", b.module_name, bfn.name);
             let _ = writeln!(out, "pub fn effect_list_{mod_snake}_{}({}) -> Vec<String> {{", bfn.name, params.join(", "));
@@ -317,7 +310,7 @@ fn emit_effect_list_helpers(out: &mut String, ir: &UiIr) {
     }
 }
 
-fn matching_actions(ir: &UiIr, ret_ty: BindingTy) -> Vec<(&str, String, &str, String)> {
+fn matching_actions<'a>(ir: &'a UiIr, ret_ty: &BindingTy) -> Vec<(&'a str, String, &'a str, String)> {
     let core_ty = ret_ty.to_core_type();
     ir.actions
         .iter()
@@ -328,7 +321,7 @@ fn matching_actions(ir: &UiIr, ret_ty: BindingTy) -> Vec<(&str, String, &str, St
             let p = &a.params[0];
             let expr = if p.ty == core_ty {
                 String::new()
-            } else if ret_ty == BindingTy::I64 && p.ty == Type::Scalar(ScalarType::I32) {
+            } else if *ret_ty == BindingTy::I64 && p.ty == Type::Scalar(ScalarType::I32) {
                 " as i32".to_string()
             } else {
                 return None;
@@ -375,7 +368,7 @@ fn emit_binding_body_preamble(out: &mut String, indent: &str, b: &BindingSpec, b
 fn emit_binding_arm(out: &mut String, ir: &UiIr, root: &str, b: &BindingSpec, bfn: &BindingFn) {
     let v = b.variant_name(&bfn.name);
     let fnames: Vec<&str> = bfn.params.iter().map(|p| p.name.as_str()).collect();
-    let matches = bfn.returns.map(|r| matching_actions(ir, r)).unwrap_or_default();
+    let matches = bfn.returns.as_ref().map(|r| matching_actions(ir, r)).unwrap_or_default();
     let has_cb = !matches.is_empty();
     let cb_pat = if has_cb { "then, fail: _" } else { "then: _, fail: _" };
     let pat = if fnames.is_empty() { cb_pat.to_string() } else { format!("{}, {cb_pat}", fnames.join(", ")) };
@@ -438,7 +431,7 @@ fn emit_run_effects(out: &mut String, ir: &UiIr, root: &str, composed: bool) {
         let _ = writeln!(out, "        match effect {{}}\n    }}\n}}\n");
         return;
     }
-    let str_actions = matching_actions(ir, BindingTy::String);
+    let str_actions = matching_actions(ir, &BindingTy::String);
     let _ = writeln!(out, "        match effect {{");
     for b in &ir.bindings {
         for bfn in b.fns.values().filter(|f| f.effect) {

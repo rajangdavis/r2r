@@ -115,7 +115,7 @@ fn emits_escape_sanitize_partials_layouts_and_passes_universal_invariants() {
     assert!(views_rs.contains("pub fn render_greeting(show: bool, body: &str) -> String"));
     assert!(views_rs.contains("pub fn render_receipt(raw_html: &str) -> String"));
     assert!(views_rs.contains("pub fn render_list(items: &[String]) -> String"));
-    assert!(views_rs.contains("partial_form_field(\"name\", name, error)"));
+    assert!(views_rs.contains("partial_form_field_into(\"name\", name, error, &mut out)"));
     assert!(views_rs.contains("for item in items"));
     assert!(views_rs.contains("pub enum AlertLevel"));
     assert!(views_rs.contains("pub struct TitleText"));
@@ -253,7 +253,7 @@ fn parses_and_emits_slots_asset_path_if_eq_and_partial_expr() {
         source: "inline".to_string(),
         options: HtmlOptions {
             default_layout: Some("application".to_string()),
-            asset_digests: vec![("site.css".to_string(), "/assets/site-abc123.css".to_string())],
+            asset_digests: vec![("z.js".to_string(), "/assets/z-999.js".to_string()), ("site.css".to_string(), "/assets/site-abc123.css".to_string())],
             ..HtmlOptions::default()
         },
         layouts: vec![r2r_html::LayoutSpec {
@@ -309,6 +309,19 @@ fn parses_and_emits_slots_asset_path_if_eq_and_partial_expr() {
     assert!(rs.contains("pub const ASSET_DIGESTS"));
     assert!(rs.contains("/assets/site-abc123.css"));
     assert!(rs.contains("pub fn asset_path(logical: &str) -> String"));
+    assert!(rs.contains("pub fn asset_path_cow(logical: &str) -> std::borrow::Cow<'static, str>"));
+    assert!(rs.contains("asset_path_cow(\"site.css\")"));
+    assert!(rs.find("(\"site.css\"").unwrap() < rs.find("(\"z.js\"").unwrap());
+    let bin_dir = std::env::temp_dir().join(format!("r2r_html_cow_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&bin_dir);
+    let bin_src = bin_dir.join("main.rs");
+    let bin_exe = bin_dir.join("main.bin");
+    let prog = format!("{rs}\nfn main() {{ assert!(matches!(asset_path_cow(\"site.css\"), std::borrow::Cow::Borrowed(\"/assets/site-abc123.css\"))); assert!(matches!(asset_path_cow(\"z.js\"), std::borrow::Cow::Borrowed(\"/assets/z-999.js\"))); assert!(matches!(asset_path_cow(\"missing.png\"), std::borrow::Cow::Owned(ref s) if s == \"/assets/missing.png\")); assert_eq!(asset_path(\"site.css\"), \"/assets/site-abc123.css\"); assert_eq!(asset_path(\"missing.png\"), \"/assets/missing.png\"); assert!(render_view_pages_start(None, &std::collections::BTreeMap::from([(\"nav_active\", \"start\".into()), (\"site\", \"S\".into())])).contains(\"/assets/site-abc123.css\")); }}");
+    std::fs::write(&bin_src, prog).unwrap();
+    let st = Command::new("rustc").args(["--edition", "2021", "-D", "warnings"]).arg(&bin_src).arg("-o").arg(&bin_exe).status().unwrap();
+    assert!(st.success());
+    assert!(Command::new(&bin_exe).status().unwrap().success());
+    let _ = std::fs::remove_dir_all(&bin_dir);
     assert!(rs.contains("pub fn render_layout_layouts_application("));
     assert!(rs.contains("pub fn render_partial_map_plate_x("));
     assert!(rs.contains("pub fn render_view_pages_start("));
@@ -333,7 +346,7 @@ fn refuses_invalid_content_for_asset_path_and_if_comparisons() {
     let e4 = parse_template("t.html", "d", r#"{{ asset_path "" }}"#).unwrap_err();
     assert!(e4.diagnostics.iter().any(|d| d.code.as_deref() == Some("E-HTML-TEMPLATE")));
 
-    let e5 = parse_template("t.html", "e", "{% if nav == unquoted %}x{% endif %}").unwrap_err();
+    let e5 = parse_template("t.html", "e", "{% if nav == 123 ?? %}x{% endif %}").unwrap_err();
     assert!(e5.diagnostics.iter().any(|d| d.code.as_deref() == Some("E-HTML-TEMPLATE")));
 
     let e6 = parse_template("t.html", "f", r#"{% if a == "x" && b == "y" %}x{% endif %}"#).unwrap_err();
@@ -580,4 +593,102 @@ fn dotted_fields_and_linear_stream_smoke() {
     assert!(views_rs.contains("pub fn write_list_prefix("));
     assert!(views_rs.contains("pub fn write_list_item_items("));
     assert!(views_rs.contains("pub fn write_list_suffix("));
+}
+
+#[test]
+fn zero_btreemap_layout_slots_and_append_oracle() {
+    let dsl = r##"
+views "slot_views", version: "0.1.0" do
+  set :layout, :layout
+
+  layout :layout, template: <<~HTML
+    <head>{{ yield :head }}</head><main>{{ yield }}</main><footer>{{ yield :footer }}</footer>
+  HTML
+
+  view :plain, locals: [:msg], template: <<~HTML
+    <p>{{ msg }}</p>
+  HTML
+
+  view :rich, locals: [:msg], template: <<~HTML
+    {% content_for :head %}<meta name="a" content="{{ msg }}">{% endcontent_for %}
+    <p>{{ msg }}</p>
+    {% content_for :head %}<meta name="b" content="2">{% endcontent_for %}
+    {% content_for :footer %}F{% endcontent_for %}
+  HTML
+end
+"##;
+    let ir = read_html("slot_views.rbst", dsl).unwrap();
+    let rs = emit_views_rs(&ir);
+    assert!(rs.contains("pub fn render_layout_layout(_body: &str, slots: &[(&'static str, String)]")
+        || rs.contains("pub fn render_layout_layout(body: &str, slots: &[(&'static str, String)]"));
+    assert!(rs.contains("render_named_layout(lname, &body, &[], locals)"));
+    assert!(rs.contains("let mut slots: Vec<(&'static str, String)> = Vec::with_capacity(2);"));
+    assert!(!rs.contains("BTreeMap<&'static str, String>"));
+    assert!(rs.contains("fn render_named_layout(name: &str, body: &str, slots: &[(&'static str, String)]"));
+    assert!(!rs.contains("BTreeMap<&str, String>, locals"));
+
+    let tmp_dir = std::env::temp_dir().join(format!("r2r_html_slot_vec_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let src = tmp_dir.join("main.rs");
+    let bin = tmp_dir.join("main.bin");
+    let oracle = r###"
+fn main() {
+    let m = std::collections::BTreeMap::from([("msg", "A&B".to_string())]);
+    let plain_out = render_view("plain", None, &m).unwrap();
+    assert_eq!(plain_out.trim(), "<head></head><main><p>A&amp;B</p>\n</main><footer></footer>");
+    let rich_out = render_view("rich", None, &m).unwrap();
+    assert!(rich_out.starts_with(r#"<head><meta name="a" content="A&amp;B"><meta name="b" content="2"></head><main>"#), "got {rich_out}");
+    assert!(rich_out.contains("<p>A&amp;B</p>") && rich_out.trim_end().ends_with("</main><footer>F</footer>"), "got {rich_out}");
+    assert_eq!(render_layout_layout("hi", &[], &m).trim(), "<head></head><main>hi</main><footer></footer>");
+}
+"###;
+    std::fs::write(&src, format!("{rs}
+{oracle}")).unwrap();
+    let st = Command::new("rustc").args(["--edition", "2021", "-D", "warnings"]).arg(&src).arg("-o").arg(&bin).status().unwrap();
+    assert!(st.success());
+    assert!(Command::new(&bin).status().unwrap().success());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn fragment_cache_hashmap_and_arc_zero_copy_hit() {
+    let dsl = r##"
+views "cache_views", version: "0.1.0" do
+  view :card, locals: [:val], template: <<~HTML
+    {% cache "card", skip_digest: true %}<span>{{ val }}</span>{% endcache %}
+  HTML
+end
+"##;
+    let ir = read_html("cache_views.rbst", dsl).unwrap();
+    let rs = emit_views_rs(&ir);
+    assert!(rs.contains("std::collections::HashMap<String, (std::sync::Arc<str>, Option<std::time::Instant>)>"));
+    assert!(!rs.contains("R2R_FRAGMENT_CACHE_MEM: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::BTreeMap"));
+
+    let tmp_dir = std::env::temp_dir().join(format!("r2r_html_cache_arc_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let src = tmp_dir.join("main.rs");
+    let bin = tmp_dir.join("main.bin");
+    let oracle = r##"
+fn main() {
+    let mut m = std::collections::BTreeMap::from([("val", "v1".to_string())]);
+    assert_eq!(render_view("card", None, &m).unwrap(), "<span>v1</span>
+");
+    let a = fragment_cache_get("card").expect("cached hit 1");
+    let b = fragment_cache_get("card").expect("cached hit 2");
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
+    m.insert("val", "v2".to_string());
+    assert_eq!(render_view("card", None, &m).unwrap(), "<span>v1</span>
+");
+    fragment_cache_clear();
+    assert_eq!(render_view("card", None, &m).unwrap(), "<span>v2</span>
+");
+}
+"##;
+    std::fs::write(&src, format!("{rs}
+{oracle}")).unwrap();
+    let st = Command::new("rustc").args(["--edition", "2021", "-D", "warnings"]).arg(&src).arg("-o").arg(&bin).status().unwrap();
+    assert!(st.success());
+    assert!(Command::new(&bin).status().unwrap().success());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -83,13 +83,13 @@ fn derive_credentials_key(master_key: &[u8]) -> Result<LessSafeKey, String> {
     if master_key.len() < 32 {
         return Err("credentials master key must be at least 32 bytes long".to_string());
     }
-    let salt = Salt::new(HKDF_SHA256, b"trax-credentials-v1");
+    let salt = Salt::new(HKDF_SHA256, b"sokuryu-credentials-v1");
     let prk = salt.extract(master_key);
-    let info = [b"trax:credentials:aes256gcm".as_slice()];
+    let info = [b"sokuryu:credentials:aes256gcm".as_slice()];
     let okm = prk.expand(&info, Aes256KeyLen).map_err(|_| "hkdf expand failed".to_string())?;
-    let mut raw = [0u8; 32];
-    okm.fill(&mut raw).map_err(|_| "hkdf fill failed".to_string())?;
-    let unbound = UnboundKey::new(&AES_256_GCM, &raw).map_err(|_| "aes key init failed".to_string())?;
+    let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+    okm.fill(&mut *raw).map_err(|_| "hkdf fill failed".to_string())?;
+    let unbound = UnboundKey::new(&AES_256_GCM, &*raw).map_err(|_| "aes key init failed".to_string())?;
     Ok(LessSafeKey::new(unbound))
 }
 
@@ -121,7 +121,7 @@ pub fn decrypt_credentials_bytes(master_key: &[u8], encoded: &[u8]) -> Result<Ve
     let mut nonce_bytes = [0u8; 12];
     nonce_bytes.copy_from_slice(&raw[..12]);
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-    let mut buf = raw[12..].to_vec();
+    let mut buf = zeroize::Zeroizing::new(raw[12..].to_vec());
     let plain = key
         .open_in_place(nonce, Aad::empty(), &mut buf)
         .map_err(|_| "credentials authentication tag verification failed".to_string())?;
@@ -131,6 +131,7 @@ pub fn decrypt_credentials_bytes(master_key: &[u8], encoded: &[u8]) -> Result<Ve
 /// Load the credentials master key fail-closed from `CREDENTIALS_KEY_ENV` or `CREDENTIALS_KEY_FILE`.
 pub fn load_master_key() -> Result<Vec<u8>, String> {
     if let Ok(val) = std::env::var(CREDENTIALS_KEY_ENV) {
+        let val = zeroize::Zeroizing::new(val);
         let trimmed = val.trim();
         if !trimmed.is_empty() {
             let bytes = trimmed.as_bytes().to_vec();
@@ -142,6 +143,7 @@ pub fn load_master_key() -> Result<Vec<u8>, String> {
     }
     if let Some(kf) = CREDENTIALS_KEY_FILE {
         if let Ok(text) = std::fs::read_to_string(kf) {
+            let text = zeroize::Zeroizing::new(text);
             let bytes = text.trim().as_bytes().to_vec();
             if bytes.len() >= 32 {
                 return Ok(bytes);
@@ -153,9 +155,28 @@ pub fn load_master_key() -> Result<Vec<u8>, String> {
 }
 
 /// Decrypted nested-YAML credentials store supporting dotted lookups (`stripe.api_key`).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CredentialsStore {
     entries: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for CredentialsStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.entries.keys().map(String::as_str).collect();
+        f.debug_struct("CredentialsStore")
+            .field("count", &self.entries.len())
+            .field("keys", &keys)
+            .field("entries", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for CredentialsStore {
+    fn drop(&mut self) {
+        for v in self.entries.values_mut() {
+            zeroize::Zeroize::zeroize(v);
+        }
+    }
 }
 
 fn unquote_yaml_scalar(raw: &str) -> String {
@@ -210,13 +231,15 @@ impl CredentialsStore {
     }
 
     pub fn from_encrypted_bytes(master_key: &[u8], encoded: &[u8]) -> Result<Self, String> {
-        let plain = decrypt_credentials_bytes(master_key, encoded)?;
-        let yaml = String::from_utf8(plain).map_err(|_| "credentials plaintext is not valid UTF-8".to_string())?;
+        let plain = zeroize::Zeroizing::new(decrypt_credentials_bytes(master_key, encoded)?);
+        let yaml_str = std::str::from_utf8(&plain)
+            .map_err(|_| "credentials plaintext is not valid UTF-8".to_string())?;
+        let yaml = zeroize::Zeroizing::new(yaml_str.to_owned());
         Ok(Self::from_yaml(&yaml))
     }
 
     pub fn load_from_disk() -> Result<Self, String> {
-        let master_key = load_master_key()?;
+        let master_key = zeroize::Zeroizing::new(load_master_key()?);
         let encoded = std::fs::read(CREDENTIALS_PATH)
             .map_err(|_| format!("failed to read encrypted credentials file `{CREDENTIALS_PATH}`"))?;
         Self::from_encrypted_bytes(&master_key, &encoded)

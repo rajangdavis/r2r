@@ -10,7 +10,9 @@ use crate::emit::body_sql_expr::{
 use crate::emit::body_stream::{
     is_fusible_html_render_for_var, lower_html_render, match_db_list_query, match_html_render_call,
 };
-use crate::emit::body_sql_web::{assemble_handler, lower_cond_expr, lower_web_response, lower_web_stmt};
+use crate::emit::body_sql_ext::{assemble_sql_handler, resolve_route_not_found_resp, set_route_meta, with_route_meta, RouteLowerMeta};
+use crate::emit::body_sql_stmts::{lower_rails_non_final_stmt, lower_rails_response_stmt};
+use crate::emit::body_sql_web::{lower_cond_expr, lower_web_response, lower_web_stmt};
 use crate::ir::{AxumIr, RouteSpec};
 use crate::reader::model::parse_model_chain;
 use r2r_sql::ModelQueryKind;
@@ -22,71 +24,12 @@ pub(crate) enum DeferredQuery<'a> {
     DbListQuery(ruby_prism::CallNode<'a>),
 }
 
-struct WriteFinder<'a> {
-    target: &'a str,
-    found: bool,
-}
-
-impl<'pr> ruby_prism::Visit<'pr> for WriteFinder<'_> {
-    fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
-        if node.name().as_slice() == self.target.as_bytes() {
-            self.found = true;
-            return;
-        }
-        ruby_prism::visit_local_variable_write_node(self, node);
+pub(crate) use crate::emit::body_sql_ext::{has_read_in, has_write_in, needs_mut_after, node_reads_var};
+pub(crate) fn nil_check(node: &ruby_prism::Node<'_>) -> Option<(String, bool)> {
+    if let Some(lv) = node.as_local_variable_read_node() {
+        return std::str::from_utf8(lv.name().as_slice()).ok().map(|n| (n.to_string(), true));
     }
-}
-
-struct ReadFinder<'a> {
-    target: &'a str,
-    found: bool,
-}
-
-impl<'pr> ruby_prism::Visit<'pr> for ReadFinder<'_> {
-    fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
-        if node.name().as_slice() == self.target.as_bytes() {
-            self.found = true;
-            return;
-        }
-        ruby_prism::visit_local_variable_read_node(self, node);
-    }
-}
-
-pub(crate) fn has_write_in(nodes: &[ruby_prism::Node<'_>], name: &str) -> bool {
-    let mut finder = WriteFinder { target: name, found: false };
-    for n in nodes {
-        ruby_prism::Visit::visit(&mut finder, n);
-        if finder.found {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn has_read_in(nodes: &[ruby_prism::Node<'_>], name: &str) -> bool {
-    let mut finder = ReadFinder { target: name, found: false };
-    for n in nodes {
-        ruby_prism::Visit::visit(&mut finder, n);
-        if finder.found {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn node_reads_var(node: &ruby_prism::Node<'_>, name: &str) -> bool {
-    let mut finder = ReadFinder { target: name, found: false };
-    ruby_prism::Visit::visit(&mut finder, node);
-    finder.found
-}
-
-struct AllReads(BTreeSet<String>);
-impl<'pr> ruby_prism::Visit<'pr> for AllReads {
-    fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
-        if let Ok(s) = std::str::from_utf8(node.name().as_slice()) {
-            self.0.insert(s.to_string());
-        }
-    }
+    extract_nil_check(node)
 }
 
 fn is_ser_render_of_var(ir: &AxumIr, stmt: &ruby_prism::Node<'_>, var: &str, method: &str) -> bool {
@@ -116,7 +59,7 @@ fn is_ser_render_of_var(ir: &AxumIr, stmt: &ruby_prism::Node<'_>, var: &str, met
 
 fn is_find_branch_of_var(ir: &AxumIr, stmt: &ruby_prism::Node<'_>, var: &str) -> bool {
     if let Some(if_n) = stmt.as_if_node() {
-        let Some((v, neg)) = extract_nil_check(&if_n.predicate()) else { return false; };
+        let Some((v, neg)) = nil_check(&if_n.predicate()) else { return false; };
         if v != var { return false; }
         let Some(else_n) = if_n.subsequent().and_then(|s| s.as_else_node()) else { return false; };
         let t: Vec<_> = if_n.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
@@ -125,7 +68,7 @@ fn is_find_branch_of_var(ir: &AxumIr, stmt: &ruby_prism::Node<'_>, var: &str) ->
         return !has_read_in(none_s, var) && some_s.len() == 1 && extract_render_one_of_var(ir, &some_s[0], var).is_some();
     }
     if let Some(un_n) = stmt.as_unless_node() {
-        let Some((v, false)) = extract_nil_check(&un_n.predicate()) else { return false; };
+        let Some((v, false)) = nil_check(&un_n.predicate()) else { return false; };
         if v != var { return false; }
         let Some(else_n) = un_n.else_clause() else { return false; };
         let t: Vec<_> = un_n.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
@@ -138,7 +81,7 @@ fn is_find_branch_of_var(ir: &AxumIr, stmt: &ruby_prism::Node<'_>, var: &str) ->
 fn extract_find_guard_stmts<'a>(stmt: &ruby_prism::Node<'a>, var: &str) -> Option<Vec<ruby_prism::Node<'a>>> {
     let if_n = stmt.as_if_node()?;
     if if_n.subsequent().is_some() { return None; }
-    let (v, false) = extract_nil_check(&if_n.predicate())? else { return None; };
+    let (v, false) = nil_check(&if_n.predicate())? else { return None; };
     if v != var { return None; }
     let t: Vec<_> = if_n.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
     if t.len() == 1 && !has_read_in(&t, var) { Some(t) } else { None }
@@ -151,9 +94,7 @@ fn can_defer_query<'a>(
     rest: &[ruby_prism::Node<'a>],
 ) -> Option<DeferredQuery<'a>> {
     if rest.is_empty() || has_write_in(rest, name) { return None; }
-    let mut reads = AllReads(BTreeSet::new());
-    ruby_prism::Visit::visit(&mut reads, rhs);
-    if reads.0.iter().any(|v| has_write_in(rest, v)) { return None; }
+    if crate::emit::body_sql_ext::collect_all_reads(rhs).iter().any(|v| has_write_in(rest, v)) { return None; }
     let last = rest.len() - 1;
     if let Ok(Some(chain)) = parse_model_chain(rhs, &ir.sql) {
         let ok = match &chain.kind {
@@ -208,29 +149,28 @@ pub fn try_emit_handler(ir: &AxumIr, hname: &str, route: &RouteSpec) -> Option<S
 
     let pspec = route.params.as_deref().and_then(|p| ir.find_params(p));
     let mut ctx = SqlLowerCtx {
-        ir,
-        pspec,
-        path_params: route.path_params(),
-        uses_db: false,
-        used_path_params: BTreeSet::new(),
-        uses_query_params: false,
-        uses_form_params: false,
-        uses_json_params: false,
-        uses_headers: false,
-        uses_session: false,
-        session_dirty: false,
-        uses_flash: false,
-        uses_bag: false,
-        in_tx: false,
+        ir, route: Some(route), pspec, path_params: route.path_params(), used_path_params: BTreeSet::new(),
+        uses_db: false, uses_query_params: false, uses_form_params: false, uses_json_params: false,
+        uses_headers: false, uses_session: false, session_dirty: false, uses_flash: false,
+        uses_bag: false, in_tx: false, in_role_value_block: false, in_model_method: false,
     };
 
+    let nf_resp = resolve_route_not_found_resp(&mut ctx, route);
+    set_route_meta(RouteLowerMeta { not_found_resp: nf_resp, in_rescue_unique: false, in_route_handler: true });
     let mut env = BTreeMap::new();
     let mut deferred = BTreeMap::new();
-    let body_code = lower_block(&mut ctx, &stmts, &mut env, &mut deferred, 4, true)?;
-    assemble_handler(hname, &ctx, &body_code)
+    let chain = ir.cp5c.route_filters.get(&crate::ir_cp5c::Cp5cConfig::route_key(route.method, &route.path));
+    let lowered = if let Some(ch) = chain {
+        crate::emit::body_sql_ext::lower_sql_filter_chain(&mut ctx, ch, &mut env)
+    } else {
+        lower_block(&mut ctx, &stmts, &mut env, &mut deferred, 4, true)
+    };
+    let assembled = lowered.and_then(|body_code| assemble_sql_handler(hname, &mut ctx, &body_code));
+    set_route_meta(RouteLowerMeta::default());
+    assembled
 }
 
-fn lower_block<'a>(
+pub(crate) fn lower_block<'a>(
     ctx: &mut SqlLowerCtx<'_>,
     stmts: &[ruby_prism::Node<'a>],
     env: &mut BTreeMap<String, VarType>,
@@ -245,7 +185,7 @@ fn lower_block<'a>(
     while idx < stmts.len() {
         if expect_response && idx + 2 == stmts.len() {
             if let Some(if_n) = stmts[idx].as_if_node() {
-                if let Some((vname, false)) = extract_nil_check(&if_n.predicate()) {
+                if let Some((vname, false)) = nil_check(&if_n.predicate()) {
                     if let (Some(guard_stmts), Some(DeferredQuery::ModelChain(rhs)), Some((ser, st))) = (
                         extract_find_guard_stmts(&stmts[idx], &vname),
                         deferred.get(&vname),
@@ -277,7 +217,7 @@ fn lower_block<'a>(
     Some(out)
 }
 
-fn lower_non_final_stmt<'a>(
+pub(crate) fn lower_non_final_stmt<'a>(
     ctx: &mut SqlLowerCtx<'_>,
     stmt: &ruby_prism::Node<'a>,
     rest: &[ruby_prism::Node<'a>],
@@ -297,23 +237,55 @@ fn lower_non_final_stmt<'a>(
         let expr = lower_expr(ctx, &lvar.value(), env)?;
         let ident = safe_local_ident(&name);
         let already_bound = env.contains_key(&name);
+        let non_copy = !expr.is_str_lit && !matches!(expr.ty, VarType::Scalar(r2r_core::types::ScalarType::I64 | r2r_core::types::ScalarType::I32 | r2r_core::types::ScalarType::F64 | r2r_core::types::ScalarType::Bool) | VarType::U64 | VarType::Unit | VarType::Nil);
+        let need_clone = non_copy && !matches!(expr.ty, VarType::TrackedModelRow { .. }) && (lvar.value().as_local_variable_read_node().is_some() || lvar.value().as_call_node().is_some_and(|c| c.receiver().is_some() && c.arguments().is_none() && c.block().is_none()));
+        let is_str = expr.ty == VarType::Scalar(r2r_core::types::ScalarType::String);
+        let mutate = already_bound && env.get(&name) == Some(&expr.ty) && indent > 4;
+        let wl = needs_mut_after(rest, &name, indent);
         env.insert(name.clone(), expr.ty);
-        let rhs = strip_outer_parens(&expr.code);
-        if already_bound { return Some(format!("{pad}{ident} = {rhs};\n")); }
-        let (rl, wl) = (has_read_in(rest, &name), has_write_in(rest, &name));
-        let binding = if !rl && !wl { format!("_{ident}") } else if wl { format!("mut {ident}") } else { ident };
+        let rhs_raw = strip_outer_parens(&expr.code);
+        let rhs_owned = if need_clone && !(already_bound && rhs_raw == ident) {
+            if is_str { format!("AsRef::<str>::as_ref(&({rhs_raw})).to_owned()") } else { format!("({rhs_raw}).clone()") }
+        } else if is_str && expr.is_str_lit && (mutate || wl) { format!("{rhs_raw}.to_string()") } else { rhs_raw.to_string() };
+        let rhs = rhs_owned.as_str();
+        if already_bound && rhs == ident { return Some(String::new()); }
+        if mutate { return Some(format!("{pad}{ident} = {rhs};\n")); }
+        let binding = if wl { format!("mut {ident}") } else { ident };
         return Some(format!("{pad}let {binding} = {rhs};\n"));
     }
-    if let Some(if_node) = stmt.as_if_node() {
-        return lower_if_non_final(ctx, &if_node, rest, env, deferred, indent);
-    }
+    if let Some(if_node) = stmt.as_if_node() { return lower_if_non_final(ctx, &if_node, rest, env, deferred, indent); }
     if let Some(unless_node) = stmt.as_unless_node() {
-        let cond = lower_cond_expr(ctx, &unless_node.predicate(), env)?;
         let body_stmts: Vec<_> = unless_node.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
-        let mut body_env = env.clone();
-        let mut body_def = BTreeMap::new();
+        if unless_node.else_clause().is_none() {
+            if let Some((var_name, false)) = nil_check(&unless_node.predicate()) {
+                if let Some(inner_ty) = env.get(&var_name).and_then(VarType::unwrap_optional) {
+                    let (mut body_env, mut body_def) = (env.clone(), BTreeMap::new());
+                    body_env.insert(var_name.clone(), inner_ty);
+                    let ident = safe_local_ident(&var_name);
+                    let pat = if has_write_in(&body_stmts, &var_name) || crate::emit::body_model_dirty::has_mutating_method_call(&body_stmts, &var_name) { format!("Some(mut {ident})") } else if has_read_in(&body_stmts, &var_name) { format!("Some({ident})") } else { "Some(_)".to_string() };
+                    if let Some(body_code) = lower_block(ctx, &body_stmts, &mut body_env, &mut body_def, indent + 4, false) {
+                        return Some(format!("{pad}if let {pat} = {ident}.clone() {{\n{body_code}{pad}}}\n"));
+                    }
+                }
+            }
+        }
+        let cond = lower_cond_expr(ctx, &unless_node.predicate(), env)?;
+        let (mut body_env, mut body_def) = (env.clone(), BTreeMap::new());
         let body_code = lower_block(ctx, &body_stmts, &mut body_env, &mut body_def, indent + 4, false)?;
-        return Some(format!("{pad}if !({}) {{\n{body_code}{pad}}}\n", cond.code));
+        let mut out = format!("{pad}if !({}) {{\n{body_code}{pad}}}", cond.code);
+        if let Some(el) = unless_node.else_clause() {
+            let es: Vec<_> = el.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
+            let (mut ee, mut ed) = (env.clone(), BTreeMap::new());
+            let ec = lower_block(ctx, &es, &mut ee, &mut ed, indent + 4, false)?;
+            let _ = writeln!(out, " else {{\n{ec}{pad}}}");
+        } else { out.push('\n'); }
+        return Some(out);
+    }
+    if let Some(code) = crate::emit::body_web::body_fresh::lower_etag_stmt(ctx, stmt, env, indent) {
+        return Some(code);
+    }
+    if let Some(code) = crate::emit::body_web::body_fresh::lower_fresh_when_sql(ctx, stmt, env, indent) {
+        return Some(code);
     }
     if let Some(code) = lower_web_stmt(ctx, stmt, env, indent) {
         return Some(code);
@@ -321,9 +293,14 @@ fn lower_non_final_stmt<'a>(
     if let Some(ret_node) = stmt.as_return_node() {
         let arg = ret_node.arguments()?.arguments().iter().next()?;
         let resp = lower_response_stmt(ctx, &arg, env, deferred, 0)?;
-        return Some(format!("{pad}return {};\n", resp.trim()));
+        let ret_expr = if with_route_meta(|m| m.in_rescue_unique) { format!("Ok({})", resp.trim()) } else if ctx.in_role_value_block { format!("Err({})", resp.trim()) } else { resp.trim().to_string() };
+        return Some(format!("{pad}return {ret_expr};\n"));
     }
     if let Some(call) = stmt.as_call_node() {
+        if let Some(role_code) = crate::emit::body_role::try_lower_role_stmt(ctx, &call, env, indent) { return Some(role_code); }
+        if let Some(tx_e) = crate::emit::body_sql_ext::try_lower_rails_tx_expr(ctx, &call, env) {
+            return Some(format!("{pad}let _ = {};\n", tx_e.code));
+        }
         if let Some(tx_code) = crate::emit::body_tx::try_lower_tx_stmt(ctx, &call, env, indent) {
             return Some(tx_code);
         }
@@ -336,7 +313,7 @@ fn lower_non_final_stmt<'a>(
             return Some(format!("{pad}let _ = {};\n", expr.code));
         }
     }
-    None
+    lower_rails_non_final_stmt(ctx, stmt, rest, env, deferred, indent)
 }
 
 fn lower_if_non_final<'a>(
@@ -350,12 +327,12 @@ fn lower_if_non_final<'a>(
     let pad = " ".repeat(indent);
     let then_stmts: Vec<_> = if_node.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
     if if_node.subsequent().is_none() {
-        if let Some((var_name, false)) = extract_nil_check(&if_node.predicate()) {
+        if let Some((var_name, false)) = nil_check(&if_node.predicate()) {
             if let Some(inner_ty) = env.get(&var_name).and_then(VarType::unwrap_optional) {
                 let mut then_env = env.clone();
                 if let Some(resp) = lower_guard_response(ctx, &then_stmts, &mut then_env, deferred, indent + 4) {
                     let ident = safe_local_ident(&var_name);
-                    let bind = if has_read_in(rest, &var_name) { ident.clone() } else { format!("_{ident}") };
+                    let bind = if needs_mut_after(rest, &var_name, indent) { format!("mut {ident}") } else { ident.clone() };
                     env.insert(var_name, inner_ty);
                     return Some(format!("{pad}let Some({bind}) = {ident} else {{\n{resp}{pad}}};\n"));
                 }
@@ -368,11 +345,16 @@ fn lower_if_non_final<'a>(
     let then_code = lower_block(ctx, &then_stmts, &mut then_env, &mut td, indent + 4, false)?;
     let mut out = format!("{pad}if {} {{\n{then_code}{pad}}}", strip_outer_parens(&cond.code));
     if let Some(sub) = if_node.subsequent() {
-        let else_stmts: Vec<_> = sub.as_else_node()?.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
-        let mut else_env = env.clone();
-        let mut ed = BTreeMap::new();
-        let else_code = lower_block(ctx, &else_stmts, &mut else_env, &mut ed, indent + 4, false)?;
-        let _ = writeln!(out, " else {{\n{else_code}{pad}}}");
+        if let Some(elsif_n) = sub.as_if_node() {
+            let mut elsif_env = env.clone();
+            let elsif_code = lower_if_non_final(ctx, &elsif_n, rest, &mut elsif_env, deferred, indent)?;
+            let _ = write!(out, " else {}", elsif_code.trim_start());
+        } else {
+            let else_stmts: Vec<_> = sub.as_else_node()?.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
+            let (mut else_env, mut ed) = (env.clone(), BTreeMap::new());
+            let else_code = lower_block(ctx, &else_stmts, &mut else_env, &mut ed, indent + 4, false)?;
+            let _ = writeln!(out, " else {{\n{else_code}{pad}}}");
+        }
     } else { out.push('\n'); }
     Some(out)
 }
@@ -384,13 +366,28 @@ fn lower_guard_response<'a>(
     deferred: &BTreeMap<String, DeferredQuery<'a>>,
     indent: usize,
 ) -> Option<String> {
-    if stmts.len() != 1 { return None; }
+    if stmts.is_empty() { return None; }
     let pad = " ".repeat(indent);
-    let code = lower_response_stmt(ctx, &stmts[0], env, deferred, 0)?;
-    Some(format!("{pad}return {};\n", code.trim()))
+    if stmts.len() == 1 {
+        let code = lower_response_stmt(ctx, &stmts[0], env, deferred, 0)?;
+        let ret_expr = if with_route_meta(|m| m.in_rescue_unique) { format!("Ok({})", code.trim()) } else if ctx.in_role_value_block { format!("Err({})", code.trim()) } else { code.trim().to_string() };
+        return Some(format!("{pad}return {ret_expr};\n"));
+    }
+    let last = stmts.len() - 1;
+    let ret = stmts[last].as_return_node()?;
+    let arg = ret.arguments()?.arguments().iter().next()?;
+    let mut out = String::new();
+    let mut gdef = BTreeMap::new();
+    for i in 0..last {
+        out.push_str(&lower_non_final_stmt(ctx, &stmts[i], &stmts[i + 1..], env, &mut gdef, indent)?);
+    }
+    let code = lower_response_stmt(ctx, &arg, env, deferred, 0)?;
+    let ret_expr = if with_route_meta(|m| m.in_rescue_unique) { format!("Ok({})", code.trim()) } else if ctx.in_role_value_block { format!("Err({})", code.trim()) } else { code.trim().to_string() };
+    out.push_str(&format!("{pad}return {ret_expr};\n"));
+    Some(out)
 }
 
-fn lower_response_stmt<'a>(
+pub(crate) fn lower_response_stmt<'a>(
     ctx: &mut SqlLowerCtx<'_>,
     node: &ruby_prism::Node<'a>,
     env: &mut BTreeMap<String, VarType>,
@@ -406,6 +403,22 @@ fn lower_response_stmt<'a>(
     }
     if let Some(unless_node) = node.as_unless_node() {
         return lower_unless_response(ctx, &unless_node, env, deferred, indent);
+    }
+    if let Some(call) = node.as_call_node() {
+        if let Some(role) = crate::emit::body_role::try_lower_role_final(ctx, &call, env, &mut BTreeMap::new(), indent) { return Some(role); }
+        if let Some((view_name, html_kw)) = match_html_render_call(&call) {
+            let simple_stream = !html_kw.contains_key("from") && !html_kw.contains_key("headers") && !html_kw.contains_key("content_type") && !html_kw.contains_key("frame_layout") && !html_kw.contains_key("partial") && !env.keys().any(|k| k.starts_with('@')) && !env.values().any(|v| matches!(v, VarType::Flash)) && !crate::emit::view_bridge::sql_view_needs_system_locals(ctx.ir);
+            if simple_stream {
+                if let Some(status) = match html_kw.get("status") { Some(n) => parse_status_code(n), None => Some(200) } {
+                    if let Some(h) = lower_html_render(ctx, &view_name, &html_kw, status, env, deferred, indent) {
+                        return Some(h);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rails) = lower_rails_response_stmt(ctx, node, env, deferred, indent) {
+        return Some(rails);
     }
     let call = node.as_call_node()?;
     if let Some(extra) = lower_web_response(ctx, &call, env, indent) {
@@ -454,7 +467,7 @@ fn emit_opt_match<'a>(
     let (mut some_env, mut sd) = (env.clone(), BTreeMap::new());
     some_env.insert(var_name.to_string(), inner_ty);
     let some_code = lower_block(ctx, some_stmts, &mut some_env, &mut sd, indent + 8, true)?;
-    let some_pat = if has_read_in(some_stmts, var_name) { format!("Some({ident})") } else { "Some(_)".to_string() };
+    let some_pat = if has_write_in(some_stmts, var_name) { format!("Some(mut {ident})") } else if has_read_in(some_stmts, var_name) { format!("Some({ident})") } else { "Some(_)".to_string() };
     Some(format!("{pad}match {ident} {{\n{arm_pad}None => {{\n{none_code}{arm_pad}}}\n{arm_pad}{some_pat} => {{\n{some_code}{arm_pad}}}\n{pad}}}"))
 }
 
@@ -485,8 +498,16 @@ fn lower_if_response<'a>(
 ) -> Option<String> {
     let pad = " ".repeat(indent);
     let then_stmts: Vec<_> = if_node.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
-    let sub = if_node.subsequent()?;
-    if let Some((var_name, negated)) = extract_nil_check(&if_node.predicate()) {
+    let Some(sub) = if_node.subsequent() else {
+        if crate::emit::body_web::body_fresh::is_stale_call(&if_node.predicate()) {
+            let cond = lower_cond_expr(ctx, &if_node.predicate(), env)?;
+            let (mut then_env, mut td) = (env.clone(), BTreeMap::new());
+            let then_code = lower_block(ctx, &then_stmts, &mut then_env, &mut td, indent + 4, true)?;
+            return Some(format!("{pad}if {} {{\n{then_code}{pad}}} else {{\n{pad}    crate::web_runtime::r2r_not_modified_response()\n{pad}}}", strip_outer_parens(&cond.code)));
+        }
+        return None;
+    };
+    if let Some((var_name, negated)) = nil_check(&if_node.predicate()) {
         if let Some(else_node) = sub.as_else_node() {
             let else_stmts: Vec<_> = else_node.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
             let (none_s, some_s) = if negated { (&else_stmts, &then_stmts) } else { (&then_stmts, &else_stmts) };
@@ -523,7 +544,7 @@ fn lower_unless_response<'a>(
     let pad = " ".repeat(indent);
     let then_stmts: Vec<_> = unless_node.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
     let else_stmts: Vec<_> = unless_node.else_clause()?.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
-    if let Some((var_name, false)) = extract_nil_check(&unless_node.predicate()) {
+    if let Some((var_name, false)) = nil_check(&unless_node.predicate()) {
         if let Some(fused) = try_fused_find_branches(ctx, &var_name, &else_stmts, &then_stmts, env, deferred, indent) {
             return Some(fused);
         }

@@ -20,15 +20,25 @@ pub fn emit_web_push_rs(ir: &AxumIr) -> String {
 }
 
 const WEB_PUSH_RUNTIME: &str = r##"/// A browser Web Push subscription (endpoint + p256dh + auth).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct WebPushSubscription {
     pub endpoint: String,
     pub p256dh: String,
     pub auth: String,
 }
 
+impl std::fmt::Debug for WebPushSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebPushSubscription")
+            .field("endpoint", &self.endpoint)
+            .field("p256dh", &self.p256dh)
+            .field("auth", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// VAPID (RFC 8292) configuration, resolved from environment variables.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VapidConfig {
     pub subject: String,
     pub public_key_b64: String,
@@ -36,6 +46,19 @@ pub struct VapidConfig {
     pub ttl_secs: u32,
     pub timeout_secs: u64,
     pub allow_http_local: bool,
+}
+
+impl std::fmt::Debug for VapidConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VapidConfig")
+            .field("subject", &self.subject)
+            .field("public_key_b64", &self.public_key_b64)
+            .field("private_key_b64", &"[REDACTED]")
+            .field("ttl_secs", &self.ttl_secs)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("allow_http_local", &self.allow_http_local)
+            .finish()
+    }
 }
 
 impl VapidConfig {
@@ -97,8 +120,8 @@ fn push_origin(endpoint: &str) -> Result<String, String> {
 }
 
 /// Wrap a raw 32-byte P-256 scalar plus 65-byte public point in PKCS#8 v2 DER.
-fn pkcs8_v2_p256(private_key: &[u8], public_key: &[u8]) -> Vec<u8> {
-    let mut der = Vec::with_capacity(138);
+fn pkcs8_v2_p256(private_key: &[u8], public_key: &[u8]) -> zeroize::Zeroizing<Vec<u8>> {
+    let mut der = zeroize::Zeroizing::new(Vec::with_capacity(138));
     der.extend_from_slice(&[0x30, 0x81, 0x87, 0x02, 0x01, 0x00]);
     der.extend_from_slice(&[
         0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86,
@@ -136,7 +159,7 @@ pub fn build_vapid_authorization(
             .map_err(|_| "failed to encode VAPID JWT payload".to_string())?,
     );
     let signing_input = format!("{header_b64}.{payload_b64}");
-    let private_raw = decode_b64_any(private_key_b64)?;
+    let private_raw = zeroize::Zeroizing::new(decode_b64_any(private_key_b64)?);
     let public_raw = decode_b64_any(public_key_b64)?;
     if public_raw.len() != 65 || public_raw[0] != 0x04 {
         return Err("VAPID public key must be a 65-byte uncompressed P-256 point".to_string());
@@ -181,7 +204,7 @@ pub fn encrypt_web_push_payload(
     if ua_pub.len() != 65 || ua_pub[0] != 0x04 {
         return Err("subscription p256dh key must be a 65-byte uncompressed P-256 point".to_string());
     }
-    let auth_secret = decode_b64_any(auth_secret_b64)?;
+    let auth_secret = zeroize::Zeroizing::new(decode_b64_any(auth_secret_b64)?);
     if auth_secret.len() != 16 {
         return Err("subscription auth secret must be 16 bytes".to_string());
     }
@@ -191,12 +214,14 @@ pub fn encrypt_web_push_payload(
     let as_pub = as_priv
         .compute_public_key()
         .map_err(|_| "failed to derive ephemeral P-256 public key".to_string())?;
-    let shared_secret = ring::agreement::agree_ephemeral(
-        as_priv,
-        &ring::agreement::UnparsedPublicKey::new(&ring::agreement::ECDH_P256, &ua_pub[..]),
-        |shared| shared.to_vec(),
-    )
-    .map_err(|_| "P-256 ECDH agreement failed".to_string())?;
+    let shared_secret = zeroize::Zeroizing::new(
+        ring::agreement::agree_ephemeral(
+            as_priv,
+            &ring::agreement::UnparsedPublicKey::new(&ring::agreement::ECDH_P256, &ua_pub[..]),
+            |shared| shared.to_vec(),
+        )
+        .map_err(|_| "P-256 ECDH agreement failed".to_string())?,
+    );
     let mut salt = [0u8; 16];
     ring::rand::SecureRandom::fill(&rng, &mut salt)
         .map_err(|_| "failed to generate Web Push salt".to_string())?;
@@ -226,30 +251,30 @@ pub fn encrypt_with_ephemeral(
     }
     let key_info: [&[u8]; 3] = [b"WebPush: info\x00", ua_pub, as_pub];
     let prk_key = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, auth_secret).extract(ecdh_secret);
-    let mut ikm = [0u8; 32];
+    let mut ikm = zeroize::Zeroizing::new([0u8; 32]);
     prk_key
         .expand(&key_info, FixedLen(32))
-        .and_then(|okm| okm.fill(&mut ikm))
+        .and_then(|okm| okm.fill(&mut *ikm))
         .map_err(|_| "failed to derive Web Push IKM".to_string())?;
-    let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, salt).extract(&ikm);
+    let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, salt).extract(&*ikm);
     let cek_info: [&[u8]; 1] = [b"Content-Encoding: aes128gcm\x00"];
-    let mut cek = [0u8; 16];
+    let mut cek = zeroize::Zeroizing::new([0u8; 16]);
     prk.expand(&cek_info, FixedLen(16))
-        .and_then(|okm| okm.fill(&mut cek))
+        .and_then(|okm| okm.fill(&mut *cek))
         .map_err(|_| "failed to derive Web Push CEK".to_string())?;
     let nonce_info: [&[u8]; 1] = [b"Content-Encoding: nonce\x00"];
-    let mut nonce = [0u8; 12];
+    let mut nonce = zeroize::Zeroizing::new([0u8; 12]);
     prk.expand(&nonce_info, FixedLen(12))
-        .and_then(|okm| okm.fill(&mut nonce))
+        .and_then(|okm| okm.fill(&mut *nonce))
         .map_err(|_| "failed to derive Web Push nonce".to_string())?;
-    let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_128_GCM, &cek)
+    let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_128_GCM, &*cek)
         .map_err(|_| "failed to build Web Push AEAD key".to_string())?;
     let key = ring::aead::LessSafeKey::new(unbound);
     let mut body = Vec::with_capacity(plaintext.len() + 1 + 16);
     body.extend_from_slice(plaintext);
     body.push(0x02);
     key.seal_in_place_append_tag(
-        ring::aead::Nonce::assume_unique_for_key(nonce),
+        ring::aead::Nonce::assume_unique_for_key(*nonce),
         ring::aead::Aad::empty(),
         &mut body,
     )

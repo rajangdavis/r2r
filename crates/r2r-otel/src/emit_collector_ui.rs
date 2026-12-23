@@ -165,11 +165,11 @@ fn render_traces_list_html(
     let mut html = String::with_capacity(2048 + traces.len() * 256);
     let _ = write!(
         html,
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Trax Traces</title><style>{COLLECTOR_CSS}</style></head><body>"
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sokuryu Traces</title><style>{COLLECTOR_CSS}</style></head><body>"
     );
     let _ = write!(
         html,
-        "<header><h1>Trax Traces ({})</h1><form method=\"post\" action=\"{COLLECTOR_MOUNT_PREFIX}/clear\"><button type=\"submit\">Clear Traces</button></form></header>",
+        "<header><h1>Sokuryu Traces ({})</h1><form method=\"post\" action=\"{COLLECTOR_MOUNT_PREFIX}/clear\"><button type=\"submit\">Clear Traces</button></form></header>",
         traces.len()
     );
     html.push_str("<nav>");

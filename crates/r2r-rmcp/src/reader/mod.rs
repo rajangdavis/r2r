@@ -15,6 +15,7 @@ pub mod fragments;
 mod known_decls;
 mod modules;
 pub mod rust_bindings;
+pub mod secret_check;
 pub mod packs;
 pub mod sql;
 pub mod tools;

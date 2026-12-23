@@ -1,11 +1,16 @@
 use crate::emit::{emit_otel_sync_close, emit_otel_sync_open, rust_str_lit, to_pascal, to_snake};
+use crate::emit_model_encrypts::{
+    emit_sqlite_decrypt_ref_locals, emit_sqlite_plan_bind, emit_upsert_pre_encrypts,
+    sqlite_decode_field_expr, upsert_bind_expr,
+};
 use crate::emit_model_sql::{ModelParamSpec, ModelQueryPlan, SynthesizedSql};
-use crate::emit_model_sqlite_ext::{emit_sqlite_async_wrapper, emit_sqlite_ext_model_fn};
+use crate::emit_model_sqlite_ext::{emit_sqlite_ext_model_fn, emit_sqlite_read_wrapper};
+use crate::emit_sqlite_cache::SqliteCachePlan;
 use crate::emit_stream::{emit_sqlite_tuple_bind_exprs, fields_have_string};
 use crate::ir::{RecordFieldSpec, SqlIr};
 use crate::model::{model_table, table_to_record_fields, AssocKind, ModelQueryKind, ModelSpec};
 use r2r_core::types::ScalarType;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 /// Emit `SQL_*_SQLITE` constants for all synthesized model queries.
@@ -60,12 +65,36 @@ pub(crate) fn emit_sqlite_model_decoders(ir: &SqlIr, out: &mut String) {
     let mut fields_map: BTreeMap<&str, Vec<RecordFieldSpec>> = BTreeMap::new();
     for m in &ir.models {
         let fields = model_table(m, ir.schema.as_ref()).map(table_to_record_fields).unwrap_or_default();
-        let row_param = if fields.is_empty() { "_row" } else { "row" };
+        let snake = to_snake(&m.name);
+        let (row_p, idx_p) = if fields.is_empty() { ("_row", "_idx") } else { ("row", "idx") };
         let _ = writeln!(out, "#[allow(dead_code)]");
-        let _ = writeln!(out, "fn decode_model_{}({row_param}: &::rusqlite::Row<'_>) -> ::rusqlite::Result<{}> {{", to_snake(&m.name), m.name);
+        let _ = writeln!(out, "struct ModelIdx{} {{", m.name);
+        for f in &fields { let _ = writeln!(out, "    {}: usize,", crate::model_ext::rust_field_ident(&f.name)); }
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "impl ModelIdx{} {{", m.name);
+        let _ = writeln!(out, "    #[allow(dead_code)]");
+        let _ = writeln!(out, "    fn from_stmt(_stmt: &::rusqlite::Statement<'_>) -> ::rusqlite::Result<Self> {{");
+        let _ = writeln!(out, "        Ok(Self {{");
+        for (i, f) in fields.iter().enumerate() { let _ = writeln!(out, "            {}: {i}usize,", crate::model_ext::rust_field_ident(&f.name)); }
+        let _ = writeln!(out, "        }})");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "#[allow(dead_code)]");
+        let _ = writeln!(out, "fn decode_model_{snake}({row_p}: &::rusqlite::Row<'_>) -> ::rusqlite::Result<{}> {{", m.name);
+        let _ = writeln!(out, "    Ok({} {{", m.name);
+        for (i, f) in fields.iter().enumerate() {
+            let dec = sqlite_decode_field_expr(&m.table, &m.encrypts, f, &format!("{i}usize"));
+            let _ = writeln!(out, "        {}: {dec},", crate::model_ext::rust_field_ident(&f.name));
+        }
+        let _ = writeln!(out, "    }})");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "#[allow(dead_code)]");
+        let _ = writeln!(out, "fn decode_model_{snake}_idx({row_p}: &::rusqlite::Row<'_>, {idx_p}: &ModelIdx{}) -> ::rusqlite::Result<{}> {{", m.name, m.name);
         let _ = writeln!(out, "    Ok({} {{", m.name);
         for f in &fields {
-            let _ = writeln!(out, "        {}: row.get::<_, {}>({})?,", f.name, f.rust_type(), rust_str_lit(&f.name));
+            let fid = crate::model_ext::rust_field_ident(&f.name);
+            let dec = sqlite_decode_field_expr(&m.table, &m.encrypts, f, &format!("idx.{fid}"));
+            let _ = writeln!(out, "        {fid}: {dec},");
         }
         let _ = writeln!(out, "    }})");
         let _ = writeln!(out, "}}");
@@ -78,17 +107,50 @@ pub(crate) fn emit_sqlite_model_decoders(ir: &SqlIr, out: &mut String) {
             if a.kind != AssocKind::BelongsTo { continue; }
             let Some(tm) = model_map.get(a.target_model.as_str()) else { continue; };
             let Some(tfields) = fields_map.get(tm.name.as_str()) else { continue; };
-            let assoc_pascal = to_pascal(&a.name);
+            let (assoc_pascal, snake) = (to_pascal(&a.name), to_snake(&m.name));
+            let comp = format!("{}With{assoc_pascal}", m.name);
+            let (row_p, idx_p) = if fields.is_empty() && tfields.is_empty() { ("_row", "_idx") } else { ("row", "idx") };
             let _ = writeln!(out, "#[allow(dead_code)]");
-            let _ = writeln!(out, "fn decode_model_{}_with_{}(row: &::rusqlite::Row<'_>) -> ::rusqlite::Result<{}With{assoc_pascal}> {{", to_snake(&m.name), a.name, m.name);
-            let _ = writeln!(out, "    Ok({}With{assoc_pascal} {{", m.name);
+            let _ = writeln!(out, "struct ModelIdx{comp} {{");
+            for f in fields { let _ = writeln!(out, "    p_{}: usize,", f.name); }
+            for tf in tfields { let _ = writeln!(out, "    a_{}: usize,", tf.name); }
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "impl ModelIdx{comp} {{");
+            let _ = writeln!(out, "    #[allow(dead_code)]");
+            let _ = writeln!(out, "    fn from_stmt(_stmt: &::rusqlite::Statement<'_>) -> ::rusqlite::Result<Self> {{");
+            let _ = writeln!(out, "        Ok(Self {{");
+            for (i, f) in fields.iter().enumerate() { let _ = writeln!(out, "            p_{}: {i}usize,", f.name); }
+            let base = fields.len();
+            for (i, tf) in tfields.iter().enumerate() { let _ = writeln!(out, "            a_{}: {}usize,", tf.name, base + i); }
+            let _ = writeln!(out, "        }})");
+            let _ = writeln!(out, "    }}");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "#[allow(dead_code)]");
+            let _ = writeln!(out, "fn decode_model_{snake}_with_{}({row_p}: &::rusqlite::Row<'_>) -> ::rusqlite::Result<{comp}> {{", a.name);
+            let _ = writeln!(out, "    Ok({comp} {{");
+            for (i, f) in fields.iter().enumerate() {
+                let dec = sqlite_decode_field_expr(&m.table, &m.encrypts, f, &format!("{i}usize"));
+                let _ = writeln!(out, "        {}: {dec},", crate::model_ext::rust_field_ident(&f.name));
+            }
+            let _ = writeln!(out, "        {}: {} {{", a.name, tm.name);
+            for (i, tf) in tfields.iter().enumerate() {
+                let dec = sqlite_decode_field_expr(&tm.table, &tm.encrypts, tf, &format!("{}usize", base + i));
+                let _ = writeln!(out, "            {}: {dec},", crate::model_ext::rust_field_ident(&tf.name));
+            }
+            let _ = writeln!(out, "        }},");
+            let _ = writeln!(out, "    }})");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "#[allow(dead_code)]");
+            let _ = writeln!(out, "fn decode_model_{snake}_with_{}_idx({row_p}: &::rusqlite::Row<'_>, {idx_p}: &ModelIdx{comp}) -> ::rusqlite::Result<{comp}> {{", a.name);
+            let _ = writeln!(out, "    Ok({comp} {{");
             for f in fields {
-                let _ = writeln!(out, "        {}: row.get::<_, {}>({})?,", f.name, f.rust_type(), rust_str_lit(&f.name));
+                let dec = sqlite_decode_field_expr(&m.table, &m.encrypts, f, &format!("idx.p_{}", f.name));
+                let _ = writeln!(out, "        {}: {dec},", crate::model_ext::rust_field_ident(&f.name));
             }
             let _ = writeln!(out, "        {}: {} {{", a.name, tm.name);
             for tf in tfields {
-                let alias = format!("{}__{}", a.name, tf.name);
-                let _ = writeln!(out, "            {}: row.get::<_, {}>({})?,", tf.name, tf.rust_type(), rust_str_lit(&alias));
+                let dec = sqlite_decode_field_expr(&tm.table, &tm.encrypts, tf, &format!("idx.a_{}", tf.name));
+                let _ = writeln!(out, "            {}: {dec},", crate::model_ext::rust_field_ident(&tf.name));
             }
             let _ = writeln!(out, "        }},");
             let _ = writeln!(out, "    }})");
@@ -165,7 +227,7 @@ pub(crate) fn emit_sqlite_ref_struct_literal(
 ) {
     let _ = writeln!(out, "{indent}{struct_name}Ref {{");
     for f in fields {
-        let _ = writeln!(out, "{indent}    {}: {var_prefix}{},", f.name, f.name);
+        let _ = writeln!(out, "{indent}    {}: {var_prefix}{},", crate::model_ext::rust_field_ident(&f.name), f.name);
     }
     if !fields_have_string(fields) {
         let _ = writeln!(out, "{indent}    _marker: std::marker::PhantomData,");
@@ -173,52 +235,38 @@ pub(crate) fn emit_sqlite_ref_struct_literal(
     let _ = writeln!(out, "{indent}}}");
 }
 
-pub(crate) fn bind_exprs_from_plan(
-    args: &[ModelParamSpec],
-    order: &[String],
-    extra: &[(&str, &str)],
-) -> Vec<String> {
-    let ty_map: BTreeMap<&str, (ScalarType, bool)> = args
-        .iter()
-        .map(|a| (a.name.as_str(), (a.ty, a.optional)))
-        .collect();
-    order
-        .iter()
-        .map(|name| {
-            if let Some((_, custom)) = extra.iter().find(|(k, _)| *k == name.as_str()) {
-                return (*custom).to_string();
-            }
-            match ty_map.get(name.as_str()) {
-                Some((ScalarType::String, false)) => format!("params.{name}.as_str()"),
-                Some((ScalarType::String, true)) => format!("params.{name}.as_deref()"),
-                _ => format!("params.{name}"),
-            }
-        })
-        .collect()
-}
 
 /// Emit all typed sync `*_on_conn` and async SQLite functions for synthesized `ModelQueryPlan`s.
 pub(crate) fn emit_sqlite_model_fns(
+    ir: &SqlIr,
     plans: &[ModelQueryPlan],
+    cache_plan: &SqliteCachePlan,
     enable_otel: bool,
     out: &mut String,
 ) {
+    let replica_models: BTreeSet<&str> = ir.models.iter().filter(|m| crate::model_has_read_replica(m)).map(|m| m.name.as_str()).collect();
     for p in plans {
+        let has_replica = replica_models.contains(p.spec.model.as_str());
+        let read_lock = if has_replica { "lock_for_read(current_db_role_or(DbRole::Reading))" } else { "lock_for_read(current_db_role())" };
         let fn_name = &p.spec.fn_name;
         let prim_c = format!("{}_SQLITE", p.primary_sql.const_name);
         let args: &[ModelParamSpec] = p.params_struct.as_ref().map(|(_, a)| a.as_slice()).unwrap_or(&[]);
         let params_sig = p.params_struct.as_ref().map(|(n, _)| format!(", params: &{n}")).unwrap_or_default();
         let params_arg = if p.params_struct.is_some() { ", params" } else { "" };
-        let (row_ty, ref_ty, dec_fn) = match &p.eager_assoc {
+        let (row_ty, ref_ty, dec_fn, idx_ty, dec_idx_fn) = match &p.eager_assoc {
             Some((aname, _, _, _)) => (
                 format!("{}With{}", p.spec.model, to_pascal(aname)),
                 format!("{}With{}Ref", p.spec.model, to_pascal(aname)),
                 format!("decode_model_{}_with_{aname}", to_snake(&p.spec.model)),
+                format!("ModelIdx{}With{}", p.spec.model, to_pascal(aname)),
+                format!("decode_model_{}_with_{aname}_idx", to_snake(&p.spec.model)),
             ),
             None => (
                 p.spec.model.clone(),
                 format!("{}Ref", p.spec.model),
                 format!("decode_model_{}", to_snake(&p.spec.model)),
+                format!("ModelIdx{}", p.spec.model),
+                format!("decode_model_{}_idx", to_snake(&p.spec.model)),
             ),
         };
 
@@ -227,19 +275,17 @@ pub(crate) fn emit_sqlite_model_fns(
                 let _ = writeln!(out, "#[allow(dead_code)]");
                 let _ = writeln!(out, "pub fn {fn_name}_on_conn(conn: &::rusqlite::Connection{params_sig}) -> Result<i64, String> {{");
                 let _ = writeln!(out, "    let mut stmt = conn.prepare_cached({prim_c}).map_err(|e| format!(\"prepare `{fn_name}`: {{e}}\"))?;");
-                let exprs = bind_exprs_from_plan(args, &p.primary_sql.sqlite_order, &[]);
-                emit_sqlite_tuple_bind_exprs(&exprs, "    ", out);
+                emit_sqlite_plan_bind(args, &p.primary_sql.sqlite_order, &[], "    ", out);
                 let _ = writeln!(out, "    stmt.query_row(bound, |row| row.get::<_, i64>(0)).map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))");
                 let _ = writeln!(out, "}}");
                 let _ = writeln!(out);
-                emit_sqlite_async_wrapper(fn_name, &params_sig, params_arg, "i64", "lock_reader", enable_otel, out);
+                emit_sqlite_read_wrapper(fn_name, &params_sig, params_arg, "i64", has_replica, enable_otel, out);
             }
             ModelQueryKind::Find { .. } => {
-                let exprs = bind_exprs_from_plan(args, &p.primary_sql.sqlite_order, &[]);
                 let _ = writeln!(out, "#[allow(dead_code)]");
                 let _ = writeln!(out, "pub fn {fn_name}_on_conn(conn: &::rusqlite::Connection{params_sig}) -> Result<Option<{row_ty}>, String> {{");
                 let _ = writeln!(out, "    let mut stmt = conn.prepare_cached({prim_c}).map_err(|e| format!(\"prepare `{fn_name}`: {{e}}\"))?;");
-                emit_sqlite_tuple_bind_exprs(&exprs, "    ", out);
+                emit_sqlite_plan_bind(args, &p.primary_sql.sqlite_order, &[], "    ", out);
                 let _ = writeln!(out, "    match stmt.query_row(bound, {dec_fn}) {{");
                 let _ = writeln!(out, "        Ok(v) => Ok(Some(v)),");
                 let _ = writeln!(out, "        Err(::rusqlite::Error::QueryReturnedNoRows) => Ok(None),");
@@ -247,15 +293,15 @@ pub(crate) fn emit_sqlite_model_fns(
                 let _ = writeln!(out, "    }}");
                 let _ = writeln!(out, "}}");
                 let _ = writeln!(out);
-                emit_sqlite_async_wrapper(fn_name, &params_sig, params_arg, &format!("Option<{row_ty}>"), "lock_reader", enable_otel, out);
+                emit_sqlite_read_wrapper(fn_name, &params_sig, params_arg, &format!("Option<{row_ty}>"), has_replica, enable_otel, out);
 
                 let _ = writeln!(out, "pub async fn with_{fn_name}_ref<R, F>(handle: &DbHandle{params_sig}, f: F) -> Result<Option<R>, String>");
                 let _ = writeln!(out, "where F: FnOnce(&{ref_ty}<'_>) -> Result<R, String> {{");
                 emit_otel_sync_open(out, "Option<R>", enable_otel);
-                let _ = writeln!(out, "    let conn = handle.lock_reader()?;");
+                let _ = writeln!(out, "    let conn = handle.{read_lock}?;");
                 let _ = writeln!(out, "    let mut stmt = conn.prepare_cached({prim_c}).map_err(|e| format!(\"prepare `{fn_name}`: {{e}}\"))?;");
                 emit_sqlite_plan_hoist(p, fn_name, "    ", out);
-                emit_sqlite_tuple_bind_exprs(&exprs, "    ", out);
+                emit_sqlite_plan_bind(args, &p.primary_sql.sqlite_order, &[], "    ", out);
                 let _ = writeln!(out, "    let mut rows = stmt.query(bound).map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
                 let _ = writeln!(out, "    let Some(row) = rows.next().map_err(|e| format!(\"query `{fn_name}` row: {{e}}\"))? else {{ return Ok(None); }};");
                 emit_sqlite_plan_ref_build(p, fn_name, "    ", out);
@@ -264,14 +310,18 @@ pub(crate) fn emit_sqlite_model_fns(
                 let _ = writeln!(out, "}}");
                 let _ = writeln!(out);
             }
-            ModelQueryKind::List { reverse_rows, .. } => {
-                let exprs = bind_exprs_from_plan(args, &p.primary_sql.sqlite_order, &[]);
+            ModelQueryKind::List { reverse_rows, has_limit, .. } => {
                 let _ = writeln!(out, "#[allow(dead_code)]");
                 let _ = writeln!(out, "pub fn {fn_name}_on_conn(conn: &::rusqlite::Connection{params_sig}) -> Result<Vec<{row_ty}>, String> {{");
                 let _ = writeln!(out, "    let mut stmt = conn.prepare_cached({prim_c}).map_err(|e| format!(\"prepare `{fn_name}`: {{e}}\"))?;");
-                emit_sqlite_tuple_bind_exprs(&exprs, "    ", out);
-                let _ = writeln!(out, "    let rows = stmt.query_map(bound, {dec_fn}).map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
-                let _ = writeln!(out, "    let mut out = Vec::new();");
+                let _ = writeln!(out, "    let __idx = {idx_ty}::from_stmt(&stmt).map_err(|e| format!(\"query `{fn_name}` cols: {{e}}\"))?;");
+                emit_sqlite_plan_bind(args, &p.primary_sql.sqlite_order, &[], "    ", out);
+                let _ = writeln!(out, "    let rows = stmt.query_map(bound, |r| {dec_idx_fn}(r, &__idx)).map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
+                if *has_limit && args.iter().any(|a| a.name == "limit" && matches!(a.ty, ScalarType::I64 | ScalarType::I32)) {
+                    let _ = writeln!(out, "    let mut out = Vec::with_capacity((params.limit.max(0) as usize).min(1024));");
+                } else {
+                    let _ = writeln!(out, "    let mut out = Vec::new();");
+                }
                 let _ = writeln!(out, "    for item in rows {{ out.push(item.map_err(|e| format!(\"query `{fn_name}` row: {{e}}\"))?); }}");
                 if *reverse_rows {
                     let _ = writeln!(out, "    out.reverse();");
@@ -279,15 +329,15 @@ pub(crate) fn emit_sqlite_model_fns(
                 let _ = writeln!(out, "    Ok(out)");
                 let _ = writeln!(out, "}}");
                 let _ = writeln!(out);
-                emit_sqlite_async_wrapper(fn_name, &params_sig, params_arg, &format!("Vec<{row_ty}>"), "lock_reader", enable_otel, out);
+                emit_sqlite_read_wrapper(fn_name, &params_sig, params_arg, &format!("Vec<{row_ty}>"), has_replica, enable_otel, out);
 
                 let _ = writeln!(out, "pub async fn for_each_{fn_name}_ref<F>(handle: &DbHandle{params_sig}, mut f: F) -> Result<(), String>");
                 let _ = writeln!(out, "where F: FnMut(&{ref_ty}<'_>) -> Result<(), String> {{");
                 emit_otel_sync_open(out, "()", enable_otel);
-                let _ = writeln!(out, "    let conn = handle.lock_reader()?;");
+                let _ = writeln!(out, "    let conn = handle.{read_lock}?;");
                 let _ = writeln!(out, "    let mut stmt = conn.prepare_cached({prim_c}).map_err(|e| format!(\"prepare `{fn_name}`: {{e}}\"))?;");
                 emit_sqlite_plan_hoist(p, fn_name, "    ", out);
-                emit_sqlite_tuple_bind_exprs(&exprs, "    ", out);
+                emit_sqlite_plan_bind(args, &p.primary_sql.sqlite_order, &[], "    ", out);
                 let _ = writeln!(out, "    let mut rows = stmt.query(bound).map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
                 let _ = writeln!(out, "    while let Some(row) = rows.next().map_err(|e| format!(\"query `{fn_name}` row: {{e}}\"))? {{");
                 emit_sqlite_plan_ref_build(p, fn_name, "        ", out);
@@ -301,8 +351,6 @@ pub(crate) fn emit_sqlite_model_fns(
             ModelQueryKind::Paginate { .. } => {
                 let sec = p.secondary_sql.as_ref().expect("paginate count SQL");
                 let count_c = format!("{}_SQLITE", sec.const_name);
-                let count_exprs = bind_exprs_from_plan(args, &sec.sqlite_order, &[]);
-                let page_exprs = bind_exprs_from_plan(args, &p.primary_sql.sqlite_order, &[("limit", "per_page"), ("offset", "offset")]);
 
                 let _ = writeln!(out, "#[allow(dead_code)]");
                 let _ = writeln!(out, "pub fn {fn_name}_on_conn(conn: &::rusqlite::Connection{params_sig}, page: i64, per_page: i64) -> Result<Page<{row_ty}>, String> {{");
@@ -311,14 +359,15 @@ pub(crate) fn emit_sqlite_model_fns(
                 let _ = writeln!(out, "    let offset = (current_page - 1).saturating_mul(per_page);");
                 let _ = writeln!(out, "    let total_count: i64 = {{");
                 let _ = writeln!(out, "        let mut cstmt = conn.prepare_cached({count_c}).map_err(|e| format!(\"prepare `{fn_name}` count: {{e}}\"))?;");
-                emit_sqlite_tuple_bind_exprs(&count_exprs, "        ", out);
+                emit_sqlite_plan_bind(args, &sec.sqlite_order, &[], "        ", out);
                 let _ = writeln!(out, "        cstmt.query_row(bound, |row| row.get::<_, i64>(0)).map_err(|e| format!(\"query `{fn_name}` count: {{e}}\"))?");
                 let _ = writeln!(out, "    }};");
                 let _ = writeln!(out, "    let total_pages = if total_count <= 0 {{ 0 }} else {{ (total_count + per_page - 1) / per_page }};");
                 let _ = writeln!(out, "    let mut stmt = conn.prepare_cached({prim_c}).map_err(|e| format!(\"prepare `{fn_name}`: {{e}}\"))?;");
-                emit_sqlite_tuple_bind_exprs(&page_exprs, "    ", out);
-                let _ = writeln!(out, "    let rows = stmt.query_map(bound, {dec_fn}).map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
-                let _ = writeln!(out, "    let mut items = Vec::new();");
+                let _ = writeln!(out, "    let __idx = {idx_ty}::from_stmt(&stmt).map_err(|e| format!(\"query `{fn_name}` cols: {{e}}\"))?;");
+                emit_sqlite_plan_bind(args, &p.primary_sql.sqlite_order, &[("limit", "per_page"), ("offset", "offset")], "    ", out);
+                let _ = writeln!(out, "    let rows = stmt.query_map(bound, |r| {dec_idx_fn}(r, &__idx)).map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
+                let _ = writeln!(out, "    let mut items = Vec::with_capacity((per_page as usize).min(1024));");
                 let _ = writeln!(out, "    for item in rows {{ items.push(item.map_err(|e| format!(\"query `{fn_name}` row: {{e}}\"))?); }}");
                 let _ = writeln!(out, "    Ok(Page {{ items, meta: PageMeta {{ current_page, per_page, total_count, total_pages }} }})");
                 let _ = writeln!(out, "}}");
@@ -326,7 +375,7 @@ pub(crate) fn emit_sqlite_model_fns(
 
                 let _ = writeln!(out, "pub async fn {fn_name}(handle: &DbHandle{params_sig}, page: i64, per_page: i64) -> Result<Page<{row_ty}>, String> {{");
                 emit_otel_sync_open(out, &format!("Page<{row_ty}>"), enable_otel);
-                let _ = writeln!(out, "    let conn = handle.lock_reader()?;");
+                let _ = writeln!(out, "    let conn = handle.{read_lock}?;");
                 let _ = writeln!(out, "    {fn_name}_on_conn(&conn{params_arg}, page, per_page)");
                 emit_otel_sync_close(out, fn_name, enable_otel);
                 let _ = writeln!(out, "}}");
@@ -338,16 +387,16 @@ pub(crate) fn emit_sqlite_model_fns(
                 let _ = writeln!(out, "    let current_page = page.max(1);");
                 let _ = writeln!(out, "    let per_page = per_page.clamp(1, 1000);");
                 let _ = writeln!(out, "    let offset = (current_page - 1).saturating_mul(per_page);");
-                let _ = writeln!(out, "    let conn = handle.lock_reader()?;");
+                let _ = writeln!(out, "    let conn = handle.{read_lock}?;");
                 let _ = writeln!(out, "    let total_count: i64 = {{");
                 let _ = writeln!(out, "        let mut cstmt = conn.prepare_cached({count_c}).map_err(|e| format!(\"prepare `{fn_name}` count: {{e}}\"))?;");
-                emit_sqlite_tuple_bind_exprs(&count_exprs, "        ", out);
+                emit_sqlite_plan_bind(args, &sec.sqlite_order, &[], "        ", out);
                 let _ = writeln!(out, "        cstmt.query_row(bound, |row| row.get::<_, i64>(0)).map_err(|e| format!(\"query `{fn_name}` count: {{e}}\"))?");
                 let _ = writeln!(out, "    }};");
                 let _ = writeln!(out, "    let total_pages = if total_count <= 0 {{ 0 }} else {{ (total_count + per_page - 1) / per_page }};");
                 let _ = writeln!(out, "    let mut stmt = conn.prepare_cached({prim_c}).map_err(|e| format!(\"prepare `{fn_name}`: {{e}}\"))?;");
                 emit_sqlite_plan_hoist(p, fn_name, "    ", out);
-                emit_sqlite_tuple_bind_exprs(&page_exprs, "    ", out);
+                emit_sqlite_plan_bind(args, &p.primary_sql.sqlite_order, &[("limit", "per_page"), ("offset", "offset")], "    ", out);
                 let _ = writeln!(out, "    let mut rows = stmt.query(bound).map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
                 let _ = writeln!(out, "    while let Some(row) = rows.next().map_err(|e| format!(\"query `{fn_name}` row: {{e}}\"))? {{");
                 emit_sqlite_plan_ref_build(p, fn_name, "        ", out);
@@ -359,43 +408,56 @@ pub(crate) fn emit_sqlite_model_fns(
                 let _ = writeln!(out);
             }
             ModelQueryKind::Includes { .. } => {
-                emit_sqlite_includes_fn(p, &prim_c, &params_sig, params_arg, args, enable_otel, out);
+                crate::emit_model_includes::emit_sqlite_includes_fn(p, &prim_c, &params_sig, params_arg, args, has_replica, enable_otel, out);
             }
-            ModelQueryKind::GroupHaving { .. } => {
+            ModelQueryKind::Preload { .. } => {
+                crate::emit_model_includes::emit_sqlite_preload_fn(p, &prim_c, &params_sig, params_arg, args, has_replica, enable_otel, out);
+            }
+            ModelQueryKind::FindBatch { .. } => {
+                crate::emit_model_r2::emit_sqlite_find_batch_fn(p, &prim_c, &params_sig, params_arg, args, has_replica, enable_otel, out);
+            }
+            ModelQueryKind::GroupHaving { group_by, has_limit, .. } => {
                 let (row_name, row_fields) = p.group_row_struct.as_ref().expect("group row struct");
-                let exprs = bind_exprs_from_plan(args, &p.primary_sql.sqlite_order, &[]);
+                let static_ord = row_fields.len() == group_by.len() + 1;
                 let _ = writeln!(out, "#[allow(dead_code)]");
                 let _ = writeln!(out, "pub fn {fn_name}_on_conn(conn: &::rusqlite::Connection{params_sig}) -> Result<Vec<{row_name}>, String> {{");
                 let _ = writeln!(out, "    let mut stmt = conn.prepare_cached({prim_c}).map_err(|e| format!(\"prepare `{fn_name}`: {{e}}\"))?;");
-                emit_sqlite_tuple_bind_exprs(&exprs, "    ", out);
+                if !static_ord {
+                    for f in row_fields {
+                    let _ = writeln!(out, "    let __idx_{} = stmt.column_index({}).map_err(|e| format!(\"query `{fn_name}` col `{}`: {{e}}\"))?;", f.name, rust_str_lit(&f.name), f.name);
+                    }
+                }
+                emit_sqlite_plan_bind(args, &p.primary_sql.sqlite_order, &[], "    ", out);
                 let _ = writeln!(out, "    let rows = stmt.query_map(bound, |row| Ok({row_name} {{");
-                for f in row_fields {
-                    let _ = writeln!(out, "        {}: row.get::<_, {}>({})?,", f.name, f.rust_type(), rust_str_lit(&f.name));
+                for (i, f) in row_fields.iter().enumerate() {
+                    let col_arg = if static_ord { format!("{i}usize") } else { format!("__idx_{}", f.name) };
+                    let dec = sqlite_decode_field_expr(&p.model_table, &p.model_encrypts, f, &col_arg);
+                    let _ = writeln!(out, "        {}: {dec},", crate::model_ext::rust_field_ident(&f.name));
                 }
                 let _ = writeln!(out, "    }})).map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
-                let _ = writeln!(out, "    let mut out = Vec::new();");
+                if *has_limit && args.iter().any(|a| a.name == "limit" && matches!(a.ty, ScalarType::I64 | ScalarType::I32)) {
+                    let _ = writeln!(out, "    let mut out = Vec::with_capacity((params.limit.max(0) as usize).min(1024));");
+                } else {
+                    let _ = writeln!(out, "    let mut out = Vec::new();");
+                }
                 let _ = writeln!(out, "    for item in rows {{ out.push(item.map_err(|e| format!(\"query `{fn_name}` row: {{e}}\"))?); }}");
                 let _ = writeln!(out, "    Ok(out)");
                 let _ = writeln!(out, "}}");
                 let _ = writeln!(out);
-                emit_sqlite_async_wrapper(fn_name, &params_sig, params_arg, &format!("Vec<{row_name}>"), "lock_reader", enable_otel, out);
+                emit_sqlite_read_wrapper(fn_name, &params_sig, params_arg, &format!("Vec<{row_name}>"), has_replica, enable_otel, out);
             }
             ModelQueryKind::UpsertAll { columns, .. } => {
                 let f_map: BTreeMap<&str, &RecordFieldSpec> = p.fields.iter().map(|f| (f.name.as_str(), f)).collect();
-                let item_exprs: Vec<String> = columns
-                    .iter()
-                    .map(|c| match f_map.get(c.as_str()).map(|f| (f.ty, f.optional)) {
-                        Some((ScalarType::String, false)) => format!("item.{c}.as_str()"),
-                        Some((ScalarType::String, true)) => format!("item.{c}.as_deref()"),
-                        _ => format!("item.{c}"),
-                    })
-                    .collect();
+                let item_exprs: Vec<String> = columns.iter().map(|c| upsert_bind_expr(p, c, &f_map)).collect();
                 let _ = writeln!(out, "#[allow(dead_code)]");
+                let wmask = cache_plan.model_write_masks.get(fn_name).copied().unwrap_or(u64::MAX);
                 let _ = writeln!(out, "pub fn {fn_name}_on_conn(conn: &::rusqlite::Connection, items: &[{}]) -> Result<u64, String> {{", p.spec.model);
                 let _ = writeln!(out, "    if items.is_empty() {{ return Ok(0); }}");
+                let _ = writeln!(out, "    db_note_table_write({wmask:#x}u64);");
                 let _ = writeln!(out, "    let mut total = 0u64;");
                 let _ = writeln!(out, "    let mut stmt = conn.prepare_cached({prim_c}).map_err(|e| format!(\"prepare `{fn_name}`: {{e}}\"))?;");
                 let _ = writeln!(out, "    for item in items {{");
+                emit_upsert_pre_encrypts(p, columns, "        ", out);
                 emit_sqlite_tuple_bind_exprs(&item_exprs, "        ", out);
                 let _ = writeln!(out, "        total += stmt.execute(bound).map_err(|e| format!(\"upsert `{fn_name}`: {{e}}\"))? as u64;");
                 let _ = writeln!(out, "    }}");
@@ -403,127 +465,48 @@ pub(crate) fn emit_sqlite_model_fns(
                 let _ = writeln!(out, "}}");
                 let _ = writeln!(out);
                 let _ = writeln!(out, "pub async fn {fn_name}(handle: &DbHandle, items: &[{}]) -> Result<u64, String> {{", p.spec.model);
-                emit_otel_sync_open(out, "u64", enable_otel);
+                let _ = writeln!(out, "    guard_write_role(current_db_role())?;");
                 let _ = writeln!(out, "    if items.is_empty() {{ return Ok(0); }}");
+                let _ = writeln!(out, "    let _gate = handle.writer_gate.acquire().await;");
+                emit_otel_sync_open(out, "u64", enable_otel);
                 let _ = writeln!(out, "    handle.with_tx(|conn| {fn_name}_on_conn(conn, items))");
                 emit_otel_sync_close(out, fn_name, enable_otel);
                 let _ = writeln!(out, "}}");
                 let _ = writeln!(out);
             }
             _ => {
-                emit_sqlite_ext_model_fn(p, &prim_c, &params_sig, params_arg, args, enable_otel, out);
+                emit_sqlite_ext_model_fn(p, &prim_c, &params_sig, params_arg, args, cache_plan, has_replica, enable_otel, out);
             }
         }
     }
 }
 
-fn emit_sqlite_includes_fn(
-    p: &ModelQueryPlan,
-    prim_c: &str,
-    params_sig: &str,
-    params_arg: &str,
-    args: &[ModelParamSpec],
-    enable_otel: bool,
-    out: &mut String,
-) {
-    let Some((kind, ref aname, ref tmodel, ref ttable, ref fk, ref tfields)) = p.includes_assoc else { return; };
-    let fn_name = &p.spec.fn_name;
-    let assoc_pascal = to_pascal(aname);
-    let ret_item = format!("{}With{assoc_pascal}", p.spec.model);
-    let child_cols: Vec<&str> = tfields.iter().map(|f| f.name.as_str()).collect();
-    let _ = writeln!(out, "#[allow(dead_code)]");
-    let _ = writeln!(out, "pub fn {fn_name}_on_conn(conn: &::rusqlite::Connection{params_sig}) -> Result<Vec<{ret_item}>, String> {{");
-    let _ = writeln!(out, "    let parents: Vec<{}> = {{", p.spec.model);
-    let _ = writeln!(out, "        let mut stmt = conn.prepare_cached({prim_c}).map_err(|e| format!(\"prepare `{fn_name}`: {{e}}\"))?;");
-    let exprs = bind_exprs_from_plan(args, &p.primary_sql.sqlite_order, &[]);
-    emit_sqlite_tuple_bind_exprs(&exprs, "        ", out);
-    let _ = writeln!(out, "        let rows = stmt.query_map(bound, decode_model_{}).map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;", to_snake(&p.spec.model));
-    let _ = writeln!(out, "        let mut ps = Vec::new();");
-    let _ = writeln!(out, "        for item in rows {{ ps.push(item.map_err(|e| format!(\"query `{fn_name}` row: {{e}}\"))?); }}");
-    let _ = writeln!(out, "        ps");
-    let _ = writeln!(out, "    }};");
-    let _ = writeln!(out, "    if parents.is_empty() {{ return Ok(Vec::new()); }}");
-    let key_expr = match kind {
-        AssocKind::HasMany | AssocKind::HasOne => format!("p.{}", p.pk_col),
-        AssocKind::BelongsTo => format!("p.{fk}"),
-    };
-    let where_col = match kind {
-        AssocKind::HasMany | AssocKind::HasOne => fk.as_str(),
-        AssocKind::BelongsTo => "id",
-    };
-    let _ = writeln!(out, "    let mut ids = Vec::with_capacity(parents.len());");
-    let _ = writeln!(out, "    for p in &parents {{ if !ids.contains(&{key_expr}) {{ ids.push({key_expr}); }} }}");
-    let _ = writeln!(out, "    let mut in_sql = String::from({});", rust_str_lit(&format!("SELECT {} FROM {ttable} WHERE {where_col} IN (", child_cols.join(", "))));
-    let _ = writeln!(out, "    for i in 0..ids.len() {{ if i > 0 {{ in_sql.push_str(\", \"); }} in_sql.push('?'); in_sql.push_str(&(i + 1).to_string()); }}");
-    let _ = writeln!(out, "    in_sql.push(')');");
-    let _ = writeln!(out, "    let id_params: Vec<&dyn ::rusqlite::ToSql> = ids.iter().map(|id| id as &dyn ::rusqlite::ToSql).collect();");
-    let _ = writeln!(out, "    let mut cstmt = conn.prepare(&in_sql).map_err(|e| format!(\"prepare `{fn_name}` preload: {{e}}\"))?;");
-    let _ = writeln!(out, "    let crows = cstmt.query_map(id_params.as_slice(), decode_model_{}).map_err(|e| format!(\"query `{fn_name}` preload: {{e}}\"))?;", to_snake(tmodel));
-    match kind {
-        AssocKind::HasMany => {
-            let _ = writeln!(out, "    let mut grouped: std::collections::HashMap<_, Vec<{tmodel}>> = std::collections::HashMap::new();");
-            let _ = writeln!(out, "    for c in crows {{ let c = c.map_err(|e| format!(\"query `{fn_name}` child: {{e}}\"))?; grouped.entry(c.{fk}).or_default().push(c); }}");
-            let _ = writeln!(out, "    let mut out = Vec::with_capacity(parents.len());");
-            let _ = writeln!(out, "    for p in parents {{");
-            let _ = writeln!(out, "        let children = grouped.remove(&p.{}).unwrap_or_default();", p.pk_col);
-            let _ = writeln!(out, "        out.push({ret_item} {{");
-            for f in &p.fields { let _ = writeln!(out, "            {}: p.{},", f.name, f.name); }
-            let _ = writeln!(out, "            {aname}: children,");
-            let _ = writeln!(out, "        }});");
-            let _ = writeln!(out, "    }}");
-            let _ = writeln!(out, "    Ok(out)");
-        }
-        AssocKind::HasOne => {
-            let _ = writeln!(out, "    let mut by_fk: std::collections::HashMap<_, {tmodel}> = std::collections::HashMap::new();");
-            let _ = writeln!(out, "    for c in crows {{ let c = c.map_err(|e| format!(\"query `{fn_name}` child: {{e}}\"))?; by_fk.entry(c.{fk}).or_insert(c); }}");
-            let _ = writeln!(out, "    let mut out = Vec::with_capacity(parents.len());");
-            let _ = writeln!(out, "    for p in parents {{");
-            let _ = writeln!(out, "        let child = by_fk.remove(&p.{});", p.pk_col);
-            let _ = writeln!(out, "        out.push({ret_item} {{");
-            for f in &p.fields { let _ = writeln!(out, "            {}: p.{},", f.name, f.name); }
-            let _ = writeln!(out, "            {aname}: child,");
-            let _ = writeln!(out, "        }});");
-            let _ = writeln!(out, "    }}");
-            let _ = writeln!(out, "    Ok(out)");
-        }
-        AssocKind::BelongsTo => {
-            let _ = writeln!(out, "    let mut by_id: std::collections::HashMap<_, {tmodel}> = std::collections::HashMap::new();");
-            let _ = writeln!(out, "    for c in crows {{ let c = c.map_err(|e| format!(\"query `{fn_name}` target: {{e}}\"))?; by_id.insert(c.id, c); }}");
-            let _ = writeln!(out, "    let mut out = Vec::with_capacity(parents.len());");
-            let _ = writeln!(out, "    for p in parents {{");
-            let _ = writeln!(out, "        let target = by_id.get(&p.{fk}).cloned().ok_or_else(|| format!(\"missing `{aname}` for fk={{}}\", p.{fk}))?;");
-            let _ = writeln!(out, "        out.push({ret_item} {{");
-            for f in &p.fields { let _ = writeln!(out, "            {}: p.{},", f.name, f.name); }
-            let _ = writeln!(out, "            {aname}: target,");
-            let _ = writeln!(out, "        }});");
-            let _ = writeln!(out, "    }}");
-            let _ = writeln!(out, "    Ok(out)");
-        }
+fn emit_sqlite_plan_hoist(p: &ModelQueryPlan, _fn_name: &str, indent: &str, out: &mut String) {
+    for (i, f) in p.fields.iter().enumerate() {
+        let _ = writeln!(out, "{indent}let idx_v_{} = {i}usize;", f.name);
     }
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
-    emit_sqlite_async_wrapper(fn_name, params_sig, params_arg, &format!("Vec<{ret_item}>"), "lock_reader", enable_otel, out);
-}
-
-fn emit_sqlite_plan_hoist(p: &ModelQueryPlan, fn_name: &str, indent: &str, out: &mut String) {
-    emit_sqlite_hoist_indices(&p.fields, "", "v_", fn_name, indent, out);
-    if let Some((ref aname, _, _, ref tfields)) = p.eager_assoc {
-        emit_sqlite_hoist_indices(tfields, &format!("{aname}__"), "a_", fn_name, indent, out);
+    if let Some((_, _, _, ref tfields)) = p.eager_assoc {
+        let base = p.fields.len();
+        for (i, tf) in tfields.iter().enumerate() {
+            let _ = writeln!(out, "{indent}let idx_a_{} = {}usize;", tf.name, base + i);
+        }
     }
 }
 
 fn emit_sqlite_plan_ref_build(p: &ModelQueryPlan, fn_name: &str, indent: &str, out: &mut String) {
     emit_sqlite_decode_ref_fields(&p.fields, "v_", fn_name, indent, out);
-    if let Some((ref aname, ref tmodel, _, ref tfields)) = p.eager_assoc {
+    emit_sqlite_decrypt_ref_locals(&p.model_table, &p.model_encrypts, &p.fields, "v_", fn_name, indent, out);
+    if let Some((ref aname, ref tmodel, ref ttable, ref tfields)) = p.eager_assoc {
         emit_sqlite_decode_ref_fields(tfields, "a_", fn_name, indent, out);
+        emit_sqlite_decrypt_ref_locals(ttable, &p.eager_encrypts, tfields, "a_", fn_name, indent, out);
         let assoc_pascal = to_pascal(aname);
         let _ = writeln!(out, "{indent}let ref_row = {}With{assoc_pascal}Ref {{", p.spec.model);
         for f in &p.fields {
-            let _ = writeln!(out, "{indent}    {}: v_{},", f.name, f.name);
+            let _ = writeln!(out, "{indent}    {}: v_{},", crate::model_ext::rust_field_ident(&f.name), f.name);
         }
         let _ = writeln!(out, "{indent}    {aname}: {tmodel}Ref {{");
         for tf in tfields {
-            let _ = writeln!(out, "{indent}        {}: a_{},", tf.name, tf.name);
+            let _ = writeln!(out, "{indent}        {}: a_{},", crate::model_ext::rust_field_ident(&tf.name), tf.name);
         }
         if !fields_have_string(tfields) {
             let _ = writeln!(out, "{indent}        _marker: std::marker::PhantomData,");

@@ -170,7 +170,7 @@ fn writer_and_reader_full_roundtrip_and_skip() {
     w.write_fixed64(5, 0x0102_0304_0506_0708).unwrap();
     w.write_f64(6, -123.456_789).unwrap();
     w.write_bytes(7, &[0xAA, 0xBB, 0xCC]).unwrap();
-    w.write_str(8, "trax-λ-trace").unwrap();
+    w.write_str(8, "sokuryu-λ-trace").unwrap();
     w.write_bytes(9, sub_bytes).unwrap();
     // Unknown fields of every wire type to exercise skip_field
     w.write_varint(100, 999_999).unwrap();
@@ -202,7 +202,7 @@ fn writer_and_reader_full_roundtrip_and_skip() {
     assert_eq!(r.read_tag().unwrap(), Some((7, WireType::Bytes)));
     assert_eq!(r.read_bytes().unwrap(), &[0xAA, 0xBB, 0xCC]);
     assert_eq!(r.read_tag().unwrap(), Some((8, WireType::Bytes)));
-    assert_eq!(r.read_str().unwrap(), "trax-λ-trace");
+    assert_eq!(r.read_str().unwrap(), "sokuryu-λ-trace");
     assert_eq!(r.read_tag().unwrap(), Some((9, WireType::Bytes)));
     let mut sub_r = r.read_submessage().unwrap();
     assert_eq!(sub_r.remaining(), sub_len);

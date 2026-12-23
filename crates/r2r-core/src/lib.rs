@@ -1,16 +1,20 @@
 pub mod anneal_emit;
 pub mod anneal_v2;
 pub mod bindings;
+pub mod bindings_decls;
 pub mod bindings_parse;
+pub mod bindings_ty;
 pub mod body;
 pub mod connected;
 pub mod diagnostic;
 pub mod domain;
+pub mod duration;
 pub mod effects;
 pub mod embed;
 pub mod emit_rust;
 pub mod emit_util;
 pub mod fips;
+pub mod fmt;
 pub mod fragments;
 pub mod fs_util;
 pub mod gbnf;
@@ -50,6 +54,11 @@ pub use diagnostic::{CompileError, Diagnostic, Fix, LineIndex, Related, Severity
 pub use domain::{
     BodyExtCtx, BodyExtension, CompiledUnit, Domain, DomainRegistry, ExtCall, NoopExtension,
 };
+pub use duration::{
+    parse_duration_node, parse_duration_secs, DurationError, DurationLiteral, DurationUnit,
+    DURATION_TYPE, DURATION_UNIT_METHODS,
+};
+pub use fmt::{check_formatted, format_rbst};
 pub use effects::{
     crypto_capability_symbols, infer_transitive_effects, mask_to_effects, normalize_effects,
     summarize_unit_effects, EffectPolicyPass,
@@ -61,7 +70,7 @@ pub use fips::{
 pub use r2r_laws;
 pub use r2r_laws::{AnnealLedger, KaniLedger, LawsWitness, PccLedger, Tier0Ledger};
 pub use r2r_zero;
-pub use fs_util::{write_emitted_bytes, write_emitted_files, WriteReport};
+pub use fs_util::{prune_stale_emitted_files, read_manifest_artifact_paths, write_emitted_bytes, write_emitted_files, WriteReport};
 pub use gbnf::{emit_core_gbnf, emit_reflection_gbnf, validate_gbnf_syntax};
 pub use embed::{
     emit_embedded_file_consts, embedded_file_const, load_embedded_file_with_fallback, load_embedded_files, parse_embed_file_call,

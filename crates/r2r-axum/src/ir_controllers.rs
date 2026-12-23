@@ -17,6 +17,15 @@ pub struct BeforeActionSpec {
     pub line: usize,
 }
 
+/// Controller `after_action` or `around_action` filter declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterActionSpec {
+    pub method: String,
+    pub only: Option<Vec<String>>,
+    pub except: Option<Vec<String>>,
+    pub line: usize,
+}
+
 /// `skip_before_action :name` (with optional `only:`/`except:`) in a controller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkipBeforeActionSpec {
@@ -28,10 +37,31 @@ pub struct SkipBeforeActionSpec {
     pub line: usize,
 }
 
-/// Zero-argument `def name ... end` method inside a `controller` block.
+/// `skip_after_action` or `skip_around_action` declaration in a controller.
+pub type SkipFilterActionSpec = SkipBeforeActionSpec;
+
+/// Expanded `around_action` split at its single top-level `yield`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AroundFilterBody {
+    pub pre_source: String,
+    pub post_source: String,
+}
+
+/// Resolved filter execution chain for a route with `around_action` or `after_action`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteFilterChain {
+    pub before_source: String,
+    pub around_filters: Vec<AroundFilterBody>,
+    pub action_source: String,
+    pub after_sources: Vec<String>,
+}
+
+/// `def name ... end` (0-arg or positional-parameter) method inside a `controller` or `concern` block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControllerDefSpec {
     pub name: String,
+    #[serde(default)]
+    pub params: Vec<String>,
     pub body_source: String,
     pub line: usize,
 }
@@ -51,7 +81,15 @@ pub struct ControllerSpec {
     pub raw_name: String,
     pub before_actions: Vec<BeforeActionSpec>,
     #[serde(default)]
+    pub after_actions: Vec<FilterActionSpec>,
+    #[serde(default)]
+    pub around_actions: Vec<FilterActionSpec>,
+    #[serde(default)]
     pub skip_before_actions: Vec<SkipBeforeActionSpec>,
+    #[serde(default)]
+    pub skip_after_actions: Vec<SkipBeforeActionSpec>,
+    #[serde(default)]
+    pub skip_around_actions: Vec<SkipBeforeActionSpec>,
     #[serde(default)]
     pub auth_guards: Vec<ControllerAuthGuard>,
     #[serde(default)]
@@ -77,7 +115,7 @@ pub struct PendingControllerRoute {
     pub diag_path: String,
 }
 
-/// Single-use flash cookie configuration (`flash cookie: :_trax_flash`).
+/// Single-use flash cookie configuration (`flash cookie: :_sokuryu_flash`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlashSpec {
     pub cookie_name: String,

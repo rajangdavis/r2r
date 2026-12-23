@@ -1,7 +1,9 @@
 use crate::ir::{ZeroCoreIr, ZeroType};
+use crate::secret_check::{check_secret_cond, type_bytes_info, BodyEnv, VarInfo};
 use r2r_core::prism_util::node_span;
+use r2r_core::r2r_zero::EffectMask;
 use r2r_core::{CompileError, Diagnostic, LineIndex};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 pub(crate) use r2r_core::emit_util::strip_outer_parens;
 
@@ -139,19 +141,28 @@ pub struct ZeroBodyCtx<'a> {
     pub return_label: Option<&'static str>,
 }
 
+pub(crate) struct LoweredBlock {
+    pub(crate) code: String,
+    pub(crate) uses_math: bool,
+    pub(crate) uses_crypto: bool,
+    pub(crate) uses_secret: bool,
+    pub(crate) effect_mask: u16,
+    pub(crate) callees: Vec<String>,
+}
+
 /// Lower a Ruby Prism `BlockNode` into deterministic, zero-alloc Rust code.
 pub fn lower_block(
     ctx: &ZeroBodyCtx<'_>,
     block: &ruby_prism::BlockNode<'_>,
 ) -> Result<String, CompileError> {
-    lower_block_ex(ctx, block).map(|(code, _, _)| code)
+    lower_block_ex(ctx, block).map(|b| b.code)
 }
 
-/// Lower a Ruby Prism `BlockNode`, returning `(rust_code, uses_math, uses_crypto)`.
+/// Lower a Ruby Prism `BlockNode`, returning lowered code plus detected flags/effects.
 pub(crate) fn lower_block_ex(
     ctx: &ZeroBodyCtx<'_>,
     block: &ruby_prism::BlockNode<'_>,
-) -> Result<(String, bool, bool), CompileError> {
+) -> Result<LoweredBlock, CompileError> {
     let Some(body) = block.body() else {
         return Err(body_err(ctx.path, ctx.source, ctx.index, &block.location(), "empty body block"));
     };
@@ -164,16 +175,23 @@ pub(crate) fn lower_block_ex(
     let mut seen_locals = BTreeSet::new();
     scan_mutated_stmts(&stmts, &step_names, &mut seen_locals, &mut mutated);
 
-    let mut env: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut env = BodyEnv::new();
+    let mut init_secret = false;
+    let mut init_mask = 0u16;
     for (pname, pty) in &ctx.params {
         let state_ty = match pty {
             ZeroType::Named(n) if ctx.ir.states.iter().any(|s| s.name == *n) => Some(n.clone()),
             _ => None,
         };
-        env.insert(pname.clone(), state_ty);
+        let (is_secret, bytes_len) = type_bytes_info(pty);
+        if is_secret {
+            init_secret = true;
+            init_mask |= EffectMask::SECRET.bits();
+        }
+        env.insert(pname.clone(), VarInfo { state_ty, is_secret, bytes_len });
     }
     if let Some((ref self_name, ref state_name, _)) = ctx.state_self {
-        env.insert(self_name.clone(), Some(state_name.clone()));
+        env.insert(self_name.clone(), VarInfo { state_ty: Some(state_name.clone()), is_secret: false, bytes_len: None });
     }
 
     let mut lowerer = Lowerer {
@@ -181,10 +199,20 @@ pub(crate) fn lower_block_ex(
         mutated,
         declared_locals: BTreeSet::new(),
         uses_math: false,
-        uses_crypto: false,
+        uses_crypto: init_secret,
+        uses_secret: init_secret,
+        effect_mask: init_mask,
+        callees: Vec::new(),
     };
     let code = lowerer.lower_stmts_value(&stmts, &mut env)?;
-    Ok((code, lowerer.uses_math, lowerer.uses_crypto))
+    Ok(LoweredBlock {
+        code,
+        uses_math: lowerer.uses_math,
+        uses_crypto: lowerer.uses_crypto,
+        uses_secret: lowerer.uses_secret,
+        effect_mask: lowerer.effect_mask,
+        callees: lowerer.callees,
+    })
 }
 
 fn scan_mutated_stmts(
@@ -302,6 +330,9 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) declared_locals: BTreeSet<String>,
     pub(crate) uses_math: bool,
     pub(crate) uses_crypto: bool,
+    pub(crate) uses_secret: bool,
+    pub(crate) effect_mask: u16,
+    pub(crate) callees: Vec<String>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -312,8 +343,16 @@ impl<'a> Lowerer<'a> {
     pub(crate) fn lower_stmts_value(
         &mut self,
         stmts: &ruby_prism::StatementsNode<'_>,
-        env: &mut BTreeMap<String, Option<String>>,
+        env: &mut BodyEnv,
     ) -> Result<String, CompileError> {
+        self.lower_stmts_value_meta(stmts, env).map(|(c, _, _)| c)
+    }
+
+    pub(crate) fn lower_stmts_value_meta(
+        &mut self,
+        stmts: &ruby_prism::StatementsNode<'_>,
+        env: &mut BodyEnv,
+    ) -> Result<(String, bool, Option<usize>), CompileError> {
         let nodes: Vec<_> = stmts.body().iter().collect();
         if nodes.is_empty() {
             return Err(self.err(&stmts.location(), "empty body"));
@@ -328,27 +367,33 @@ impl<'a> Lowerer<'a> {
             || is_field_setter_call(last)
         {
             lines.push(self.lower_stmt(last, env)?);
-            return Ok(lines.join("\n"));
+            return Ok((lines.join("\n"), false, None));
         }
         let tail = self.lower_expr(last, env)?;
         let tail_clean = strip_outer_parens(&tail.code).to_string();
-        if lines.is_empty() {
-            Ok(tail_clean)
+        let code = if lines.is_empty() {
+            tail_clean
         } else {
             lines.push(tail_clean);
-            Ok(lines.join("\n"))
-        }
+            lines.join("\n")
+        };
+        Ok((code, tail.is_secret, tail.bytes_len))
     }
 
     fn lower_stmt(
         &mut self,
         node: &ruby_prism::Node<'_>,
-        env: &mut BTreeMap<String, Option<String>>,
+        env: &mut BodyEnv,
     ) -> Result<String, CompileError> {
         if let Some(assign) = node.as_local_variable_write_node() {
             let name = String::from_utf8_lossy(assign.name().as_slice()).into_owned();
             let val = self.lower_expr(&assign.value(), env)?;
-            env.insert(name.clone(), val.state_ty);
+            if val.is_secret {
+                self.uses_secret = true;
+                self.uses_crypto = true;
+                self.effect_mask |= EffectMask::SECRET.bits();
+            }
+            env.insert(name.clone(), VarInfo { state_ty: val.state_ty, is_secret: val.is_secret, bytes_len: val.bytes_len });
             if self.declared_locals.contains(&name) {
                 return Ok(format!("{name} = {};", strip_outer_parens(&val.code)));
             }
@@ -406,6 +451,7 @@ impl<'a> Lowerer<'a> {
         if let Some(if_node) = node.as_if_node() {
             if if_node.subsequent().is_none() {
                 let pred = self.lower_expr(&if_node.predicate(), env)?;
+                check_secret_cond(self.ctx, &if_node.predicate().location(), pred.is_secret, "if")?;
                 let Some(stmts) = if_node.statements() else {
                     return Err(self.err(&if_node.location(), "empty `if` body"));
                 };
@@ -423,6 +469,7 @@ impl<'a> Lowerer<'a> {
         if let Some(unless_node) = node.as_unless_node() {
             if unless_node.else_clause().is_none() {
                 let pred = self.lower_expr(&unless_node.predicate(), env)?;
+                check_secret_cond(self.ctx, &unless_node.predicate().location(), pred.is_secret, "unless")?;
                 let Some(stmts) = unless_node.statements() else {
                     return Err(self.err(&unless_node.location(), "empty `unless` body"));
                 };
@@ -457,7 +504,7 @@ impl<'a> Lowerer<'a> {
         &mut self,
         call: &ruby_prism::CallNode<'_>,
         field_name: &str,
-        env: &BTreeMap<String, Option<String>>,
+        env: &BodyEnv,
     ) -> Result<String, CompileError> {
         if self.ctx.is_invariant {
             return Err(self.err(&call.location(), "cannot mutate state fields inside a pure `invariant`"));
@@ -472,8 +519,13 @@ impl<'a> Lowerer<'a> {
         let Some(st) = self.ctx.ir.states.iter().find(|s| s.name == *state_name) else {
             return Err(self.err(&call.location(), format!("unknown state `{state_name}`")));
         };
-        if !st.fields.iter().any(|f| f.name == field_name) {
+        let Some(field) = st.fields.iter().find(|f| f.name == field_name) else {
             return Err(self.err(&call.location(), format!("unknown field `{field_name}` on state `{state_name}`")));
+        };
+        if field.ty.is_secret() {
+            self.uses_secret = true;
+            self.uses_crypto = true;
+            self.effect_mask |= EffectMask::SECRET.bits();
         }
         let args: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
         if args.len() != 1 {
@@ -486,7 +538,7 @@ impl<'a> Lowerer<'a> {
     fn lower_index_write(
         &mut self,
         call: &ruby_prism::CallNode<'_>,
-        env: &BTreeMap<String, Option<String>>,
+        env: &BodyEnv,
     ) -> Result<String, CompileError> {
         if self.ctx.is_invariant {
             return Err(self.err(&call.location(), "cannot mutate array elements inside a pure `invariant`"));

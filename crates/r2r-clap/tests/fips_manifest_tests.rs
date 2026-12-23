@@ -328,6 +328,11 @@ cli "audited", version: "1.2.3" do
   set :fips, :strict
   set :rust, :none
 
+  args :Pair do
+    arg :a, :i64, min: -100, max: 100
+    arg :b, :i64, min: -100, max: 100
+  end
+
   helper :add, args: %i[i64 i64], returns: :i64 do |a, b|
     a + b
   end
@@ -338,8 +343,8 @@ cli "audited", version: "1.2.3" do
     end
   end
 
-  law :zero_identity do
-    add(0, 0) == 0 && add(2, 3) == 5
+  law :zero_identity, forall: :Pair, cases: 16 do |a, b|
+    add(a, 0) == a && add(a, b) == add(b, a)
   end
 end
 "#;

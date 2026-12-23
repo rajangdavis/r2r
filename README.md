@@ -14,7 +14,7 @@
 
 ```text
 r2r/
-├── Cargo.toml               # 23-crate pure native Rust workspace
+├── Cargo.toml               # 25-crate pure native Rust workspace
 ├── Cargo.lock               # Locked workspace dependencies
 ├── crates/
 │   ├── r2r-core/            # Shared Prism parser, typed body compiler, invariants & LSP core
@@ -23,7 +23,8 @@ r2r/
 │   ├── r2r-axum/            # Web applications & HTTP services (Axum)
 │   ├── r2r-hyper/           # Low-level HTTP/1 & HTTP/2 server primitives
 │   ├── r2r-tower/           # Composable middleware & service layers
-│   ├── r2r-sql/             # Typed SQL schema, migrations & queries
+│   ├── r2r-record/          # Domain-agnostic data records, typed schemas, models, concerns & validations
+│   ├── r2r-sql/             # Typed SQL adapters, migrations & query codegen
 │   ├── r2r-html/            # Compiled HTML/CSS/asset templates & design tokens
 │   ├── r2r-jobs/            # Background job queues, schedules & workers
 │   ├── r2r-rmcp/            # Model Context Protocol (MCP) servers
@@ -40,25 +41,26 @@ r2r/
 │   ├── r2r-zero/            # `#![no_std]` zero-allocation runtime primitives
 │   ├── r2r-zero-dsl/        # `#![no_std]` state machines & verified core DSL
 │   ├── r2r-jiff/            # Timezones, business calendars & temporal calculations
+│   ├── r2r-i18n/            # Domain-agnostic i18n catalogs, CLDR pluralization & localization
 │   └── r2r-compose/         # Multi-dialect composition & typed cross-boundary contracts
 ├── packaging/               # Homebrew Formula & AUR PKGBUILD templates
 ├── Dockerfile               # Zero-Ruby native Rust toolchain image
-└── Dockerfile.fips          # Opt-in D10 FIPS 140-3 + CNSA 2.0 hardened distroless image
+└── Dockerfile.fips          # Opt-in D10 FIPS 140-3 + CNSA 2.0 policy-auditing distroless image
 ```
 
 ## Canonical Domains & Crates
 
-The workspace ships **23 pure native Rust crates** across **8 canonical domains** plus the shared kernel and CLI:
+The workspace ships **25 pure native Rust crates** across **8 canonical domains** plus the shared kernel and CLI:
 
 | Domain | Crates | Focus |
 | --- | --- | --- |
-| `web` | `r2r-axum`, `r2r-hyper`, `r2r-tower`, `r2r-sql`, `r2r-html`, `r2r-jobs` | Web apps, HTTP services, middleware, SQL, HTML templates & background jobs |
+| `web` | `r2r-axum`, `r2r-hyper`, `r2r-tower`, `r2r-record`, `r2r-sql`, `r2r-html`, `r2r-jobs` | Web apps, HTTP services, middleware, SQL, HTML templates & background jobs |
 | `ai` | `r2r-rmcp`, `r2r-slm` | Model Context Protocol (MCP) servers, tools & small language model inference |
 | `terminal` | `r2r-clap`, `r2r-ratatui` | Native CLIs & terminal user interfaces (TUIs) |
 | `gpu` | `r2r-glsl`, `r2r-gpui`, `r2r-nsh` | Shaders (GLSL / WGSL / SkSL), GPU desktop UIs & native host surfaces |
 | `audio` | `r2r-audio`, `r2r-dsp`, `r2r-midir` | Real-time audio graphs, DSP kernels & MIDI routing |
 | `video` | `r2r-fframes` | Programmatic video timelines & shader-backed scenes |
-| `core` | `r2r-zero`, `r2r-zero-dsl`, `r2r-jiff` | `#![no_std]` verified kernels, state machines & temporal calendars |
+| `core` | `r2r-zero`, `r2r-zero-dsl`, `r2r-jiff`, `r2r-i18n` | `#![no_std]` verified kernels, state machines, temporal calendars & i18n |
 | `compose` | `r2r-compose` | Multi-dialect composition & typed cross-service contracts |
 | *(kernel & CLI)* | `r2r-core`, `r2r-ir`, `r2r-cli` | Shared Prism front-end, compiler IR, law checks, LSP & CLI binary |
 
@@ -86,8 +88,11 @@ cargo build --release --locked -p r2r-cli --bin r2r
 # Start the stdio language server for editor integration
 ./target/release/r2r lsp
 
-# Verify opt-in FIPS 140-3 & Post-Quantum (CNSA 2.0) posture
+# Verify static FIPS 140-3 & Post-Quantum (CNSA 2.0) policy, KAT, and lockfile audit
 ./target/release/r2r doctor --fips --pqc
+
+# Pin emitted crates against a vetted Cargo.lock (fails closed on unresolved direct deps or missing checksums)
+R2R_LOCK=./Cargo.lock ./target/release/r2r build --release hello.rbst
 ```
 
 ## Container Quickstart
@@ -98,7 +103,7 @@ Use the zero-Ruby pre-warmed `ghcr.io/rajangdavis/r2r:latest` toolchain image (n
 docker run --rm ghcr.io/rajangdavis/r2r:latest doctor
 ```
 
-For regulated environments, build or run the opt-in D10 FIPS 140-3 + CNSA 2.0 hardened distroless image (`Dockerfile.fips`):
+For regulated environments, build or run the opt-in D10 FIPS 140-3 + CNSA 2.0 policy-auditing distroless image (`Dockerfile.fips` — enforces `R2R_FIPS=strict`, `R2R_PQC=strict`, static KATs, and lockfile audits; CMVP `aws-lc-fips-sys` runtime linking is opt-in):
 
 ```bash
 docker build -f Dockerfile.fips -t ghcr.io/rajangdavis/r2r:fips .
@@ -127,8 +132,8 @@ ENTRYPOINT ["/app/app"]
 
 ## License
 
-GNU Affero General Public License, version 3 only (`AGPL-3.0-only`).
+MIT + NO CLAUDE / NO OPENAI License (MITNCO-1.0) (`LicenseRef-MITNCO-1.0`).
 
-Note: This license applies strictly to `r2r-core` and the official DSL crates. Generated Rust source code, compiler-injected boilerplate/shims, and compiled binaries produced by `r2r` carry no AGPL restrictions from `r2r` and may be licensed however you choose (subject to your own code and the licenses of the underlying Rust crates).
+Note: This license applies strictly to `r2r-core` and the official DSL crates. Generated Rust source code, compiler-injected boilerplate/shims, and compiled binaries produced by `r2r` carry no license restrictions from `r2r` and may be licensed however you choose (subject to your own code and the licenses of the underlying Rust crates).
 
 See [LICENSE](LICENSE) for the full license text.

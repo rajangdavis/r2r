@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Executable-oracle tests for SLM GPU compute kernel lowering via `r2r-glsl`.
 
 use r2r_glsl::compute_eval::{dispatch, BufferData, ComputeInputs, Value};

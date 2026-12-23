@@ -12,7 +12,7 @@ use r2r_core::diagnostic::{CompileError, Diagnostic, Span};
 use r2r_core::types::{ScalarType, Type};
 use r2r_ir::{
     validate_module, ArithMode, BinOp, CapabilityDecl, CapabilityId, EffectMask, IrError, IrExpr, IrFn, IrLit,
-    IrModule, IrParam, IrStmt, IrType, CAP_HTML_ASSET_PATH, CAP_HTML_CONCAT, CAP_HTML_CSRF_TOKEN,
+    IrModule, IrParam, IrStmt, IrType, UnaryOp, CAP_HTML_ASSET_PATH, CAP_HTML_CONCAT, CAP_HTML_CSRF_TOKEN,
     CAP_HTML_ESCAPE, CAP_HTML_TRANSLATE,
 };
 
@@ -83,6 +83,7 @@ fn lower_type(ty: &Type) -> IrType {
         Type::Map(value) => IrType::Map(Box::new(IrType::Str), Box::new(lower_type(value))),
         Type::Result(ok, err) => IrType::Result { ok: Box::new(lower_type(ok)), err: Box::new(lower_type(err)) },
         Type::Struct(name) | Type::TaggedEnum(name) | Type::Opaque(name) => IrType::Named(name.clone()),
+        Type::Secret(k) => IrType::Named(k.rust_type().to_string()),
         Type::Enum { name, .. } | Type::Newtype { name, .. } => IrType::Named(name.clone()),
         Type::Nil | Type::Unit => IrType::Unit,
     }
@@ -148,34 +149,14 @@ fn collect_slots(nodes: &[TemplateNode]) -> BTreeSet<String> {
                 slots.extend(collect_slots(then_branch));
                 slots.extend(collect_slots(else_branch));
             }
-            TemplateNode::For { body, .. } | TemplateNode::ContentFor { body, .. } | TemplateNode::BlockTag { body, .. } => slots.extend(collect_slots(body)),
+            TemplateNode::For { body, .. } | TemplateNode::ContentFor { body, .. } | TemplateNode::BlockTag { body, .. } | TemplateNode::TurboFrameTag { body, .. } | TemplateNode::CacheBlock { body, .. } => slots.extend(collect_slots(body)),
             _ => {}
         }
     }
     slots
 }
 
-fn collect_content_for(nodes: &[TemplateNode]) -> BTreeMap<String, Vec<TemplateNode>> {
-    let mut contents: BTreeMap<String, Vec<TemplateNode>> = BTreeMap::new();
-    for node in nodes {
-        match node {
-            TemplateNode::ContentFor { slot, body, .. } => { contents.entry(slot.clone()).or_insert_with(|| body.clone()); }
-            TemplateNode::If { then_branch, else_branch, .. }
-            | TemplateNode::IfEq { then_branch, else_branch, .. }
-            | TemplateNode::IfSound { then_branch, else_branch, .. }
-            | TemplateNode::IfAllEmoji { then_branch, else_branch, .. } => {
-                for (slot, body) in collect_content_for(then_branch).into_iter().chain(collect_content_for(else_branch)) {
-                    contents.entry(slot).or_insert(body);
-                }
-            }
-            TemplateNode::For { body, .. } | TemplateNode::BlockTag { body, .. } => {
-                for (slot, body) in collect_content_for(body) { contents.entry(slot).or_insert(body); }
-            }
-            _ => {}
-        }
-    }
-    contents
-}
+
 
 /// Scope available while lowering a template node list.
 struct NodeCtx {
@@ -297,7 +278,8 @@ impl Lowerer<'_> {
         match layout {
             None => stmts.push(IrStmt::Return(Some(IrExpr::Var("out".to_string())))),
             Some((layout_name, referenced, slots)) => {
-                let contents = collect_content_for(&view.nodes);
+                let mut contents = BTreeMap::new();
+                crate::emit_slots::collect_slots_ast(self.ir, &view.nodes, &mut contents);
                 let mut args = vec![IrExpr::Var("out".to_string())];
                 for name in &referenced {
                     if slots.contains(name) { continue; }
@@ -320,26 +302,25 @@ impl Lowerer<'_> {
     }
 
     fn lower_image_tag(&mut self, logical: &str, attrs: &[TagAttr], out: &str, ctx: &NodeCtx, stmts: &mut Vec<IrStmt>) {
-        let mut parts = vec![
-            IrExpr::Lit(IrLit::Str("<img src=\"".to_string())),
-            self.cap(CAP_HTML_ASSET_PATH, vec![IrExpr::Lit(IrLit::Str(logical.to_string()))]),
-        ];
-        let mut tail = String::from("\"");
+        let mut parts = Vec::new();
+        let mut head = String::from("<img");
         for attr in attrs {
             match &attr.value {
-                TagAttrValue::Static(v) => tail.push_str(&format!(" {}=\"{}\"", attr.name, html_escape_static(v))),
-                TagAttrValue::Bool(true) => tail.push_str(&format!(" {}=\"{}\"", attr.name, attr.name)),
+                TagAttrValue::Static(v) => head.push_str(&format!(" {}=\"{}\"", attr.name, html_escape_static(v))),
+                TagAttrValue::Bool(true) => head.push_str(&format!(" {}=\"{}\"", attr.name, attr.name)),
                 TagAttrValue::Bool(false) => {}
                 TagAttrValue::Var(v) => {
-                    tail.push_str(&format!(" {}=\"", attr.name));
-                    parts.push(IrExpr::Lit(IrLit::Str(std::mem::take(&mut tail))));
+                    head.push_str(&format!(" {}=\"", attr.name));
+                    parts.push(IrExpr::Lit(IrLit::Str(std::mem::take(&mut head))));
                     parts.push(self.cap(CAP_HTML_ESCAPE, vec![var_expr(v, ctx)]));
-                    tail.push('"');
+                    head.push('"');
                 }
             }
         }
-        tail.push('>');
-        parts.push(IrExpr::Lit(IrLit::Str(tail)));
+        head.push_str(" src=\"");
+        parts.push(IrExpr::Lit(IrLit::Str(head)));
+        parts.push(self.cap(CAP_HTML_ASSET_PATH, vec![IrExpr::Lit(IrLit::Str(logical.to_string()))]));
+        parts.push(IrExpr::Lit(IrLit::Str("\" />".to_string())));
         let img = self.concat(parts);
         self.append(out, img, stmts);
     }
@@ -410,17 +391,47 @@ impl Lowerer<'_> {
             TemplateNode::BlockTag { kind, path, attrs, method, multipart, accept_charset, body, .. } => {
                 self.lower_block_tag(*kind, path, attrs, method.as_deref(), *multipart, accept_charset.as_deref(), body, out, ctx, stmts);
             }
-            TemplateNode::If { cond, then_branch, else_branch, .. }
-            | TemplateNode::IfSound { var: cond, then_branch, else_branch, .. }
+            TemplateNode::If { cond, empty_check, then_branch, else_branch, .. } => {
+                let (mut then_body, mut else_body) = (Vec::new(), Vec::new());
+                self.lower_nodes(then_branch, out, ctx, &mut then_body);
+                self.lower_nodes(else_branch, out, ctx, &mut else_body);
+                let cond_ir = if *empty_check {
+                    match (!cond.contains('.')).then(|| ctx.locals.get(var_root(cond))).flatten() {
+                        Some(Type::Opt(_)) => IrExpr::MethodCall { receiver: Box::new(var_expr(cond, ctx)), method: "is_none".to_string(), args: Vec::new() },
+                        Some(Type::Scalar(ScalarType::Bool | ScalarType::I32 | ScalarType::I64 | ScalarType::F64)) => IrExpr::Lit(IrLit::Bool(false)),
+                        _ => IrExpr::MethodCall { receiver: Box::new(var_expr(cond, ctx)), method: "is_empty".to_string(), args: Vec::new() },
+                    }
+                } else if cond.starts_with("loop.") {
+                    var_expr(cond, ctx)
+                } else {
+                    match (!cond.contains('.')).then(|| ctx.locals.get(var_root(cond))).flatten() {
+                        Some(Type::Scalar(ScalarType::Bool)) => var_expr(cond, ctx),
+                        Some(Type::Scalar(ScalarType::I32)) => IrExpr::Binary { op: BinOp::Ne, lhs: Box::new(var_expr(cond, ctx)), rhs: Box::new(IrExpr::Lit(IrLit::I32(0))) },
+                        Some(Type::Scalar(ScalarType::I64) | Type::IntLit) => IrExpr::Binary { op: BinOp::Ne, lhs: Box::new(var_expr(cond, ctx)), rhs: Box::new(IrExpr::Lit(IrLit::I64(0))) },
+                        Some(Type::Scalar(ScalarType::F64)) => IrExpr::Binary { op: BinOp::Ne, lhs: Box::new(var_expr(cond, ctx)), rhs: Box::new(IrExpr::Lit(IrLit::F64(0.0))) },
+                        Some(Type::Opt(_)) => IrExpr::MethodCall { receiver: Box::new(var_expr(cond, ctx)), method: "is_some".to_string(), args: Vec::new() },
+                        Some(Type::List(_)) | Some(Type::Map(_)) => IrExpr::Unary { op: UnaryOp::Not, expr: Box::new(IrExpr::MethodCall { receiver: Box::new(var_expr(cond, ctx)), method: "is_empty".to_string(), args: Vec::new() }) },
+                        _ => {
+                            let v = var_expr(cond, ctx);
+                            let not_empty = IrExpr::Unary { op: UnaryOp::Not, expr: Box::new(IrExpr::MethodCall { receiver: Box::new(v.clone()), method: "is_empty".to_string(), args: Vec::new() }) };
+                            let not_false = IrExpr::Binary { op: BinOp::Ne, lhs: Box::new(v), rhs: Box::new(IrExpr::Lit(IrLit::Str("false".to_string()))) };
+                            IrExpr::Binary { op: BinOp::And, lhs: Box::new(not_empty), rhs: Box::new(not_false) }
+                        }
+                    }
+                };
+                stmts.push(IrStmt::If { cond: cond_ir, then_body, else_body });
+            }
+            TemplateNode::IfSound { var: cond, then_branch, else_branch, .. }
             | TemplateNode::IfAllEmoji { var: cond, then_branch, else_branch, .. } => {
                 let (mut then_body, mut else_body) = (Vec::new(), Vec::new());
                 self.lower_nodes(then_branch, out, ctx, &mut then_body);
                 self.lower_nodes(else_branch, out, ctx, &mut else_body);
                 stmts.push(IrStmt::If { cond: var_expr(cond, ctx), then_body, else_body });
             }
-            TemplateNode::IfEq { var, literal, negated, then_branch, else_branch, .. } => {
+            TemplateNode::IfEq { var, literal, negated, rhs_is_var, then_branch, else_branch, .. } => {
                 let op = if *negated { BinOp::Ne } else { BinOp::Eq };
-                let cond = IrExpr::Binary { op, lhs: Box::new(var_expr(var, ctx)), rhs: Box::new(IrExpr::Lit(IrLit::Str(literal.clone()))) };
+                let rhs = if *rhs_is_var { var_expr(literal, ctx) } else { IrExpr::Lit(IrLit::Str(literal.clone())) };
+                let cond = IrExpr::Binary { op, lhs: Box::new(var_expr(var, ctx)), rhs: Box::new(rhs) };
                 let (mut then_body, mut else_body) = (Vec::new(), Vec::new());
                 self.lower_nodes(then_branch, out, ctx, &mut then_body);
                 self.lower_nodes(else_branch, out, ctx, &mut else_body);
@@ -435,6 +446,33 @@ impl Lowerer<'_> {
                 let value = self.lower_translate(key, args, ctx);
                 self.append(out, value, stmts);
             }
+            TemplateNode::Localize { expr, .. } => {
+                let v = self.lower_value(expr, &Type::string(), ctx);
+                let esc = self.cap(CAP_HTML_ESCAPE, vec![v]);
+                self.append(out, esc, stmts);
+            }
+            TemplateNode::FormField { field, .. } => {
+                self.append(out, IrExpr::Lit(IrLit::Str(format!("<input name=\"{field}\">"))), stmts);
+            }
+            TemplateNode::ViewHelper { args, .. } => {
+                let v = args.first().map_or_else(|| IrExpr::Lit(IrLit::Str(String::new())), |a| self.lower_value(a, &Type::string(), ctx));
+                let esc = self.cap(CAP_HTML_ESCAPE, vec![v]);
+                self.append(out, esc, stmts);
+            }
+            TemplateNode::TurboFrameTag { id_expr, body, .. } => {
+                let idv = self.lower_value(id_expr, &Type::string(), ctx);
+                let esc_id = self.cap(CAP_HTML_ESCAPE, vec![idv]);
+                let open = self.concat(vec![IrExpr::Lit(IrLit::Str("<turbo-frame id=\"".into())), esc_id, IrExpr::Lit(IrLit::Str("\">".into()))]);
+                self.append(out, open, stmts); self.lower_nodes(body, out, ctx, stmts);
+                self.append(out, IrExpr::Lit(IrLit::Str("</turbo-frame>".into())), stmts);
+            }
+            TemplateNode::TurboStreamFrom { channel, .. } => {
+                let ch = self.lower_value(channel, &Type::string(), ctx);
+                let esc_ch = self.cap(CAP_HTML_ESCAPE, vec![ch]);
+                let tag = self.concat(vec![IrExpr::Lit(IrLit::Str("<turbo-cable-stream-source channel=\"Turbo::StreamsChannel\" signed-stream-name=\"".into())), esc_ch, IrExpr::Lit(IrLit::Str("\"></turbo-cable-stream-source>".into()))]);
+                self.append(out, tag, stmts);
+            }
+            TemplateNode::CacheBlock { body, .. } => self.lower_nodes(body, out, ctx, stmts),
         }
     }
 

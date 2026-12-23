@@ -239,9 +239,9 @@ fn image_tag_and_importmap_tags_oracle_and_negative_tests() {
     let harness = format!(r#"{views_rs}
 fn main() {{
     let expected_img = concat!(
-        "<img src=\"/assets/icon-abc123.svg\" alt=\"A &amp; B\" class=\"icon\" width=\"20\" height=\"20\" ",
-        "aria-hidden=\"true\" data-turbo-frame=\"m\" data-foo-bar=\"1\" hidden=\"hidden\" title=\"Hi &lt;script&gt;\">",
-        "<img src=\"/assets/hero.png\" width=\"120\" height=\"80\" alt=\"Hero\">"
+        "<img alt=\"A &amp; B\" class=\"icon\" width=\"20\" height=\"20\" ",
+        "aria-hidden=\"true\" data-turbo-frame=\"m\" data-foo-bar=\"1\" hidden=\"hidden\" title=\"Hi &lt;script&gt;\" src=\"/assets/icon-abc123.svg\" />",
+        "<img width=\"120\" height=\"80\" alt=\"Hero\" src=\"/assets/hero.png\" />"
     );
     assert_eq!(render_img_view("Hi <script>"), expected_img);
     let mut map = std::collections::BTreeMap::new();
@@ -255,7 +255,7 @@ fn main() {{
 
     let mut buf: Vec<u8> = Vec::new();
     write_stream_img_item_items(&mut buf, "\"quoted\"");
-    assert_eq!(String::from_utf8(buf).unwrap(), "<img src=\"/assets/icon-abc123.svg\" alt=\"&quot;quoted&quot;\" width=\"16\" height=\"16\">");
+    assert_eq!(String::from_utf8(buf).unwrap(), "<img alt=\"&quot;quoted&quot;\" width=\"16\" height=\"16\" src=\"/assets/icon-abc123.svg\" />");
 }}
 "#);
     compile_and_run_oracle("image_and_importmap", &harness);

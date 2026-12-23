@@ -248,6 +248,11 @@ end"#,
         vec![("cmd", Type::string()), ("args", Type::list(Type::string())), ("pairs", Type::list(Type::string()))],
         embeds.clone(),
     );
+    let b_proc_clean_env = compile(
+        r#"Proc.run_with_clean_env(cmd, args, pairs)"#,
+        vec![("cmd", Type::string()), ("args", Type::list(Type::string())), ("pairs", Type::list(Type::string()))],
+        embeds.clone(),
+    );
     let b_env_time = compile(
         r#"t0 = Time.now_ms
 td = Env.temp_dir
@@ -264,7 +269,7 @@ end"#,
     );
 
     let mut tags = BTreeSet::new();
-    for b in [&b_sha, &b_json, &b_fs_flow, &b_contained, &b_proc, &b_proc_env, &b_env_time] {
+    for b in [&b_sha, &b_json, &b_fs_flow, &b_contained, &b_proc, &b_proc_env, &b_proc_clean_env, &b_env_time] {
         tags.extend(b.stdlib_runtime.iter().cloned());
     }
     tags.insert("crypto_hex".to_string());
@@ -278,6 +283,7 @@ end"#,
 #[allow(unused_parens)] fn t_contained(root: &str, rel: &str) -> Result<String, String> {{ {contained} }}
 #[allow(unused_parens)] fn t_proc(dir: &str) -> Result<String, String> {{ Ok({proc}) }}
 #[allow(unused_parens)] fn t_proc_env(cmd: &str, args: &[String], pairs: &[String]) -> Result<R2rProcOutput, String> {{ {proc_env} }}
+#[allow(unused_parens)] fn t_proc_clean_env(cmd: &str, args: &[String], pairs: &[String]) -> Result<R2rProcOutput, String> {{ {proc_clean_env} }}
 #[allow(unused_parens)] fn t_env_time() -> Result<String, String> {{ Ok({env_time}) }}
 
 fn main() {{
@@ -318,7 +324,15 @@ fn main() {{
         &["-c".to_string(), "printf %s:%s \"$R2R_ONLY\" \"$R2R_INHERITED_SECRET\"".to_string()],
         &["R2R_ONLY=clean".to_string()],
     ).unwrap();
-    assert_eq!(env_out.stdout, "clean:");
+    assert_eq!(env_out.stdout, "clean:leaked");
+    assert!(t_proc_clean_env("/bin/sh", &["-c".to_string(), "true".to_string()], &["NOEQUALS".to_string()]).is_err());
+    assert!(t_proc_clean_env("/bin/sh", &["-c".to_string(), "true".to_string()], &["=emptykey".to_string()]).is_err());
+    let clean_out = t_proc_clean_env(
+        "/bin/sh",
+        &["-c".to_string(), "printf %s:%s \"$R2R_ONLY\" \"$R2R_INHERITED_SECRET\"".to_string()],
+        &["R2R_ONLY=clean".to_string()],
+    ).unwrap();
+    assert_eq!(clean_out.stdout, "clean:");
     let _ = out_dir;
 }}"#,
         sha = b_sha.code,
@@ -327,6 +341,7 @@ fn main() {{
         contained = b_contained.code,
         proc = b_proc.code,
         proc_env = b_proc_env.code,
+        proc_clean_env = b_proc_clean_env.code,
         env_time = b_env_time.code,
     );
 

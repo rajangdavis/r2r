@@ -68,7 +68,7 @@ pub fn collect_deps(ir: &UiIr) -> BTreeMap<String, String> {
     }
     for b in &ir.bindings {
         for c in &b.crates {
-            deps.entry(c.name.clone()).or_insert_with(|| c.req.clone());
+            deps.entry(c.name.clone()).or_insert_with(|| c.cargo_toml_value());
         }
     }
     deps

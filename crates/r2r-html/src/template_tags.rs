@@ -1,8 +1,8 @@
 use crate::ir::{AttrSegment, BlockTagAttr, TagAttr, TagAttrValue, TemplateNode};
 use crate::template_block_tags::signed_helper_var;
 use crate::template::{
-    is_literal_arg, is_valid_var_ident, is_valid_var_path, split_args_csv, split_parent_prefix,
-    tpl_err, unquote_literal,
+    is_literal_arg, is_valid_var_ident, is_valid_var_path, normalize_var_path, split_args_csv,
+    split_parent_prefix, tpl_err, unquote_literal,
 };
 use r2r_core::diagnostic::CompileError;
 use std::collections::BTreeSet;
@@ -33,6 +33,13 @@ pub(crate) fn validate_var_path_syntax(path: &str, tpl_name: &str, raw: &str, li
     Ok(())
 }
 
+/// Normalizes an optional Rails `@ivar` prefix and validates variable path syntax.
+pub(crate) fn parse_var_path(path: &str, tpl_name: &str, raw: &str, line: usize) -> Result<String, CompileError> {
+    let norm = normalize_var_path(raw);
+    validate_var_path_syntax(path, tpl_name, &norm, line)?;
+    Ok(norm)
+}
+
 /// Parses `{% render :name, k: v %}` and `{{ partial :name, k: v }}`.
 pub(crate) fn parse_partial_call(path: &str, tpl_name: &str, rest: &str, line: usize) -> Result<TemplateNode, CompileError> {
     let trimmed = rest.trim();
@@ -43,10 +50,19 @@ pub(crate) fn parse_partial_call(path: &str, tpl_name: &str, rest: &str, line: u
         Some(idx) => (trimmed[..idx].trim(), trimmed[idx + 1..].trim()),
         None => (trimmed, ""),
     };
-    let partial_name = raw_name.strip_prefix(':').unwrap_or(raw_name).trim();
-    if !is_valid_var_ident(partial_name) {
+    let unquoted = unquote_literal(raw_name).unwrap_or_else(|| raw_name.strip_prefix(':').unwrap_or(raw_name).trim().to_string());
+    let mut segs: Vec<String> = Vec::new();
+    let raw_segs: Vec<&str> = unquoted.split('/').collect();
+    let mut valid_partial = !raw_segs.is_empty();
+    for (idx, seg) in raw_segs.iter().enumerate() {
+        let clean = if idx + 1 == raw_segs.len() { seg.strip_prefix('_').unwrap_or(seg) } else { seg };
+        if !is_valid_var_ident(clean) { valid_partial = false; break; }
+        segs.push(clean.to_string());
+    }
+    if !valid_partial {
         return Err(tpl_err(path, line, "E-HTML-TEMPLATE", format!("invalid partial name `{raw_name}` in template `{tpl_name}`")));
     }
+    let partial_name = segs.join("/");
     let mut args = Vec::new();
     let mut seen = BTreeSet::new();
     if !raw_args.is_empty() {
@@ -65,13 +81,15 @@ pub(crate) fn parse_partial_call(path: &str, tpl_name: &str, rest: &str, line: u
             if v.is_empty() {
                 return Err(tpl_err(path, line, "E-HTML-TEMPLATE", format!("invalid partial argument value `{v}` for `{k}` in template `{tpl_name}`")));
             }
-            if !is_literal_arg(v) {
-                validate_var_path_syntax(path, tpl_name, v, line)?;
-            }
-            args.push((k.to_string(), v.to_string()));
+            let val = if is_literal_arg(v) {
+                v.to_string()
+            } else {
+                parse_var_path(path, tpl_name, v, line)?
+            };
+            args.push((k.to_string(), val));
         }
     }
-    Ok(TemplateNode::PartialCall { name: partial_name.to_string(), args, line })
+    Ok(TemplateNode::PartialCall { name: partial_name, args, line })
 }
 
 /// Splits comma-separated helper arguments while respecting quoted strings and `{ ... }` maps.
@@ -143,8 +161,7 @@ fn parse_tag_attr_value(path: &str, tpl_name: &str, raw: &str, line: usize) -> R
     if v == "true" { return Ok(TagAttrValue::Bool(true)); }
     if v == "false" { return Ok(TagAttrValue::Bool(false)); }
     if v.parse::<i64>().is_ok() { return Ok(TagAttrValue::Static(v.to_string())); }
-    validate_var_path_syntax(path, tpl_name, v, line)?;
-    Ok(TagAttrValue::Var(v.to_string()))
+    Ok(TagAttrValue::Var(parse_var_path(path, tpl_name, v, line)?))
 }
 
 fn parse_size_option(path: &str, tpl_name: &str, raw: &str, line: usize, attrs: &mut Vec<TagAttr>) -> Result<(), CompileError> {
@@ -240,10 +257,10 @@ fn parse_profile_filter_args(path: &str, tpl_name: &str, rest: &str, line: usize
         let Some((k, v)) = split_first_colon_top_level(item) else {
             return Err(tpl_err(path, line, "E-HTML-TEMPLATE", format!("expected `key: value` filter option, found `{item}` in template `{tpl_name}`")));
         };
-        validate_var_path_syntax(path, tpl_name, v, line)?;
+        let norm_v = parse_var_path(path, tpl_name, v, line)?;
         match k {
-            "host" if host_var.is_none() => host_var = Some(v.to_string()),
-            "mentions" if mentions_var.is_none() => mentions_var = Some(v.to_string()),
+            "host" if host_var.is_none() => host_var = Some(norm_v),
+            "mentions" if mentions_var.is_none() => mentions_var = Some(norm_v),
             "host" | "mentions" => return Err(tpl_err(path, line, "E-HTML-TEMPLATE", format!("duplicate filter option `{k}` in template `{tpl_name}`"))),
             _ => return Err(tpl_err(path, line, "E-HTML-TEMPLATE", format!("unknown filter option `{k}` in template `{tpl_name}`; supported options are `host` and `mentions`"))),
         }
@@ -272,12 +289,11 @@ pub(crate) fn parse_if_filter(path: &str, tpl_name: &str, cond_raw: &str, line: 
     if parts.len() != 2 {
         return Err(tpl_err(path, line, "E-HTML-FILTER", format!("invalid filtered `{{% if %}}` condition `{cond_raw}` in template `{tpl_name}`")));
     }
-    let var = parts[0].trim();
-    validate_var_path_syntax(path, tpl_name, var, line)?;
+    let var = parse_var_path(path, tpl_name, parts[0], line)?;
     let filter = parts[1].trim();
-    if filter == "all_emoji" { return Ok(IfFilterKind::AllEmoji { var: var.to_string() }); }
+    if filter == "all_emoji" { return Ok(IfFilterKind::AllEmoji { var }); }
     if let Some(rest) = filter.strip_prefix("sound ") {
-        return Ok(IfFilterKind::Sound { var: var.to_string(), profile: parse_profile_symbol(path, tpl_name, rest, line)? });
+        return Ok(IfFilterKind::Sound { var, profile: parse_profile_symbol(path, tpl_name, rest, line)? });
     }
     Err(tpl_err(path, line, "E-HTML-FILTER", format!("unknown `{{% if %}}` condition filter `{filter}` in template `{tpl_name}`; supported filters are `sound :profile` and `all_emoji`")))
 }
@@ -290,11 +306,16 @@ pub(crate) fn parse_args_tag(path: &str, tpl_name: &str, rest: &str, line: usize
     }
     let mut names = Vec::new();
     let mut seen = BTreeSet::new();
-    for raw_item in trimmed.split(',') {
+    for raw_item in split_args_csv(trimmed).map_err(|m| tpl_err(path, line, "E-HTML-TEMPLATE", format!("{m} in `{{% args %}}` in template `{tpl_name}`")))? {
         let item = raw_item.trim();
-        let Some(ident) = item.strip_suffix(':').map(str::trim) else {
+        let Some((ident_raw, default_raw)) = item.split_once(':') else {
             return Err(tpl_err(path, line, "E-HTML-TEMPLATE", format!("expected `ident:` in `{{% args %}}`, found `{item}` in template `{tpl_name}`")));
         };
+        let ident = ident_raw.trim();
+        let def = default_raw.trim();
+        if !def.is_empty() && !is_literal_arg(def) {
+            return Err(tpl_err(path, line, "E-HTML-TEMPLATE", format!("invalid default value `{def}` for `{ident}` in `{{% args %}}` in template `{tpl_name}`")));
+        }
         if !is_valid_var_ident(ident) {
             return Err(tpl_err(path, line, "E-HTML-TEMPLATE", format!("invalid argument name `{ident}` in `{{% args %}}` in template `{tpl_name}`")));
         }
@@ -345,13 +366,18 @@ pub(crate) fn validate_scopes_and_loops(path: &str, tpl_name: &str, nodes: &[Tem
                     if let TagAttrValue::Var(v) = &attr.value { check_var_scope_and_loop(path, tpl_name, v, *line, for_depth)?; }
                 }
             }
-            TemplateNode::If { cond, then_branch, else_branch, line } => {
+            TemplateNode::If { cond, then_branch, else_branch, line, .. } => {
                 check_var_scope_and_loop(path, tpl_name, cond, *line, for_depth)?;
                 validate_scopes_and_loops(path, tpl_name, then_branch, for_depth)?;
                 validate_scopes_and_loops(path, tpl_name, else_branch, for_depth)?;
             }
-            TemplateNode::IfEq { var, then_branch, else_branch, line, .. }
-            | TemplateNode::IfSound { var, then_branch, else_branch, line, .. }
+            TemplateNode::IfEq { var, literal, rhs_is_var, then_branch, else_branch, line, .. } => {
+                check_var_scope_and_loop(path, tpl_name, var, *line, for_depth)?;
+                if *rhs_is_var { check_var_scope_and_loop(path, tpl_name, literal, *line, for_depth)?; }
+                validate_scopes_and_loops(path, tpl_name, then_branch, for_depth)?;
+                validate_scopes_and_loops(path, tpl_name, else_branch, for_depth)?;
+            }
+            TemplateNode::IfSound { var, then_branch, else_branch, line, .. }
             | TemplateNode::IfAllEmoji { var, then_branch, else_branch, line, .. } => {
                 check_var_scope_and_loop(path, tpl_name, var, *line, for_depth)?;
                 validate_scopes_and_loops(path, tpl_name, then_branch, for_depth)?;
@@ -369,10 +395,38 @@ pub(crate) fn validate_scopes_and_loops(path: &str, tpl_name: &str, nodes: &[Tem
             TemplateNode::SignedHelper { kind, line } => {
                 if let Some(v) = signed_helper_var(kind) { check_var_scope_and_loop(path, tpl_name, v, *line, for_depth)?; }
             }
-            TemplateNode::BlockTag { path: tag_path, attrs, body, .. } => {
+            TemplateNode::BlockTag { path: tag_path, attrs, form_ctx, body, line, .. } => {
+                if let Some(fc) = form_ctx {
+                    if let Some(m) = &fc.model { check_var_scope_and_loop(path, tpl_name, m, *line, for_depth)?; }
+                    if let Some(e) = &fc.errors_var { check_var_scope_and_loop(path, tpl_name, e, *line, for_depth)?; }
+                }
                 for seg in tag_path { if let AttrSegment::Expr(n) = seg { validate_scopes_and_loops(path, tpl_name, std::slice::from_ref(n), for_depth)?; } }
                 for attr in attrs { if let BlockTagAttr::Static { segments, .. } = attr { for seg in segments { if let AttrSegment::Expr(n) = seg { validate_scopes_and_loops(path, tpl_name, std::slice::from_ref(n), for_depth)?; } } } }
                 validate_scopes_and_loops(path, tpl_name, body, for_depth)?;
+            }
+            TemplateNode::TurboFrameTag { attrs, body, .. } => {
+                let mut vars = Vec::new();
+                crate::template_actionview::visit_actionview_vars(node, |v, l| vars.push((v.to_string(), l)));
+                for (v, l) in vars { check_var_scope_and_loop(path, tpl_name, &v, l, for_depth)?; }
+                for attr in attrs { if let BlockTagAttr::Static { segments, .. } = attr { for seg in segments { if let AttrSegment::Expr(n) = seg { validate_scopes_and_loops(path, tpl_name, std::slice::from_ref(n), for_depth)?; } } } }
+                validate_scopes_and_loops(path, tpl_name, body, for_depth)?;
+            }
+            TemplateNode::CacheBlock { body, .. } => {
+                let mut vars = Vec::new();
+                crate::template_actionview::visit_actionview_vars(node, |v, l| vars.push((v.to_string(), l)));
+                for (v, l) in vars { check_var_scope_and_loop(path, tpl_name, &v, l, for_depth)?; }
+                validate_scopes_and_loops(path, tpl_name, body, for_depth)?;
+            }
+            TemplateNode::FormField { attrs, .. } => {
+                let mut vars = Vec::new();
+                crate::template_actionview::visit_actionview_vars(node, |v, l| vars.push((v.to_string(), l)));
+                for (v, l) in vars { check_var_scope_and_loop(path, tpl_name, &v, l, for_depth)?; }
+                for attr in attrs { if let BlockTagAttr::Static { segments, .. } = attr { for seg in segments { if let AttrSegment::Expr(n) = seg { validate_scopes_and_loops(path, tpl_name, std::slice::from_ref(n), for_depth)?; } } } }
+            }
+            TemplateNode::Localize { .. } | TemplateNode::ViewHelper { .. } | TemplateNode::TurboStreamFrom { .. } => {
+                let mut vars = Vec::new();
+                crate::template_actionview::visit_actionview_vars(node, |v, l| vars.push((v.to_string(), l)));
+                for (v, l) in vars { check_var_scope_and_loop(path, tpl_name, &v, l, for_depth)?; }
             }
         }
     }

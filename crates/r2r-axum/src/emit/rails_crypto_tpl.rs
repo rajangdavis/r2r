@@ -3,52 +3,110 @@
 /// Secret lookup helper shared by Rails crypto and ActionCable signed stream handlers.
 pub(crate) const RAILS_CRYPTO_COMMON_TPL: &str = r##"/// Resolve secret bytes from an environment variable with optional declared default.
 pub fn setting_secret_bytes(env_name: &str, default_val: Option<&str>) -> Vec<u8> {
-    match std::env::var(env_name) {
+    let resolve = || match std::env::var(env_name) {
         Ok(v) if !v.is_empty() => v.into_bytes(),
         _ => default_val.unwrap_or_default().as_bytes().to_vec(),
+    };
+    #[cfg(not(test))]
+    {
+        static CACHE: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<String, Vec<u8>>>> = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+        if let Some(bytes) = cache.read().ok().and_then(|g| g.get(env_name).cloned()) {
+            return bytes;
+        }
+        let bytes = resolve();
+        if let Ok(mut guard) = cache.write() {
+            if guard.len() < 128 { guard.insert(env_name.to_string(), bytes.clone()); }
+        }
+        return bytes;
     }
+    #[cfg(test)]
+    resolve()
 }
 "##;
 
 /// Rails 7 PBKDF2-HMAC-SHA256 key derivation, signed cookies, signed IDs, GlobalIDs, and Turbo streams.
-pub(crate) const RAILS_CRYPTO_SIGN_TPL: &str = r##"fn pbkdf2_key(secret: &[u8], salt: &[u8]) -> [u8; 64] {
-    let mut key = [0u8; 64];
-    let iters = std::num::NonZeroU32::new(1_000).expect("non-zero pbkdf2 iterations");
-    ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, iters, salt, secret, &mut key);
-    key
-}
-
-fn hex_encode_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+pub(crate) const RAILS_CRYPTO_SIGN_TPL: &str = r##"fn cache_fingerprint(parts: &[&[u8]]) -> [u8; 32] {
+    static FP_KEY: std::sync::OnceLock<ring::hmac::Key> = std::sync::OnceLock::new();
+    let key = FP_KEY.get_or_init(|| {
+        ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
+            .expect("OS CSPRNG failed")
+    });
+    let mut ctx = ring::hmac::Context::with_key(key);
+    for part in parts {
+        ctx.update(&(part.len() as u64).to_le_bytes());
+        ctx.update(part);
     }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.sign().as_ref());
     out
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+fn cached_hmac_key(secret: &[u8], salt: &[u8], sha256: bool) -> std::sync::Arc<ring::hmac::Key> {
+    type KeyCache = std::collections::HashMap<([u8; 32], bool), std::sync::Arc<ring::hmac::Key>>;
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<KeyCache>> = std::sync::OnceLock::new();
+    let fp = (cache_fingerprint(&[secret, salt]), sha256);
+    let cache = CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    if let Some(k) = cache.read().ok().and_then(|g| g.get(&fp).cloned()) { return k; }
+    let mut derived = zeroize::Zeroizing::new([0u8; 64]);
+    let iters = std::num::NonZeroU32::new(1_000).expect("non-zero pbkdf2 iterations");
+    ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, iters, salt, secret, &mut *derived);
+    let alg = if sha256 { ring::hmac::HMAC_SHA256 } else { ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY };
+    let key = std::sync::Arc::new(ring::hmac::Key::new(alg, &*derived));
+    drop(derived);
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= 128 { guard.clear(); }
+        guard.insert(fp, std::sync::Arc::clone(&key));
     }
+    key
+}
+
+fn hex_nib_char(nib: u8, upper: bool) -> char {
+    let lo = nib & 0x0f;
+    let alpha = (9u8.wrapping_sub(lo)) >> 7;
+    (b'0' + lo + alpha * if upper { 7 } else { 39 }) as char
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes { out.push(hex_nib_char(b >> 4, false)); out.push(hex_nib_char(b, false)); }
+    out
+}
+
+fn hex_nibble_ct(b: u8) -> (u8, u8) {
+    let lt = |x: u8, bound: u8| -> u8 { ((u16::from(x).wrapping_sub(u16::from(bound))) >> 15) as u8 };
+    let m_dec = (lt(b, b'9' + 1) & (1 ^ lt(b, b'0'))).wrapping_neg();
+    let m_low = (lt(b, b'f' + 1) & (1 ^ lt(b, b'a'))).wrapping_neg();
+    let m_upp = (lt(b, b'F' + 1) & (1 ^ lt(b, b'A'))).wrapping_neg();
+    let valid = m_dec | m_low | m_upp;
+    let nib = (m_dec & b.wrapping_sub(b'0'))
+        | (m_low & b.wrapping_sub(b'a').wrapping_add(10))
+        | (m_upp & b.wrapping_sub(b'A').wrapping_add(10));
+    (nib, valid)
+}
+
+#[inline(never)]
+fn hex_decode_fixed_bytes<const N: usize>(bytes: &[u8]) -> ([u8; N], u8) {
+    if bytes.len() != N * 2 {
+        return ([0u8; N], 0);
+    }
+    let mut out = [0u8; N];
+    let mut valid = 0xffu8;
+    for i in 0..N {
+        let (hi, ok_hi) = hex_nibble_ct(bytes[i * 2]);
+        let (lo, ok_lo) = hex_nibble_ct(bytes[i * 2 + 1]);
+        valid &= ok_hi & ok_lo;
+        out[i] = (hi << 4) | lo;
+    }
+    for slot in &mut out {
+        *slot &= valid;
+    }
+    (out, valid & 1)
 }
 
 fn hex_decode_fixed<const N: usize>(s: &str) -> Option<[u8; N]> {
-    let bytes = s.as_bytes();
-    if bytes.len() != N * 2 {
-        return None;
-    }
-    let mut out = [0u8; N];
-    for i in 0..N {
-        let hi = hex_nibble(bytes[i * 2])?;
-        let lo = hex_nibble(bytes[i * 2 + 1])?;
-        out[i] = (hi << 4) | lo;
-    }
-    Some(out)
+    let (out, ok) = hex_decode_fixed_bytes::<N>(s.as_bytes());
+    if ok != 0 { Some(out) } else { None }
 }
 
 /// Apply ActiveSupport HTML-safe JSON escaping for `<`, `>`, `&`, and Unicode line separators.
@@ -69,15 +127,14 @@ pub fn activesupport_json_escape(s: &str) -> String {
 
 /// Rack `URI.encode_www_form_component`-compatible cookie quoting.
 pub fn rack_quote(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len() + 8);
     for &b in input.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
             out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
+            out.push(hex_nib_char(b >> 4, true));
+            out.push(hex_nib_char(b, true));
         }
     }
     out
@@ -98,8 +155,11 @@ pub fn rack_unquote(input: &str) -> Option<String> {
                 if i + 2 >= bytes.len() {
                     return None;
                 }
-                let hi = hex_nibble(bytes[i + 1])?;
-                let lo = hex_nibble(bytes[i + 2])?;
+                let (hi, ok_hi) = hex_nibble_ct(bytes[i + 1]);
+                let (lo, ok_lo) = hex_nibble_ct(bytes[i + 2]);
+                if (ok_hi & ok_lo) == 0 {
+                    return None;
+                }
                 out.push((hi << 4) | lo);
                 i += 3;
             }
@@ -270,8 +330,7 @@ pub fn sign_rails7_cookie_with_exp(
         &base64::engine::general_purpose::STANDARD,
         envelope.as_bytes(),
     );
-    let key_bytes = pbkdf2_key(secret, b"signed cookie");
-    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &key_bytes);
+    let hmac_key = cached_hmac_key(secret, b"signed cookie", false);
     let sig = ring::hmac::sign(&hmac_key, data_b64.as_bytes());
     let signed = format!("{data_b64}--{}", hex_encode_lower(sig.as_ref()));
     rack_quote(&signed)
@@ -279,62 +338,62 @@ pub fn sign_rails7_cookie_with_exp(
 
 /// Verify a Rails 7 signed cookie (Rack-unquoted `<b64>--<hmac_sha1_hex>`), enforcing `pur` and `exp`.
 pub fn verify_rails7_cookie(secret: &[u8], name: &str, raw: &str) -> Option<String> {
+    type CookieCache = std::collections::HashMap<[u8; 32], (String, Option<i64>)>;
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<CookieCache>> = std::sync::OnceLock::new();
     let unquoted = rack_unquote(raw)?;
     let (data_b64, sig_hex) = unquoted.split_once("--")?;
     let sig_bytes = hex_decode_fixed::<20>(sig_hex)?;
-    let key_bytes = pbkdf2_key(secret, b"signed cookie");
-    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &key_bytes);
+    let hmac_key = cached_hmac_key(secret, b"signed cookie", false);
     ring::hmac::verify(&hmac_key, data_b64.as_bytes(), &sig_bytes).ok()?;
-    let decoded = base64::Engine::decode(
-        &base64::engine::general_purpose::STANDARD,
-        data_b64.as_bytes(),
-    )
-    .ok()?;
+    let fp = cache_fingerprint(&[secret, name.as_bytes(), data_b64.as_bytes()]);
+    let cache = CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    if let Some((val, exp)) = cache.read().ok().and_then(|g| g.get(&fp).cloned()) {
+        if exp.is_none_or(|e| e > now_ms()) { return Some(val); }
+    }
+    let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_b64.as_bytes()).ok()?;
     let outer: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
     if let Some(rails_obj) = outer.get("_rails").and_then(|v| v.as_object()) {
         let expected_pur = format!("cookie.{name}");
-        let pur = rails_obj.get("pur").and_then(|v| v.as_str())?;
-        if pur != expected_pur {
-            return None;
-        }
-        if let Some(exp_v) = rails_obj.get("exp") {
-            if !exp_v.is_null() {
-                let exp_str = exp_v.as_str()?;
-                let exp_ms = parse_iso8601_utc_ms(exp_str)?;
-                if exp_ms <= now_ms() {
-                    return None;
-                }
-            }
+        if rails_obj.get("pur").and_then(|v| v.as_str())? != expected_pur { return None; }
+        let mut exp_opt: Option<i64> = None;
+        if let Some(exp_v) = rails_obj.get("exp").filter(|v| !v.is_null()) {
+            let exp_ms = parse_iso8601_utc_ms(exp_v.as_str()?)?;
+            if exp_ms <= now_ms() { return None; }
+            exp_opt = Some(exp_ms);
         }
         let msg_b64 = rails_obj.get("message").and_then(|v| v.as_str())?;
-        let msg_bytes = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            msg_b64.as_bytes(),
-        )
-        .ok()?;
-        return serde_json::from_slice::<String>(&msg_bytes).ok();
+        let msg_bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, msg_b64.as_bytes()).ok()?;
+        let val = serde_json::from_slice::<String>(&msg_bytes).ok()?;
+        if let Ok(mut guard) = cache.write() {
+            if guard.len() >= 4096 { guard.clear(); }
+            guard.insert(fp, (val.clone(), exp_opt));
+        }
+        return Some(val);
     }
     outer.as_str().map(str::to_string)
 }
 
 fn sign_active_record_id_envelope(secret: &[u8], envelope: &str) -> String {
-    let data_b64 = base64::Engine::encode(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        envelope.as_bytes(),
-    );
-    let key_bytes = pbkdf2_key(secret, b"active_record/signed_id");
-    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key_bytes);
+    let data_b64 = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, envelope.as_bytes());
+    let hmac_key = cached_hmac_key(secret, b"active_record/signed_id", true);
     let sig = ring::hmac::sign(&hmac_key, data_b64.as_bytes());
     format!("{data_b64}--{}", hex_encode_lower(sig.as_ref()))
 }
 
 /// Sign an integer record ID in Rails `ActiveRecord::SignedId` wire format without expiry.
 pub fn rails_signed_id_for(secret: &[u8], id: i64, purpose: &str) -> String {
-    let pur_json = activesupport_json_escape(
-        &serde_json::to_string(purpose).unwrap_or_else(|_| "\"\"".to_string()),
-    );
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<[u8; 32], String>>> = std::sync::OnceLock::new();
+    let fp = cache_fingerprint(&[secret, &id.to_le_bytes(), purpose.as_bytes()]);
+    let cache = CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    if let Some(signed) = cache.read().ok().and_then(|g| g.get(&fp).cloned()) { return signed; }
+    let pur_json = activesupport_json_escape(&serde_json::to_string(purpose).unwrap_or_else(|_| "\"\"".to_string()));
     let envelope = format!("{{\"_rails\":{{\"data\":{id},\"pur\":{pur_json}}}}}");
-    sign_active_record_id_envelope(secret, &envelope)
+    let signed = sign_active_record_id_envelope(secret, &envelope);
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= 4096 { guard.clear(); }
+        guard.insert(fp, signed.clone());
+    }
+    signed
 }
 
 /// Sign an integer record ID with an embedded ISO-8601 expiry (`expires_in_secs` from now).
@@ -357,8 +416,7 @@ pub fn rails_signed_id_for_expiring(
 pub fn find_signed(secret: &[u8], token: &str, purpose: &str, check_expiry: bool) -> Option<i64> {
     let (data_b64, sig_hex) = token.split_once("--")?;
     let sig_bytes = hex_decode_fixed::<32>(sig_hex)?;
-    let key_bytes = pbkdf2_key(secret, b"active_record/signed_id");
-    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key_bytes);
+    let hmac_key = cached_hmac_key(secret, b"active_record/signed_id", true);
     ring::hmac::verify(&hmac_key, data_b64.as_bytes(), &sig_bytes).ok()?;
     let decoded = base64::Engine::decode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
@@ -416,38 +474,21 @@ pub fn rails_signed_global_id(
         &serde_json::to_string(purpose).unwrap_or_else(|_| "\"\"".to_string()),
     );
     let envelope = format!("{{\"_rails\":{{\"data\":{gid_json},\"pur\":{pur_json}}}}}");
-    let data_b64 = base64::Engine::encode(
-        &base64::engine::general_purpose::URL_SAFE,
-        envelope.as_bytes(),
-    );
-    let key_bytes = pbkdf2_key(secret, b"signed_global_ids");
-    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &key_bytes);
+    let data_b64 = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE, envelope.as_bytes());
+    let hmac_key = cached_hmac_key(secret, b"signed_global_ids", false);
     let sig = ring::hmac::sign(&hmac_key, data_b64.as_bytes());
     format!("{data_b64}--{}", hex_encode_lower(sig.as_ref()))
 }
 
 /// Verify a Rails signed GlobalID and return `(app, model, id)`.
-pub fn find_rails_signed_global_id(
-    secret: &[u8],
-    token: &str,
-    purpose: &str,
-) -> Option<(String, String, i64)> {
+pub fn find_rails_signed_global_id(secret: &[u8], token: &str, purpose: &str) -> Option<(String, String, i64)> {
     let (data_b64, sig_hex) = token.split_once("--")?;
     let sig_bytes = hex_decode_fixed::<20>(sig_hex)?;
-    let key_bytes = pbkdf2_key(secret, b"signed_global_ids");
-    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &key_bytes);
+    let hmac_key = cached_hmac_key(secret, b"signed_global_ids", false);
     ring::hmac::verify(&hmac_key, data_b64.as_bytes(), &sig_bytes).ok()?;
-    let decoded = base64::Engine::decode(
-        &base64::engine::general_purpose::URL_SAFE,
-        data_b64.as_bytes(),
-    )
-    .or_else(|_| {
-        base64::Engine::decode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            data_b64.as_bytes(),
-        )
-    })
-    .ok()?;
+    let decoded = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE, data_b64.as_bytes())
+        .or_else(|_| base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, data_b64.as_bytes()))
+        .ok()?;
     let outer: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
     let rails_obj = outer.get("_rails")?.as_object()?;
     if rails_obj.get("pur").and_then(|v| v.as_str()) != Some(purpose) {
@@ -478,15 +519,9 @@ pub fn find_rails_signed_global_id(
 /// Sign a Turbo Streams channel name (`parts.join(":")`) with HMAC-SHA256 and padded `STANDARD` base64.
 pub fn turbo_signed_stream_name(secret: &[u8], parts: &[String]) -> String {
     let joined = parts.join(":");
-    let payload = activesupport_json_escape(
-        &serde_json::to_string(&joined).unwrap_or_else(|_| "\"\"".to_string()),
-    );
-    let data_b64 = base64::Engine::encode(
-        &base64::engine::general_purpose::STANDARD,
-        payload.as_bytes(),
-    );
-    let key_bytes = pbkdf2_key(secret, b"turbo/signed_stream_verifier_key");
-    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key_bytes);
+    let payload = activesupport_json_escape(&serde_json::to_string(&joined).unwrap_or_else(|_| "\"\"".to_string()));
+    let data_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, payload.as_bytes());
+    let hmac_key = cached_hmac_key(secret, b"turbo/signed_stream_verifier_key", true);
     let sig = ring::hmac::sign(&hmac_key, data_b64.as_bytes());
     format!("{data_b64}--{}", hex_encode_lower(sig.as_ref()))
 }
@@ -495,14 +530,9 @@ pub fn turbo_signed_stream_name(secret: &[u8], parts: &[String]) -> String {
 pub fn verify_turbo_signed_stream_name(secret: &[u8], signed: &str) -> Option<String> {
     let (data_b64, sig_hex) = signed.split_once("--")?;
     let sig_bytes = hex_decode_fixed::<32>(sig_hex)?;
-    let key_bytes = pbkdf2_key(secret, b"turbo/signed_stream_verifier_key");
-    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key_bytes);
+    let hmac_key = cached_hmac_key(secret, b"turbo/signed_stream_verifier_key", true);
     ring::hmac::verify(&hmac_key, data_b64.as_bytes(), &sig_bytes).ok()?;
-    let decoded = base64::Engine::decode(
-        &base64::engine::general_purpose::STANDARD,
-        data_b64.as_bytes(),
-    )
-    .ok()?;
+    let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_b64.as_bytes()).ok()?;
     serde_json::from_slice::<String>(&decoded).ok()
 }
 "##;
@@ -531,17 +561,17 @@ pub fn bcrypt_verify_sync(plain: &str, digest: &str) -> bool {
 
 /// Hash `plain` with bcrypt cost 12 on a Tokio blocking worker thread.
 pub async fn bcrypt_hash(plain: &str) -> Result<String, String> {
-    let owned = plain.to_string();
-    tokio::task::spawn_blocking(move || bcrypt_hash_sync(&owned))
+    let owned = zeroize::Zeroizing::new(plain.to_string());
+    tokio::task::spawn_blocking(move || bcrypt_hash_sync(owned.as_str()))
         .await
         .map_err(|e| format!("bcrypt task failed: {e}"))?
 }
 
 /// Verify `plain` against `digest` on a Tokio blocking worker thread with constant-work dummy fallback.
 pub async fn bcrypt_verify(plain: &str, digest: &str) -> bool {
-    let owned_plain = plain.to_string();
+    let owned_plain = zeroize::Zeroizing::new(plain.to_string());
     let owned_digest = digest.to_string();
-    tokio::task::spawn_blocking(move || bcrypt_verify_sync(&owned_plain, &owned_digest))
+    tokio::task::spawn_blocking(move || bcrypt_verify_sync(owned_plain.as_str(), &owned_digest))
         .await
         .unwrap_or(false)
 }

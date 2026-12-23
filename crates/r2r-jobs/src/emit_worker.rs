@@ -17,17 +17,24 @@ pub(crate) fn ddl_for_backend(backend: JobsBackend) -> &'static str {
             "  max_retries INT NOT NULL DEFAULT 3,\n",
             "  last_error TEXT NULL,\n",
             "  traceparent VARCHAR(128) NULL,\n",
+            "  priority INT NOT NULL DEFAULT 0,\n",
+            "  batch_id VARCHAR(128) NULL,\n",
+            "  checkpoint_json TEXT NULL,\n",
+            "  concurrency_key VARCHAR(255) NULL,\n",
             "  run_at BIGINT NOT NULL DEFAULT 0,\n",
             "  created_at BIGINT NOT NULL DEFAULT 0,\n",
             "  updated_at BIGINT NOT NULL DEFAULT 0,\n",
-            "  INDEX idx_r2r_jobs_dispatch (status, queue, run_at)\n",
+            "  INDEX idx_r2r_jobs_dispatch (status, queue, priority, run_at)\n",
             ");\n",
             "CREATE TABLE IF NOT EXISTS r2r_cron_runs (\n",
             "  cron_name VARCHAR(255) NOT NULL,\n",
             "  minute_bucket BIGINT NOT NULL,\n",
             "  fired_at BIGINT NOT NULL,\n",
             "  PRIMARY KEY (cron_name, minute_bucket)\n",
-            ");"
+            ");\n",
+            "CREATE TABLE IF NOT EXISTS r2r_job_concurrency_locks (concurrency_key VARCHAR(255) NOT NULL, job_id BIGINT NOT NULL, expires_at BIGINT NOT NULL, PRIMARY KEY (concurrency_key, job_id));\n",
+            "CREATE TABLE IF NOT EXISTS r2r_job_batches (id VARCHAR(128) PRIMARY KEY, name VARCHAR(255) NOT NULL, total_jobs BIGINT NOT NULL, completed_jobs BIGINT NOT NULL DEFAULT 0, failed_jobs BIGINT NOT NULL DEFAULT 0, status VARCHAR(32) NOT NULL DEFAULT 'running', on_complete_job VARCHAR(255) NULL, on_success_job VARCHAR(255) NULL, payload_json TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0);\n",
+            "CREATE TABLE IF NOT EXISTS r2r_job_dead_letters (id BIGINT AUTO_INCREMENT PRIMARY KEY, job_id BIGINT NOT NULL, queue VARCHAR(128) NOT NULL, job_name VARCHAR(255) NOT NULL, payload_json TEXT NOT NULL, error TEXT NOT NULL, attempts INT NOT NULL, failed_at BIGINT NOT NULL, requeued_at BIGINT NULL);"
         ),
         JobsBackend::Postgres => POSTGRES_JOBS_DDL,
         JobsBackend::Sqlite | JobsBackend::Memory => concat!(
@@ -41,17 +48,24 @@ pub(crate) fn ddl_for_backend(backend: JobsBackend) -> &'static str {
             "  max_retries INTEGER NOT NULL DEFAULT 3,\n",
             "  last_error TEXT,\n",
             "  traceparent TEXT,\n",
+            "  priority INTEGER NOT NULL DEFAULT 0,\n",
+            "  batch_id TEXT,\n",
+            "  checkpoint_json TEXT,\n",
+            "  concurrency_key TEXT,\n",
             "  run_at INTEGER NOT NULL DEFAULT 0,\n",
             "  created_at INTEGER NOT NULL DEFAULT 0,\n",
             "  updated_at INTEGER NOT NULL DEFAULT 0\n",
             ");\n",
-            "CREATE INDEX IF NOT EXISTS idx_r2r_jobs_dispatch ON r2r_jobs (status, queue, run_at);\n",
+            "CREATE INDEX IF NOT EXISTS idx_r2r_jobs_dispatch ON r2r_jobs (status, queue, priority, run_at);\n",
             "CREATE TABLE IF NOT EXISTS r2r_cron_runs (\n",
             "  cron_name TEXT NOT NULL,\n",
             "  minute_bucket INTEGER NOT NULL,\n",
             "  fired_at INTEGER NOT NULL,\n",
             "  PRIMARY KEY (cron_name, minute_bucket)\n",
-            ");"
+            ");\n",
+            "CREATE TABLE IF NOT EXISTS r2r_job_concurrency_locks (concurrency_key TEXT NOT NULL, job_id INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (concurrency_key, job_id));\n",
+            "CREATE TABLE IF NOT EXISTS r2r_job_batches (id TEXT PRIMARY KEY, name TEXT NOT NULL, total_jobs INTEGER NOT NULL, completed_jobs INTEGER NOT NULL DEFAULT 0, failed_jobs INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'running', on_complete_job TEXT, on_success_job TEXT, payload_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL DEFAULT 0);\n",
+            "CREATE TABLE IF NOT EXISTS r2r_job_dead_letters (id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL, queue TEXT NOT NULL, job_name TEXT NOT NULL, payload_json TEXT NOT NULL, error TEXT NOT NULL, attempts INTEGER NOT NULL, failed_at INTEGER NOT NULL, requeued_at INTEGER);"
         ),
     }
 }
@@ -73,7 +87,7 @@ pub fn compute_backoff_secs(backoff_base_secs: u64, attempts: u32) -> i64 {
 
 #[allow(dead_code)]
 pub fn worker_poll_interval() -> std::time::Duration {
-    let ms = std::env::var("TRAX_JOB_POLL_MS")
+    let ms = std::env::var("SOKURYU_JOB_POLL_MS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .map(|n| n.clamp(10, 60_000))
@@ -96,6 +110,14 @@ where
     fn handle(&self, env: &JobEnvelope) -> Result<(), String> {
         (self.0)(env)
     }
+}
+
+#[allow(dead_code)]
+pub type BoxJobFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
+
+#[allow(dead_code)]
+pub trait AsyncJobHandler: Send + Sync {
+    fn handle<'a>(&'a self, env: &'a JobEnvelope) -> BoxJobFuture<'a>;
 }
 
 "#;
@@ -128,14 +150,7 @@ impl DurableJobStore {
         self.lock()?.execute_batch(R2R_JOBS_DDL).map_err(|e| format!("jobs init_schema: {e}"))
     }
     pub fn enqueue_with_traceparent(&self, queue: &str, job_name: &str, payload_json: &str, max_retries: u32, delay_secs: i64, traceparent: Option<&str>) -> Result<u64, String> {
-        let now = now_unix_secs();
-        let run_at = now.saturating_add(delay_secs.max(0));
-        let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO r2r_jobs (queue, job_name, payload_json, status, attempts, max_retries, traceparent, run_at, created_at, updated_at) VALUES (?1, ?2, ?3, 'pending', 0, ?4, ?5, ?6, ?7, ?7)",
-            ::rusqlite::params![queue, job_name, payload_json, max_retries as i64, traceparent, run_at, now],
-        ).map_err(|e| format!("jobs enqueue: {e}"))?;
-        Ok(conn.last_insert_rowid() as u64)
+        self.enqueue_with_options(queue, job_name, payload_json, max_retries, delay_secs, job_priority(job_name), None, None, traceparent)
     }
     pub fn claim_next(&self, queues: &[&str], now_unix: i64) -> Result<Option<JobEnvelope>, String> {
         let conn = self.lock()?;
@@ -143,15 +158,16 @@ impl DurableJobStore {
         let claimed = (|| -> Result<Option<JobEnvelope>, String> {
             let mut params: Vec<::rusqlite::types::Value> = Vec::with_capacity(1 + queues.len());
             params.push(::rusqlite::types::Value::Integer(now_unix));
+            let cols = "id, queue, job_name, payload_json, attempts, max_retries, last_error, traceparent, priority, batch_id, checkpoint_json, concurrency_key";
             let sql = if queues.is_empty() {
-                "SELECT id, queue, job_name, payload_json, attempts, max_retries, last_error, traceparent FROM r2r_jobs WHERE status = 'pending' AND run_at <= ?1 ORDER BY run_at ASC, id ASC LIMIT 1".to_string()
+                format!("SELECT {cols} FROM r2r_jobs WHERE status = 'pending' AND run_at <= ?1 ORDER BY priority ASC, run_at ASC, id ASC LIMIT 1")
             } else {
                 let mut ph = Vec::with_capacity(queues.len());
                 for (idx, q) in queues.iter().enumerate() {
                     ph.push(format!("?{}", idx + 2));
                     params.push(::rusqlite::types::Value::Text((*q).to_string()));
                 }
-                format!("SELECT id, queue, job_name, payload_json, attempts, max_retries, last_error, traceparent FROM r2r_jobs WHERE status = 'pending' AND run_at <= ?1 AND queue IN ({}) ORDER BY run_at ASC, id ASC LIMIT 1", ph.join(", "))
+                format!("SELECT {cols} FROM r2r_jobs WHERE status = 'pending' AND run_at <= ?1 AND queue IN ({}) ORDER BY priority ASC, run_at ASC, id ASC LIMIT 1", ph.join(", "))
             };
             let env_opt = {
                 let mut stmt = conn.prepare(&sql).map_err(|e| format!("jobs prepare: {e}"))?;
@@ -167,6 +183,10 @@ impl DurableJobStore {
                         max_retries: row.get::<_, i64>(5).map_err(|e| e.to_string())? as u32,
                         last_error: row.get(6).map_err(|e| e.to_string())?,
                         traceparent: row.get(7).map_err(|e| e.to_string())?,
+                        priority: row.get::<_, i64>(8).map_err(|e| e.to_string())? as i32,
+                        batch_id: row.get(9).map_err(|e| e.to_string())?,
+                        checkpoint_json: row.get(10).map_err(|e| e.to_string())?,
+                        concurrency_key: row.get(11).map_err(|e| e.to_string())?,
                     })
                 } else { None }
             };
@@ -244,20 +264,16 @@ impl DurableJobStore {
         Ok(())
     }
     pub async fn enqueue_with_traceparent(&self, queue: &str, job_name: &str, payload_json: &str, max_retries: u32, delay_secs: i64, traceparent: Option<&str>) -> Result<u64, String> {
-        let now = now_unix_secs();
-        let run_at = now.saturating_add(delay_secs.max(0));
-        let res = ::sqlx::query("INSERT INTO r2r_jobs (queue, job_name, payload_json, status, attempts, max_retries, traceparent, run_at, created_at, updated_at) VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)")
-            .bind(queue).bind(job_name).bind(payload_json).bind(max_retries as i32).bind(traceparent).bind(run_at).bind(now).bind(now)
-            .execute(&self.pool).await.map_err(|e| format!("jobs enqueue: {e}"))?;
-        Ok(res.last_insert_id())
+        self.enqueue_with_options(queue, job_name, payload_json, max_retries, delay_secs, job_priority(job_name), None, None, traceparent).await
     }
     pub async fn claim_next(&self, queues: &[&str], now_unix: i64) -> Result<Option<JobEnvelope>, String> {
         let mut tx = self.pool.begin().await.map_err(|e| format!("jobs begin: {e}"))?;
+        let cols = "id, queue, job_name, payload_json, attempts, max_retries, last_error, traceparent, priority, batch_id, checkpoint_json, concurrency_key";
         let sql = if queues.is_empty() {
-            "SELECT id, queue, job_name, payload_json, attempts, max_retries, last_error, traceparent FROM r2r_jobs WHERE status = 'pending' AND run_at <= ? ORDER BY run_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED".to_string()
+            format!("SELECT {cols} FROM r2r_jobs WHERE status = 'pending' AND run_at <= ? ORDER BY priority ASC, run_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED")
         } else {
             let ph = vec!["?"; queues.len()].join(", ");
-            format!("SELECT id, queue, job_name, payload_json, attempts, max_retries, last_error, traceparent FROM r2r_jobs WHERE status = 'pending' AND run_at <= ? AND queue IN ({ph}) ORDER BY run_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED")
+            format!("SELECT {cols} FROM r2r_jobs WHERE status = 'pending' AND run_at <= ? AND queue IN ({ph}) ORDER BY priority ASC, run_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED")
         };
         let mut q = ::sqlx::query(::sqlx::AssertSqlSafe(sql)).bind(now_unix);
         for name in queues { q = q.bind(*name); }
@@ -277,6 +293,10 @@ impl DurableJobStore {
                     max_retries: max_retries as u32,
                     last_error: ::sqlx::Row::try_get(&row, 6usize).map_err(|e| e.to_string())?,
                     traceparent: ::sqlx::Row::try_get(&row, 7usize).map_err(|e| e.to_string())?,
+                    priority: ::sqlx::Row::try_get(&row, 8usize).map_err(|e| e.to_string())?,
+                    batch_id: ::sqlx::Row::try_get(&row, 9usize).map_err(|e| e.to_string())?,
+                    checkpoint_json: ::sqlx::Row::try_get(&row, 10usize).map_err(|e| e.to_string())?,
+                    concurrency_key: ::sqlx::Row::try_get(&row, 11usize).map_err(|e| e.to_string())?,
                 };
                 ::sqlx::query("UPDATE r2r_jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id = ?")
                     .bind(now_unix).bind(id).execute(&mut *tx).await.map_err(|e| format!("jobs claim update: {e}"))?;
@@ -330,8 +350,12 @@ const MEMORY_STORE_RUNTIME: &str = r#"#[derive(Debug, Default)]
 #[allow(dead_code)]
 struct MemoryJobStoreInner {
     next_id: u64,
+    next_dlq_id: u64,
     rows: Vec<(JobEnvelope, i64)>,
     cron_runs: std::collections::BTreeSet<(String, i64)>,
+    locks: std::collections::BTreeMap<(String, u64), i64>,
+    batches: std::collections::BTreeMap<String, SokuryuBatch>,
+    dead_letters: Vec<DeadLetterRecord>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -345,17 +369,7 @@ impl DurableJobStore {
     pub fn new() -> Self { Self::default() }
     pub fn init_schema(&self) -> Result<(), String> { Ok(()) }
     pub fn enqueue_with_traceparent(&self, queue: &str, job_name: &str, payload_json: &str, max_retries: u32, delay_secs: i64, traceparent: Option<&str>) -> Result<u64, String> {
-        let mut g = self.inner.lock().map_err(|_| "jobs lock poisoned".to_string())?;
-        g.next_id += 1;
-        let id = g.next_id;
-        let run_at = now_unix_secs().saturating_add(delay_secs.max(0));
-        g.rows.push((JobEnvelope {
-            id, queue: queue.to_string(), job_name: job_name.to_string(),
-            payload_json: payload_json.to_string(), status: JobStatus::Pending,
-            attempts: 0, max_retries, last_error: None,
-            traceparent: traceparent.map(str::to_string),
-        }, run_at));
-        Ok(id)
+        self.enqueue_with_options(queue, job_name, payload_json, max_retries, delay_secs, job_priority(job_name), None, None, traceparent)
     }
     pub fn claim_next(&self, queues: &[&str], now_unix: i64) -> Result<Option<JobEnvelope>, String> {
         let mut g = self.inner.lock().map_err(|_| "jobs lock poisoned".to_string())?;
@@ -363,7 +377,7 @@ impl DurableJobStore {
         for (idx, (env, run_at)) in g.rows.iter().enumerate() {
             if env.status != JobStatus::Pending || *run_at > now_unix { continue; }
             if !queues.is_empty() && !queues.contains(&env.queue.as_str()) { continue; }
-            let replace = match best { None => true, Some(b) => (*run_at, env.id) < (g.rows[b].1, g.rows[b].0.id) };
+            let replace = match best { None => true, Some(b) => (env.priority, *run_at, env.id) < (g.rows[b].0.priority, g.rows[b].1, g.rows[b].0.id) };
             if replace { best = Some(idx); }
         }
         if let Some(idx) = best {
@@ -396,7 +410,7 @@ impl DurableJobStore {
         let g = self.inner.lock().map_err(|_| "jobs lock poisoned".to_string())?;
         let (mut p, mut r, mut d, mut x) = (0u64, 0u64, 0u64, 0u64);
         for (env, _) in &g.rows {
-            match env.status { JobStatus::Pending => p += 1, JobStatus::Running => r += 1, JobStatus::Done => d += 1, JobStatus::Dead => x += 1 }
+            match env.status { JobStatus::Pending => p += 1, JobStatus::Running => r += 1, JobStatus::Done => d += 1, JobStatus::Dead | JobStatus::Discarded => x += 1 }
         }
         Ok((p, r, d, x))
     }
@@ -418,8 +432,10 @@ pub(crate) fn emit_worker_runtime(ir: &JobsIr, enable_otel: bool, out: &mut Stri
         JobsBackend::Postgres => out.push_str(POSTGRES_STORE_RUNTIME),
         JobsBackend::Memory => out.push_str(MEMORY_STORE_RUNTIME),
     }
+    crate::emit_worker_dlq::emit_dlq_runtime(ir.backend, out);
     emit_durable_enqueue_fn(ir.backend, enable_otel, out);
     emit_worker_loop(ir.backend, enable_otel, out);
+    crate::emit_worker_async::emit_async_worker_loop(ir.backend, enable_otel, out);
 }
 
 fn emit_durable_enqueue_fn(backend: JobsBackend, enable_otel: bool, out: &mut String) {
@@ -479,6 +495,56 @@ fn emit_job_metadata_fns(ir: &JobsIr, out: &mut String) {
         }
         let _ = writeln!(out, "        _ => 5,\n    }}\n}}\n");
     }
+    let _ = writeln!(out, "#[allow(dead_code)]\npub fn job_priority(job_name: &str) -> i32 {{");
+    let _ = writeln!(out, "    match job_name {{");
+    for job in &ir.jobs {
+        if job.priority != 0 {
+            let _ = writeln!(out, "        {} => {},", rust_str_lit(&job.name), job.priority);
+        }
+    }
+    let _ = writeln!(out, "        _ => 0,\n    }}\n}}\n");
+    let _ = writeln!(out, "#[allow(dead_code)]\npub fn job_retry_policies(job_name: &str) -> &'static [RetryPolicy] {{");
+    let _ = writeln!(out, "    match job_name {{");
+    for job in &ir.jobs {
+        if !job.retry_on.is_empty() {
+            let items: Vec<String> = job.retry_on.iter().map(|r| format!(
+                "RetryPolicy {{ error: {}, wait_secs: {}, attempts: {}, polynomial: {} }}",
+                rust_str_lit(&r.error), r.wait_secs, r.attempts, r.polynomial
+            )).collect();
+            let _ = writeln!(out, "        {} => &[{}],", rust_str_lit(&job.name), items.join(", "));
+        }
+    }
+    let _ = writeln!(out, "        _ => &[],\n    }}\n}}\n");
+    let _ = writeln!(out, "#[allow(dead_code)]\npub fn job_discard_policies(job_name: &str) -> &'static [DiscardPolicy] {{");
+    let _ = writeln!(out, "    match job_name {{");
+    for job in &ir.jobs {
+        if !job.discard_on.is_empty() {
+            let items: Vec<String> = job.discard_on.iter().map(|d| format!(
+                "DiscardPolicy {{ error: {}, dlq: {} }}",
+                rust_str_lit(&d.error), d.dlq
+            )).collect();
+            let _ = writeln!(out, "        {} => &[{}],", rust_str_lit(&job.name), items.join(", "));
+        }
+    }
+    let _ = writeln!(out, "        _ => &[],\n    }}\n}}\n");
+    let _ = writeln!(out, "#[allow(dead_code)]\npub fn job_concurrency_policy(job_name: &str) -> Option<ConcurrencyPolicy> {{");
+    let _ = writeln!(out, "    match job_name {{");
+    for job in &ir.jobs {
+        if let Some(ref c) = job.concurrency {
+            let _ = writeln!(out, "        {} => Some(ConcurrencyPolicy {{ limit: {}, key: {}, duration_secs: {} }}),",
+                rust_str_lit(&job.name), c.limit, rust_str_lit(&c.key), c.duration_secs);
+        }
+    }
+    let _ = writeln!(out, "        _ => None,\n    }}\n}}\n");
+    let _ = writeln!(out, "#[allow(dead_code)]\npub fn job_steps(job_name: &str) -> &'static [&'static str] {{");
+    let _ = writeln!(out, "    match job_name {{");
+    for job in &ir.jobs {
+        if !job.steps.is_empty() {
+            let items: Vec<String> = job.steps.iter().map(|s| rust_str_lit(s)).collect();
+            let _ = writeln!(out, "        {} => &[{}],", rust_str_lit(&job.name), items.join(", "));
+        }
+    }
+    let _ = writeln!(out, "        _ => &[],\n    }}\n}}\n");
 }
 
 fn emit_worker_loop(backend: JobsBackend, enable_otel: bool, out: &mut String) {

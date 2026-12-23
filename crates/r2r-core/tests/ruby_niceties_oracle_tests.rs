@@ -308,6 +308,7 @@ fn empty_array_inference_until_and_statement_case_without_else() {
     let b_strs = compile("items = []\nitems << \"a\"\nitems << \"b\"\nitems", vec![], None, BTreeMap::new());
     let b_nums = compile("nums = []\nnums.push(1)\nnums.push(2)\nnums", vec![], None, BTreeMap::new());
     let b_until = compile("i = 0\nsum = 0\nuntil i >= 5\n  i += 1\n  next if i == 2\n  break if i == 4\n  sum += i\nend\nsum", vec![], Some(Type::i64()), BTreeMap::new());
+    let b_while = compile("s = raw.strip\nwhile s.end_with?(\"/\")\n  s = s.delete_suffix(\"/\")\nend\ns", vec![("raw", Type::string())], Some(Type::string()), BTreeMap::new());
     let b_case = compile("res = \"init\"\ncase tag\nwhen \"a\"\n  res = \"alpha\"\nwhen \"b\", \"c\"\n  res = \"beta\"\nend\nres", vec![("tag", Type::string())], Some(Type::string()), BTreeMap::new());
 
     let mut prog = String::from("#![allow(unused_parens)]\n");
@@ -315,11 +316,13 @@ fn empty_array_inference_until_and_statement_case_without_else() {
     prog.push_str(&wrap_fn("f_strs()", "Vec<String>", &b_strs));
     prog.push_str(&wrap_fn("f_nums()", "Vec<i64>", &b_nums));
     prog.push_str(&wrap_fn("f_until()", "i64", &b_until));
+    prog.push_str(&wrap_fn("f_while(raw: &str)", "String", &b_while));
     prog.push_str(&wrap_fn("f_case(tag: &str)", "String", &b_case));
     prog.push_str(r#"fn main() {
     assert_eq!(f_strs(), vec!["a".to_string(), "b".to_string()]);
     assert_eq!(f_nums(), vec![1, 2]);
     assert_eq!(f_until().unwrap(), 4);
+    assert_eq!(f_while("  https://x.test///  "), "https://x.test");
     assert_eq!(f_case("a"), "alpha");
     assert_eq!(f_case("b"), "beta");
     assert_eq!(f_case("c"), "beta");
@@ -331,6 +334,7 @@ fn empty_array_inference_until_and_statement_case_without_else() {
     assert!(compile_err("case tag\nwhen \"a\"\n  1\nend", vec![("tag", Type::string())]).contains("requires an `else` branch"));
     assert!(compile_err("items = []\nitems", vec![]).contains("expected list type"));
     assert!(compile_err("until 42\n  x = 1\nend\n0", vec![]).contains("condition must be bool"));
+    assert!(compile_err("while 42\n  x = 1\nend\n0", vec![]).contains("condition must be bool"));
 }
 
 #[test]

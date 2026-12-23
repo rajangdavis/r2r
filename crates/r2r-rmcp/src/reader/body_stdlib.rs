@@ -42,6 +42,7 @@ impl<'a> McpBodyLowerer<'a> {
         label: &str,
     ) -> Result<String, CompileError> {
         let e = self.lower_expr(node, env, Some(&Type::string()))?;
+        self.reject_secret_expr(&node.location(), &e.ty, label)?;
         if e.ty == Type::string() || matches!(e.ty, Type::Enum { scalar: ScalarType::String, .. }) {
             Ok(e.as_str_ref())
         } else {
@@ -61,6 +62,7 @@ impl<'a> McpBodyLowerer<'a> {
     ) -> Result<String, CompileError> {
         let want = Type::list(Type::string());
         let e = self.lower_expr(node, env, Some(&want))?;
+        self.reject_secret_expr(&node.location(), &e.ty, label)?;
         if matches!(&e.ty, Type::List(inner) if **inner == Type::string()) {
             Ok(format!("&*({})", e.wrap()))
         } else {
@@ -424,6 +426,7 @@ impl<'a> McpBodyLowerer<'a> {
                 self.require_stdlib_runtime("crypto_hex");
                 Ok(LExpr::new(format!("r2r_crypto_hex_encode({s})"), Type::string(), true))
             }
+            "ct_eq" => self.lower_mcp_crypto_ct_eq(call, raw_args, env),
             _ => Err(bad_suggest(
                 self.ctx.path,
                 self.ctx.source,
@@ -431,7 +434,7 @@ impl<'a> McpBodyLowerer<'a> {
                 "E-BODY",
                 format!("unknown method `{method}` on `Crypto`"),
                 method,
-                ["sha256_hex", "hex_encode"],
+                ["sha256_hex", "hex_encode", "ct_eq"],
             )),
         }
     }

@@ -1,0 +1,36 @@
+core "bounded_counter", version: "0.1.0" do
+  set :profile, :no_std_core
+  set :rust, :none
+  const :MAX_COUNT, :u64, 1_000
+
+  state :Counter do
+    field :count, :u64, default: 0, min: 0, max: 1_000
+    field :ops, :u64, default: 0
+    invariant :within_max do |s|
+      s.count <= MAX_COUNT
+    end
+  end
+
+  step :increment, state: :Counter, returns: :u64 do
+    param :delta, :u64, min: 1, max: 100
+    body do |state, delta|
+      next_val = state.count.saturating_add(delta)
+      state.count = if next_val > MAX_COUNT
+        MAX_COUNT
+      else
+        next_val
+      end
+      state.ops = state.ops.saturating_add(1)
+      state.count
+    end
+  end
+
+  law :increment_bounded, cases: 64 do
+    forall :delta, :u64, min: 1, max: 100
+    body do |delta|
+      c = Counter.new
+      after = c.increment(delta)
+      after >= 1 && after <= MAX_COUNT
+    end
+  end
+end

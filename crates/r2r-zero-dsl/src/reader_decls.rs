@@ -241,6 +241,8 @@ pub(crate) fn parse_step<'a>(
             state_param_name: String::new(),
             body_rust: String::new(),
             has_body,
+            effect_mask: 0,
+            callees: Vec::new(),
             span: parsed.span(&call.loc),
         },
         body_blk,
@@ -297,6 +299,8 @@ pub(crate) fn parse_fn<'a>(
             params,
             body_rust: String::new(),
             has_body,
+            effect_mask: 0,
+            callees: Vec::new(),
             span: parsed.span(&call.loc),
         },
         body_blk,
@@ -355,7 +359,7 @@ pub(crate) fn parse_law<'a>(
 
     let has_body = body_blk.is_some();
     Ok((
-        ZeroLaw { name, cases, forall, body_rust: String::new(), has_body, span: parsed.span(&call.loc) },
+        ZeroLaw { name, cases, forall, body_rust: String::new(), has_body, effect_mask: 0, callees: Vec::new(), span: parsed.span(&call.loc) },
         body_blk,
     ))
 }
@@ -378,6 +382,9 @@ fn parse_type_from_call(
     pos_idx: usize,
     allow_float: bool,
 ) -> Result<ZeroType, CompileError> {
+    if let Some(res) = crate::secret_check::parse_secret_bytes_kw(parsed, call) {
+        return res;
+    }
     if let Some(bytes_node) = call.kw_get("bytes") {
         let n = parse_i128_node(bytes_node).ok_or_else(|| {
             err(parsed, &bytes_node.location(), "E-SYNTAX", "`bytes:` must be a positive integer length")
@@ -433,6 +440,9 @@ fn parse_type_node(parsed: &ParsedFile<'_>, node: &ruby_prism::Node<'_>, allow_f
             "dynamic array/list types are forbidden in Zero-Core (heap allocation is disallowed; use fixed `bytes: N` or `[:T, N]`)",
         ));
     }
+    if let Some(res) = crate::secret_check::parse_secret_bytes_type_node(parsed, node, None) {
+        return res;
+    }
     let raw = as_symbol_or_string(node).ok_or_else(|| {
         err(parsed, &node.location(), "E-SYNTAX", "type must be a symbol (e.g. `:u64`, `:bool`, `:bytes32`)")
     })?;
@@ -470,6 +480,9 @@ fn parse_type_node(parsed: &ParsedFile<'_>, node: &ruby_prism::Node<'_>, allow_f
         "i64" => Ok(ZeroType::I64),
         "usize" => Ok(ZeroType::Usize),
         _ => {
+            if let Some(res) = crate::secret_check::parse_secret_bytes_type_node(parsed, node, Some(&raw)) {
+                return res;
+            }
             if let Some(rest) = raw.strip_prefix("bytes") {
                 if let Ok(n) = rest.parse::<usize>() {
                     if (1..=4096).contains(&n) {
@@ -513,7 +526,7 @@ fn parse_value(
             }
             Ok(ZeroValue::FloatBits(v.to_bits()))
         }
-        ZeroType::Bytes(n) => {
+        ZeroType::Bytes(n) | ZeroType::SecretBytes(n) => {
             if parse_i128_node(node) == Some(0) {
                 return Ok(ZeroValue::ZeroBytes(*n));
             }

@@ -1,7 +1,9 @@
 pub mod emit;
 pub mod emit_format_ext;
+pub mod emit_front;
 mod emit_method_override;
 pub mod emit_rack_defaults;
+pub mod emit_response_cache;
 mod emit_security;
 pub mod emit_trace;
 pub mod ir;
@@ -16,7 +18,9 @@ pub use emit::{
     files as emit_files,
 };
 pub use emit_format_ext::{axum_layers_has_format_extension, emit_axum_format_extension_fn};
+pub use emit_front::{emit_axum_front_fn, emit_front_consts, front_config, FrontConfig, DEFAULT_FRONT_CACHE_MB};
 pub use emit_rack_defaults::{emit_axum_rack_defaults_fn, rack_defaults_needs_full_middleware};
+pub use emit_response_cache::{emit_response_cache_rs, emit_response_cache_rs_with_env};
 pub use emit_trace::{emit_trace_module, emit_trace_module_with_service, otel_needs_ring_hex};
 pub use ir::{LayerKind, TowerIr, TowerLayerSpec};
 pub use reader::{parse_layer_call, read, validate_layers};

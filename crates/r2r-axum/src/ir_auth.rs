@@ -9,7 +9,7 @@ fn default_key_epoch_current() -> u32 {
 }
 
 fn default_auth_secret_env() -> String {
-    "TRAX_AUTH_SECRET".to_string()
+    "SOKURYU_AUTH_SECRET".to_string()
 }
 
 fn default_token_ttl_secs() -> u64 {
@@ -29,7 +29,7 @@ fn default_credentials_path() -> String {
 }
 
 fn default_credentials_key_env() -> String {
-    "TRAX_MASTER_KEY".to_string()
+    "SOKURYU_MASTER_KEY".to_string()
 }
 
 fn default_credentials_key_file() -> Option<String> {

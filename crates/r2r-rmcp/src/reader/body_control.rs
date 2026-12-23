@@ -1,4 +1,5 @@
 use crate::reader::body_ext::escape_fmt;
+use crate::reader::secret_check::contains_secret_type;
 use crate::reader::body_lower::{format_braced, normalize_int, LExpr, McpBodyLowerer, UNRESOLVED_BINDING_TY};
 use r2r_core::body::rust_string_literal;
 use r2r_core::diagnostic::CompileError;
@@ -16,6 +17,9 @@ impl<'a> McpBodyLowerer<'a> {
         let l = self.lower_expr(&node.left(), env, None)?;
         if let Type::Opt(inner) = l.ty.clone() {
             let r = self.lower_expr(&node.right(), env, Some(&inner))?;
+            if inner.is_secret() && r.ty == Type::bool() {
+                self.reject_secret_cond(&node.left().location(), &l.ty, "||")?;
+            }
             if r.is_never {
                 return Ok(LExpr::new(
                     format!("match {} {{ Some(__v) => __v, None => {} }}", l.code, r.code),
@@ -32,6 +36,8 @@ impl<'a> McpBodyLowerer<'a> {
             }
             let code = if *inner == Type::string() {
                 format!("{}.clone().unwrap_or_else(|| {})", l.wrap(), r.as_owned_string())
+            } else if !inner.is_copy_value() {
+                format!("{}.clone().unwrap_or_else(|| {})", l.wrap(), r.code)
             } else {
                 format!("{}.unwrap_or({})", l.wrap(), r.code)
             };
@@ -48,7 +54,9 @@ impl<'a> McpBodyLowerer<'a> {
             }
             return Ok(LExpr::new(format!("{}.unwrap_or({})", l.wrap(), r.code), r.ty, true));
         }
+        self.reject_secret_cond(&node.left().location(), &l.ty, "||")?;
         let r = self.lower_expr(&node.right(), env, expected.or(Some(&Type::bool())))?;
+        self.reject_secret_cond(&node.right().location(), &r.ty, "||")?;
         Ok(LExpr::new(
             format!("({} || {})", l.wrap(), r.wrap()),
             Type::bool(),
@@ -63,6 +71,7 @@ impl<'a> McpBodyLowerer<'a> {
         expected: Option<&Type>,
     ) -> Result<LExpr, CompileError> {
         let pred = self.lower_expr(&node.predicate(), env, Some(&Type::bool()))?;
+        self.reject_secret_cond(&node.predicate().location(), &pred.ty, "if")?;
         let Some(then_stmts) = node.statements() else {
             return Err(self.bad(&node.location(), "E-BODY", "empty `if` branch"));
         };
@@ -103,6 +112,7 @@ impl<'a> McpBodyLowerer<'a> {
         expected: Option<&Type>,
     ) -> Result<LExpr, CompileError> {
         let pred = self.lower_expr(&node.predicate(), env, Some(&Type::bool()))?;
+        self.reject_secret_cond(&node.predicate().location(), &pred.ty, "unless")?;
         let Some(then_stmts) = node.statements() else {
             return Err(self.bad(&node.location(), "E-BODY", "empty `unless` branch"));
         };
@@ -146,6 +156,7 @@ impl<'a> McpBodyLowerer<'a> {
             return Err(self.bad(&node.location(), "E-BODY", "`case` requires an `else` branch"));
         };
         let subj = self.lower_expr(&pred_node, env, None)?;
+        self.reject_secret_expr(&pred_node.location(), &subj.ty, "case")?;
         let is_str = subj.ty == Type::string();
         let is_int = subj.ty.is_int();
         let is_bool = subj.ty == Type::bool();
@@ -288,6 +299,9 @@ impl<'a> McpBodyLowerer<'a> {
             } else if let Some(emb) = part.as_embedded_statements_node() {
                 if let Some(first) = emb.statements().and_then(|s| s.body().iter().next()) {
                     let val = self.lower_expr(&first, env, None)?;
+                    if contains_secret_type(&val.ty) {
+                        return Err(self.secret_leak_err(&first.location(), "cannot interpolate secret value into a string"));
+                    }
                     fmt.push_str("{}");
                     args.push(val.code);
                 }

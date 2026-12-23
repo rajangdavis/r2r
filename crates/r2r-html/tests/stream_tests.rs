@@ -357,3 +357,96 @@ fn main() {
         String::from_utf8_lossy(&exec_out.stderr)
     );
 }
+
+#[test]
+fn swar_html_escape_matches_byte_oracle_across_alignments_and_utf8() {
+    let ir = HtmlIr {
+        name: "swar_oracle".to_string(),
+        version: "0.1.0".to_string(),
+        source: "inline".to_string(),
+        options: HtmlOptions::default(),
+        layouts: vec![],
+        partials: vec![],
+        views: vec![ViewSpec {
+            name: "ping".to_string(),
+            layout: LayoutChoice::None,
+            locals: vec![LocalSpec { name: "msg".to_string(), ty: Type::string(), explicit_type: true, line: 1 }],
+            template: String::new(),
+            nodes: parse_template("ping.html", "ping", "<p>{{ msg }}</p>").unwrap(),
+            line: 1,
+        }],
+        tagged_enums: vec![],
+        newtypes: vec![],
+        resource_budget: None,
+        locales: Default::default(),
+    };
+    let views_rs = emit_views_rs(&ir);
+    let tmp_dir = std::env::temp_dir().join(format!("r2r_html_swar_oracle_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(tmp_dir.join("views.rs"), &views_rs).unwrap();
+    let test_rs = tmp_dir.join("swar_test.rs");
+    let test_bin = tmp_dir.join("swar_test_bin");
+    let harness = r##"mod views;
+
+fn ref_escape(s: &str) -> String {
+    String::from_utf8(ref_escape_bytes(s)).unwrap()
+}
+
+fn ref_escape_bytes(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            b'"' => out.extend_from_slice(b"&quot;"),
+            b'\'' => out.extend_from_slice(b"&#x27;"),
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
+fn check_both(input: &str) {
+    let mut s_out = String::new();
+    views::write_escaped_html(&mut s_out, input);
+    assert_eq!(s_out, ref_escape(input), "write_escaped_html mismatch for {input:?}");
+    let mut b_out = Vec::new();
+    views::write_escaped_html_bytes(&mut b_out, input);
+    assert_eq!(b_out, ref_escape_bytes(input), "write_escaped_html_bytes mismatch for {input:?}");
+}
+
+#[test]
+fn swar_oracle_exhaustive_cases() {
+    let clean: String = (0..64).map(|i| (b'a' + (i % 26)) as char).collect();
+    for len in 0..=64 {
+        check_both(&clean[..len]);
+    }
+    for sp in ['&', '<', '>', '"', '\''] {
+        for offset in 0..16 {
+            let mut s = "abcdefgh01234567".to_string();
+            s.insert(offset, sp);
+            check_both(&s);
+        }
+        check_both(&sp.to_string().repeat(19));
+    }
+    check_both("&<>\"'");
+    check_both("01234567&<>\"'89!@#$%^*()-_=+[]{}|;:,./?~ ");
+    check_both("速流 🦀🔥 a&b <c> \"d\" 'e' 速流速流速流");
+    check_both("1234567速流<🦀>89&'\"🔥");
+}
+"##;
+    std::fs::write(&test_rs, harness).unwrap();
+    let build = Command::new("rustc")
+        .args(["--edition", "2021", "--test", "-D", "warnings"])
+        .arg(&test_rs)
+        .arg("-o")
+        .arg(&test_bin)
+        .output()
+        .expect("rustc must run");
+    assert!(build.status.success(), "swar oracle compile failed:\n{}", String::from_utf8_lossy(&build.stderr));
+    let exec_out = Command::new(&test_bin).output().expect("swar oracle must run");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(exec_out.status.success(), "swar oracle failed:\n{}", String::from_utf8_lossy(&exec_out.stdout));
+}

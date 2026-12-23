@@ -43,12 +43,13 @@ impl ConnectedServerSpec {
                     name: name.to_string(),
                     params: params
                         .iter()
-                        .map(|(n, ty)| BindingParam { name: (*n).to_string(), ty: *ty })
+                        .map(|(n, ty)| BindingParam { name: (*n).to_string(), ty: ty.clone() })
                         .collect(),
                     returns: ret,
                     rust,
                     effect: true,
                     fallible: false,
+                    is_async: false,
                     cx: false,
                     background: false,
                 },

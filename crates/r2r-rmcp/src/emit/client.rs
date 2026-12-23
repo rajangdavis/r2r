@@ -307,7 +307,7 @@ fn client_base_type(ty: &Type) -> String {
         Type::Map(inner) => format!("std::collections::BTreeMap<String, {}>", client_base_type(inner)),
         Type::Opt(inner) => format!("Option<{}>", client_base_type(inner)),
         Type::Enum { scalar, .. } | Type::Newtype { inner: scalar, .. } => scalar.as_rust().to_string(),
-        Type::Struct(_) | Type::TaggedEnum(_) | Type::Opaque(_) => "serde_json::Value".to_string(),
+        Type::Struct(_) | Type::TaggedEnum(_) | Type::Opaque(_) | Type::Secret(_) => "serde_json::Value".to_string(),
         Type::Result(_, _) | Type::Nil | Type::Unit | Type::IntLit => "serde_json::Value".to_string(),
     }
 }

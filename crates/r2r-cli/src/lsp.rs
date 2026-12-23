@@ -5,11 +5,13 @@
 //! and semantic tokens.
 
 #[path = "lsp_codec.rs"]
-mod lsp_codec;
+pub(crate) mod lsp_codec;
 #[path = "lsp_features.rs"]
-mod lsp_features;
+pub(crate) mod lsp_features;
 #[path = "lsp_workspace.rs"]
-mod lsp_workspace;
+pub(crate) mod lsp_workspace;
+#[path = "lsp/status.rs"]
+mod status;
 
 use lsp_codec::{
     normalize_lsp_range, span_to_lsp_range, transition, LifecycleAction, LspPhase,
@@ -37,6 +39,7 @@ pub struct LspState {
     suite: InvariantSuite,
     published: BTreeMap<String, BTreeSet<String>>,
     reflections: BTreeMap<PathBuf, ReflectionTable>,
+    raw_diagnostics: BTreeMap<String, Vec<Diagnostic>>,
 }
 
 impl Default for LspState {
@@ -53,6 +56,7 @@ impl LspState {
             suite: crate::runtime::default_suite(),
             published: BTreeMap::new(),
             reflections: BTreeMap::new(),
+            raw_diagnostics: BTreeMap::new(),
         }
     }
 }
@@ -87,7 +91,13 @@ fn source_for_path(target: Option<&Path>, open_path: &Path, open_text: &str, ove
     std::fs::read_to_string(t).unwrap_or_default()
 }
 
-fn diagnostic_value(d: &Diagnostic, open_path: &Path, open_text: &str, overlay: &BTreeMap<PathBuf, String>) -> Value {
+fn related_span(src: &str, line: usize, col: usize) -> r2r_core::Span {
+    let line_str = src.split('\n').nth(line.saturating_sub(1)).map(|l| l.strip_suffix('\r').unwrap_or(l)).unwrap_or("");
+    let tok_len = line_str.chars().skip(col.saturating_sub(1)).take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '?' | '!')).count().max(1);
+    r2r_core::Span { line: line.max(1), col: col.max(1), end_line: line.max(1), end_col: col.max(1) + tok_len }
+}
+
+fn diagnostic_value(d: &Diagnostic, open_path: &Path, open_uri: &str, open_text: &str, documents: &BTreeMap<String, String>, overlay: &BTreeMap<PathBuf, String>) -> Value {
     let severity = match d.severity { Severity::Error => 1, Severity::Warning => 2, Severity::Notice => 3 };
     let code = d.code.as_deref().unwrap_or("E-R2R");
     let (sl, sc, el, ec) = match d.span {
@@ -98,7 +108,18 @@ fn diagnostic_value(d: &Diagnostic, open_path: &Path, open_text: &str, overlay: 
         }
         None => (0, 0, 0, 1),
     };
-    lsp_diag(sl, sc, el, ec, severity, code, "r2r", d.message.clone())
+    let mut val = lsp_diag(sl, sc, el, ec, severity, code, "r2r", d.message.clone());
+    if !d.related.is_empty() {
+        let rels: Vec<Value> = d.related.iter().map(|rel| {
+            let rel_target = (!rel.path.is_empty()).then(|| Path::new(rel.path.as_str()));
+            let rel_uri = resolve_diag_uri(rel_target, open_path, open_uri, documents);
+            let rel_src = source_for_path(rel_target, open_path, open_text, overlay);
+            let (rsl, rsc, rel_el, rel_ec) = span_to_lsp_range(&rel_src, &related_span(&rel_src, rel.line, rel.col));
+            json!({ "location": { "uri": rel_uri, "range": { "start": { "line": rsl, "character": rsc }, "end": { "line": rel_el, "character": rel_ec } } }, "message": rel.message })
+        }).collect();
+        val["relatedInformation"] = Value::Array(rels);
+    }
+    val
 }
 
 /// Fuel-bounded Tier-0 law diagnostics for core / zero_core units.
@@ -147,6 +168,7 @@ fn resolve_diag_uri(
 
 fn push_diagnostic(
     map: &mut BTreeMap<String, Vec<Value>>,
+    raw: &mut BTreeMap<String, Vec<Diagnostic>>,
     d: &Diagnostic,
     open_path: &Path,
     open_uri: &str,
@@ -156,7 +178,8 @@ fn push_diagnostic(
 ) {
     let target = d.path.as_deref().map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
     let uri = resolve_diag_uri(target.as_deref(), open_path, open_uri, documents);
-    map.entry(uri).or_default().push(diagnostic_value(d, open_path, open_text, overlay));
+    map.entry(uri.clone()).or_default().push(diagnostic_value(d, open_path, open_uri, open_text, documents, overlay));
+    raw.entry(uri).or_default().push(d.clone());
 }
 
 fn build_overlay(documents: &BTreeMap<String, String>, open_path: &Path, text: &str) -> BTreeMap<PathBuf, String> {
@@ -175,8 +198,9 @@ fn compile_group(
     open_path: &Path,
     open_uri: &str,
     text: &str,
-) -> (String, BTreeMap<String, Vec<Value>>) {
+) -> (String, BTreeMap<String, Vec<Value>>, BTreeMap<String, Vec<Diagnostic>>) {
     let mut map: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut raw: BTreeMap<String, Vec<Diagnostic>> = BTreeMap::new();
     map.insert(open_uri.to_string(), Vec::new());
     let overlay = build_overlay(&state.documents, open_path, text);
     let key_path = canon(open_path);
@@ -190,12 +214,13 @@ fn compile_group(
     if !is_nsh {
         if let Err(err) = r2r_core::prism_util::ParsedFile::parse(&*open_path.to_string_lossy(), text) {
             let syntax: Vec<Value> = err.diagnostics.iter()
-                .map(|d| diagnostic_value(d, open_path, text, &overlay)).collect();
+                .map(|d| diagnostic_value(d, open_path, open_uri, text, &state.documents, &overlay)).collect();
             map.insert(open_uri.to_string(), syntax);
-            return (group, map);
+            raw.insert(open_uri.to_string(), err.diagnostics);
+            return (group, map, raw);
         }
     }
-    if roots.is_empty() { return (group, map); }
+    if roots.is_empty() { return (group, map, raw); }
     let policy = CompilePolicy::default();
     for root in roots {
         let source = source_for_path(Some(&root), open_path, text, &overlay);
@@ -204,11 +229,19 @@ fn compile_group(
             state.registry.check_unit(&root.to_string_lossy(), &source, &policy, &state.suite)
         });
         match checked {
-            Ok(unit) => { state.reflections.insert(canon(&root), unit.reflection); }
+            Ok(unit) => {
+                state.reflections.insert(canon(&root), unit.reflection);
+                let warnings = with_source_overlay(&overlay, || {
+                    state.registry.lint_unit(&root.to_string_lossy(), &source)
+                });
+                for w in &warnings {
+                    push_diagnostic(&mut map, &mut raw, w, open_path, open_uri, text, &state.documents, &overlay);
+                }
+            }
             Err(err) => {
                 state.reflections.remove(&canon(&root));
                 for d in &err.diagnostics {
-                    push_diagnostic(&mut map, d, open_path, open_uri, text, &state.documents, &overlay);
+                    push_diagnostic(&mut map, &mut raw, d, open_path, open_uri, text, &state.documents, &overlay);
                 }
             }
         }
@@ -216,8 +249,11 @@ fn compile_group(
         for law in law_diagnostics(&source) {
             map.entry(law_uri.clone()).or_default().push(law);
         }
+        for bd in status::boundary_diagnostics(&root, &source) {
+            map.entry(law_uri.clone()).or_default().push(bd);
+        }
     }
-    (group, map)
+    (group, map, raw)
 }
 
 fn announce(uri: &str, diagnostics: Vec<Value>) -> Value {
@@ -231,12 +267,16 @@ fn publish(state: &mut LspState, uri: &str, text: &str) -> Vec<Value> {
     if !is_rbst(&path) { return vec![announce(uri, Vec::new())]; }
     state.workspace.adopt_root(&path, &state.registry);
     state.workspace.index_text(&path, text, &state.registry);
-    let (group, mut notes) = compile_group(state, &path, uri, text);
+    let (group, mut notes, mut raw_notes) = compile_group(state, &path, uri, text);
     notes.entry(uri.to_string()).or_default();
     if let Some(old) = state.published.remove(&group) {
         for stale in old {
             if !notes.get(&stale).is_some_and(|d| !d.is_empty()) { notes.insert(stale, Vec::new()); }
         }
+    }
+    for u in notes.keys() {
+        let ds = raw_notes.remove(u).unwrap_or_default();
+        if ds.is_empty() { state.raw_diagnostics.remove(u); } else { state.raw_diagnostics.insert(u.clone(), ds); }
     }
     let keep: BTreeSet<String> = notes.iter().filter(|(_, d)| !d.is_empty()).map(|(u, _)| u.clone()).collect();
     if !keep.is_empty() { state.published.insert(group, keep); }
@@ -308,7 +348,7 @@ pub fn process_lsp_message(state: &mut LspState, msg: &Value) -> Vec<Value> {
         "initialize" => {
             state.workspace.set_root(initialize_root(params));
             response(id, json!({
-                "capabilities": lsp_features::capabilities(),
+                "capabilities": status::extend_capabilities(lsp_features::capabilities()),
                 "serverInfo": { "name": "r2r-lsp", "version": env!("CARGO_PKG_VERSION") }
             }))
         }
@@ -353,6 +393,7 @@ pub fn process_lsp_message(state: &mut LspState, msg: &Value) -> Vec<Value> {
         "textDocument/didClose" => {
             let Some(uri) = text_document_uri(params) else { return Vec::new() };
             state.documents.remove(uri);
+            state.raw_diagnostics.remove(uri);
             state.published.retain(|_, set| { set.remove(uri); !set.is_empty() });
             if let Some(p) = uri_to_path(uri) {
                 state.workspace.reindex_or_remove(Path::new(&p), &state.registry);
@@ -363,7 +404,28 @@ pub fn process_lsp_message(state: &mut LspState, msg: &Value) -> Vec<Value> {
             let Some(uri) = text_document_uri(params) else { return error(id, -32602, "missing uri") };
             let text = document_text(state, uri);
             let refl = reflection_for_uri(state, uri, &text);
-            response(id, lsp_features::hover(&mut state.workspace, &state.registry, uri, &text, params, refl.as_ref()))
+            let base = lsp_features::hover(&mut state.workspace, &state.registry, uri, &text, params, refl.as_ref());
+            let out = uri_to_path(uri).map(PathBuf::from).filter(|p| is_rbst(p)).map_or(base.clone(), |p| {
+                let diags = state.raw_diagnostics.get(uri).map(Vec::as_slice).unwrap_or(&[]);
+                status::enrich_hover(base, &p, &text, refl.as_ref(), diags, params)
+            });
+            response(id, out)
+        }
+        "textDocument/codeLens" => {
+            let Some(uri) = text_document_uri(params) else { return error(id, -32602, "missing uri") };
+            let Some(p) = uri_to_path(uri).map(PathBuf::from).filter(|p| is_rbst(p)) else { return response(id, json!([])) };
+            let text = document_text(state, uri);
+            let refl = reflection_for_uri(state, uri, &text);
+            let diags = state.raw_diagnostics.get(uri).map(Vec::as_slice).unwrap_or(&[]);
+            response(id, status::code_lenses(&p, &text, refl.as_ref(), diags))
+        }
+        "textDocument/inlayHint" => {
+            let Some(uri) = text_document_uri(params) else { return error(id, -32602, "missing uri") };
+            let Some(p) = uri_to_path(uri).map(PathBuf::from).filter(|p| is_rbst(p)) else { return response(id, json!([])) };
+            let text = document_text(state, uri);
+            let refl = reflection_for_uri(state, uri, &text);
+            let diags = state.raw_diagnostics.get(uri).map(Vec::as_slice).unwrap_or(&[]);
+            response(id, status::inlay_hints(&p, &text, refl.as_ref(), diags, params))
         }
         "textDocument/definition" => {
             let Some(uri) = text_document_uri(params) else { return error(id, -32602, "missing uri") };
@@ -385,6 +447,18 @@ pub fn process_lsp_message(state: &mut LspState, msg: &Value) -> Vec<Value> {
             let Some(p) = uri_to_path(uri) else { return response(id, json!({ "data": [] })) };
             let text = document_text(state, uri);
             response(id, lsp_features::semantic_tokens_full(Path::new(&p), &text))
+        }
+        "textDocument/codeAction" => {
+            let Some(uri) = text_document_uri(params) else { return error(id, -32602, "missing uri") };
+            let text = document_text(state, uri);
+            let diags = state.raw_diagnostics.get(uri).map(Vec::as_slice).unwrap_or(&[]);
+            response(id, lsp_features::code_actions(uri, &text, diags, params))
+        }
+        "textDocument/formatting" => {
+            let Some(uri) = text_document_uri(params) else { return error(id, -32602, "missing uri") };
+            let Some(p) = uri_to_path(uri) else { return response(id, json!([])) };
+            let text = document_text(state, uri);
+            response(id, lsp_features::format_document(Path::new(&p), &text))
         }
         "workspace/symbol" => {
             let query = params.get("query").and_then(Value::as_str).unwrap_or("");

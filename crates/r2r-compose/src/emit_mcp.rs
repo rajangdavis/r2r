@@ -218,6 +218,7 @@ pub(crate) fn emit_synthesized_mcp_cli(
         dev_deps: BTreeMap::new(),
         features: BTreeMap::new(),
         assets: BTreeMap::new(),
+        binary_assets: BTreeMap::new(),
         entry_fn: "run".to_string(),
         entry_from_fn: Some("run_from".to_string()),
         entry_async: false,

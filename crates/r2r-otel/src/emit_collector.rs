@@ -40,7 +40,7 @@ CREATE INDEX IF NOT EXISTS idx_otel_spans_start_ns ON otel_spans (start_time_uni
 fn normalize_mount_prefix(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "/" {
-        "/trax/traces".to_string()
+        "/sokuryu/traces".to_string()
     } else if trimmed.starts_with('/') {
         trimmed.to_string()
     } else {
@@ -93,8 +93,8 @@ pub fn collector_allowed() -> bool {
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("production"))
     };
-    if is_prod("TRAX_ENV") || is_prod("R2R_ENV") {
-        std::env::var("TRAX_TRACES_ALLOW_PROD")
+    if is_prod("SOKURYU_ENV") || is_prod("R2R_ENV") {
+        std::env::var("SOKURYU_TRACES_ALLOW_PROD")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
     } else {

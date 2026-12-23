@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 static PROC_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -54,7 +56,9 @@ pub struct OpenFlags(pub u32);
 
 impl OpenFlags {
     pub const SQLITE_OPEN_READ_ONLY: Self = Self(1);
-    pub const SQLITE_OPEN_NO_MUTEX: Self = Self(2);
+    pub const SQLITE_OPEN_READ_WRITE: Self = Self(2);
+    pub const SQLITE_OPEN_CREATE: Self = Self(4);
+    pub const SQLITE_OPEN_NO_MUTEX: Self = Self(8);
 }
 
 impl BitOr for OpenFlags {
@@ -100,6 +104,15 @@ pub trait Params {}
 impl Params for () {}
 impl Params for &[(&str, &dyn ToSql)] {}
 impl Params for &[&dyn ToSql] {}
+pub struct ParamsFromIter<I>(pub I);
+impl<I> Params for ParamsFromIter<I> {}
+pub fn params_from_iter<I>(iter: I) -> ParamsFromIter<I>
+where
+    I: IntoIterator,
+    I::Item: ToSql,
+{
+    ParamsFromIter(iter)
+}
 impl<const N: usize> Params for [&str; N] {}
 macro_rules! impl_tuple_params {
     ($($T:ident),+) => {
@@ -174,18 +187,25 @@ impl<'conn> Transaction<'conn> {
     pub fn commit(self) -> Result<()> { Ok(()) }
 }
 
+pub mod hooks {
+    pub struct Wal;
+}
+
 pub struct Connection;
 impl Connection {
+    pub fn wal_hook(&mut self, _hook: Option<fn(&mut hooks::Wal, std::os::raw::c_int) -> Result<()>>) -> Result<()> { Ok(()) }
     pub fn open_in_memory() -> Result<Self> { Ok(Self) }
     pub fn open<P: AsRef<std::path::Path>>(_p: P) -> Result<Self> { Ok(Self) }
     pub fn open_with_flags<P: AsRef<std::path::Path>>(_p: P, _f: OpenFlags) -> Result<Self> { Ok(Self) }
     pub fn execute_batch(&self, _sql: &str) -> Result<()> { Ok(()) }
     pub fn execute<P: Params>(&self, _sql: &str, _p: P) -> Result<usize> { Ok(1) }
+    pub fn last_insert_rowid(&self) -> i64 { 1 }
     pub fn query_row<T, P: Params, F: FnOnce(&Row<'_>) -> Result<T>>(&self, _sql: &str, _p: P, f: F) -> Result<T> {
         let r = Row(std::marker::PhantomData);
         f(&r)
     }
     pub fn prepare(&self, _sql: &str) -> Result<Statement<'_>> { Ok(Statement(std::marker::PhantomData)) }
+    pub fn set_prepared_statement_cache_capacity(&self, _cap: usize) {}
     pub fn prepare_cached(&self, _sql: &str) -> Result<CachedStatement<'_>> { Ok(CachedStatement(std::marker::PhantomData)) }
     pub fn transaction(&mut self) -> Result<Transaction<'_>> { Ok(Transaction(self)) }
     pub fn transaction_with_behavior(&mut self, _behavior: TransactionBehavior) -> Result<Transaction<'_>> { Ok(Transaction(self)) }
@@ -201,6 +221,10 @@ use std::future::{ready, Ready};
 pub struct Error(pub String);
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}", self.0) }
+}
+
+pub trait ConnectOptions: Sized {
+    fn disable_statement_logging(self) -> Self { self }
 }
 
 pub trait Database: Sized {
@@ -446,7 +470,10 @@ pub mod mysql {
 
     pub struct MySqlQueryResult;
     impl MySqlQueryResult {
-        pub fn rows_affected(&self) -> u64 { 1 }
+        pub fn rows_affected(&self) -> u64 {
+            1
+        }
+        pub fn last_insert_id(&self) -> u64 { 1 }
     }
 
     pub struct MySqlConnection;
@@ -476,11 +503,22 @@ pub mod mysql {
         pub fn commit(self) -> Ready<Result<(), Error>> { ready(Ok(())) }
     }
 
+    pub struct MySqlConnectOptions;
+    impl std::str::FromStr for MySqlConnectOptions {
+        type Err = Error;
+        fn from_str(_s: &str) -> Result<Self, Self::Err> { Ok(Self) }
+    }
+    impl ConnectOptions for MySqlConnectOptions {}
+
     pub struct MySqlPoolOptions;
     impl MySqlPoolOptions {
         pub fn new() -> Self { Self }
         pub fn max_connections(self, _n: u32) -> Self { self }
+        pub fn test_before_acquire(self, _v: bool) -> Self { self }
+        pub fn idle_timeout(self, _d: Option<std::time::Duration>) -> Self { self }
+        pub fn max_lifetime(self, _d: Option<std::time::Duration>) -> Self { self }
         pub fn connect(self, _url: &str) -> Ready<Result<MySqlPool, Error>> { ready(Ok(MySqlPool)) }
+        pub fn connect_with(self, _opts: MySqlConnectOptions) -> Ready<Result<MySqlPool, Error>> { ready(Ok(MySqlPool)) }
     }
 }
 
@@ -553,23 +591,69 @@ pub mod postgres {
         pub fn commit(self) -> Ready<Result<(), Error>> { ready(Ok(())) }
     }
 
+    pub struct PgConnectOptions;
+    impl std::str::FromStr for PgConnectOptions {
+        type Err = Error;
+        fn from_str(_s: &str) -> Result<Self, Self::Err> { Ok(Self) }
+    }
+    impl ConnectOptions for PgConnectOptions {}
+
     pub struct PgPoolOptions;
     impl PgPoolOptions {
         pub fn new() -> Self { Self }
         pub fn max_connections(self, _n: u32) -> Self { self }
+        pub fn test_before_acquire(self, _v: bool) -> Self { self }
+        pub fn idle_timeout(self, _d: Option<std::time::Duration>) -> Self { self }
+        pub fn max_lifetime(self, _d: Option<std::time::Duration>) -> Self { self }
         pub fn connect(self, _url: &str) -> Ready<Result<PgPool, Error>> { ready(Ok(PgPool)) }
+        pub fn connect_with(self, _opts: PgConnectOptions) -> Ready<Result<PgPool, Error>> { ready(Ok(PgPool)) }
     }
 }
 "#;
+
+pub const TOKIO_STUB: &str = r#"
+#[macro_export]
+macro_rules! try_join {
+    ($a:expr, $b:expr $(,)?) => {
+        async {
+            match ($a).await {
+                ::core::result::Result::Ok(__a) => match ($b).await {
+                    ::core::result::Result::Ok(__b) => ::core::result::Result::Ok((__a, __b)),
+                    ::core::result::Result::Err(__e) => ::core::result::Result::Err(__e),
+                },
+                ::core::result::Result::Err(__e) => ::core::result::Result::Err(__e),
+            }
+        }
+        .await
+    };
+}
+"#;
+
+static TOKIO_RLIB: OnceLock<PathBuf> = OnceLock::new();
+
+fn tokio_stub_rlib() -> &'static PathBuf {
+    TOKIO_RLIB.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("r2r_sql_tokio_stub_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let rs = dir.join("tokio.rs");
+        fs::write(&rs, TOKIO_STUB).unwrap();
+        let st = Command::new("rustc")
+            .args(["--edition", "2021", "--crate-type", "lib", "--crate-name", "tokio", "-A", "warnings", "--out-dir", dir.to_str().unwrap(), rs.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "tokio stub failed: {}", String::from_utf8_lossy(&st.stderr));
+        dir.join("libtokio.rlib")
+    })
+}
 
 pub const SERDE_PROC_MACRO_STUB: &str = r#"
 extern crate proc_macro;
 use proc_macro::TokenStream;
 
-#[proc_macro_derive(Serialize)]
+#[proc_macro_derive(Serialize, attributes(serde))]
 pub fn derive_serialize(_input: TokenStream) -> TokenStream { TokenStream::new() }
 
-#[proc_macro_derive(Deserialize)]
+#[proc_macro_derive(Deserialize, attributes(serde))]
 pub fn derive_deserialize(_input: TokenStream) -> TokenStream { TokenStream::new() }
 "#;
 
@@ -613,6 +697,7 @@ pub fn check_unmodified_db_with_serde_proc_macro(
 
     let serde_so = fs::read_dir(&out).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("libserde")).unwrap();
     let adapter_rlib = out.join(format!("lib{adapter_crate}.rlib"));
+    let tokio_rlib = tokio_stub_rlib();
     let target_rlib = out.join(format!("lib{tag}.rlib"));
 
     let st_target = Command::new("rustc")
@@ -621,6 +706,7 @@ pub fn check_unmodified_db_with_serde_proc_macro(
             "-L", &format!("dependency={}", out.display()),
             "--extern", &format!("serde={}", serde_so.display()),
             "--extern", &format!("{adapter_crate}={}", adapter_rlib.display()),
+            "--extern", &format!("tokio={}", tokio_rlib.display()),
             "-o", target_rlib.to_str().unwrap(),
             target_rs.to_str().unwrap(),
         ])
@@ -639,6 +725,7 @@ pub fn check_unmodified_db_with_serde_proc_macro(
             "-L", &format!("dependency={}", out.display()),
             "--extern", &format!("serde={}", serde_so.display()),
             "--extern", &format!("{adapter_crate}={}", adapter_rlib.display()),
+            "--extern", &format!("tokio={}", tokio_rlib.display()),
             "-o", target_bin.to_str().unwrap(),
             main_rs.to_str().unwrap(),
         ])

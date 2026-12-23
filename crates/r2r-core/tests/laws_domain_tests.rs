@@ -1,10 +1,5 @@
-use r2r_core::anneal_emit::{
-    audit_receipt_v3_for_profile, preflight_bundle, skip_live_anneal_requested,
-    verify_bundle_with_cargo_anneal, AnnealProfile, AnnealRunStatus,
-};
 use r2r_core::laws_domain::{
-    compile, emit_laws_anneal_bundle, has_v1_lean_roots, has_v2_memory_constructs,
-    v1_root_name, v2_root_name, AnnealEligibility, LawsDomain,
+    compile, has_v1_lean_roots, has_v2_memory_constructs, AnnealEligibility, LawsDomain,
 };
 use r2r_core::{Domain, Profiler};
 use std::fs;
@@ -166,8 +161,8 @@ fn full_body_compiler_and_rustc_lib_cdylib_oracle() {
     assert_eq!(refl.root_keyword, "laws");
     assert_eq!(refl.unit_name, "ledger_math");
     assert_eq!(refl.version, "0.2.0");
-    assert!(refl.pure_dsl);
-    assert_eq!(refl.rust_items_count, 0);
+    assert!(!refl.pure_dsl, "units emitting C-ABI Fiddle shims must not claim pure_dsl=true");
+    assert_eq!(refl.rust_items_count, 3);
     assert_eq!(refl.types.len(), 3);
     assert_eq!(refl.entrypoints.len(), 8);
     assert_eq!(refl.laws.len(), 4);
@@ -339,129 +334,15 @@ end
     let heap_ir = compile("heap_only.rbst", heap_only).expect("heap unit compiles");
     assert!(!has_v1_lean_roots(&heap_ir));
     assert!(!has_v2_memory_constructs(&heap_ir));
-    let err_v1 = emit_laws_anneal_bundle(&heap_ir, AnnealProfile::V1Scalar).expect_err("must fail closed for v1");
-    assert!(err_v1.contains("Proptest + Kani only"), "unexpected v1 err: {err_v1}");
-    let err_v2 = emit_laws_anneal_bundle(&heap_ir, AnnealProfile::V2Memory).expect_err("must fail closed for v2");
-    assert!(err_v2.contains("Proptest + Kani only"), "unexpected v2 err: {err_v2}");
+    let heap_refl = r2r_core::laws_domain::build_reflection(&heap_ir);
+    assert!(!heap_refl.pure_dsl, "avg(f64, f64) emits 1 C-ABI shim");
+    assert_eq!(heap_refl.rust_items_count, 1);
+    let no_abi_ir = compile("no_abi.rbst", "laws \"no_abi\" do\n  # : (String) -> String\n  def id_str(s)\n    s\n  end\nend\n").unwrap();
+    let no_abi_refl = r2r_core::laws_domain::build_reflection(&no_abi_ir);
+    assert!(no_abi_refl.pure_dsl, "unit with 0 C-ABI shims stays pure_dsl=true");
+    assert_eq!(no_abi_refl.rust_items_count, 0);
 }
 
-const V1_PURE_SPEC: &str = r#"
-laws "scalar_guard" do
-  newtype :Limit, :i64, min: 1, max: 1000
-
-  # : (i64, i64, i64) -> i64
-  def clamp_bound(x, lo, hi)
-    if x < lo
-      lo
-    elsif x > hi
-      hi
-    else
-      x
-    end
-  end
-
-  law :bound_order, forall: { x: { type: :i64, min: -500, max: 500 } }, cases: 64 do |x|
-    v = clamp_bound(x, 0, 100)
-    v >= 0 && v <= 100
-  end
-end
-"#;
-
-const V2_STRUCT_SPEC: &str = r#"
-laws "packet_guard" do
-  struct :Header do
-    field :version, :i32
-    field :length, :i64
-    field :ok, :bool
-  end
-
-  # : (Header) -> bool
-  def valid_header?(h)
-    h.ok && h.version >= 1 && h.length >= 0
-  end
-
-  law :header_law, forall: :Header, cases: 32 do |h|
-    valid_header?(h) == (h.ok && h.version >= 1 && h.length >= 0)
-  end
-end
-"#;
-
-#[test]
-fn anneal_v1_preflight_rustc_and_live_positive_plus_mutant_kill() {
-    let ir = compile("scalar_guard.rbst", V1_PURE_SPEC).expect("v1 compiles");
-    assert!(has_v1_lean_roots(&ir));
-    let bundle = emit_laws_anneal_bundle(&ir, AnnealProfile::V1Scalar).expect("v1 bundle");
-    assert_eq!(bundle.roots, vec![v1_root_name("scalar_guard")]);
-    preflight_bundle(&bundle).expect("v1 preflight ok");
-
-    let dir = temp_dir("anneal_v1");
-    let rlib = rustc_compile(&dir.0, &bundle.crate_name, "lib", &bundle.rust_source);
-    let driver = format!("fn main() {{ println!(\"{{}}\", {}::{}()); }}\n", bundle.crate_name, v1_root_name("scalar_guard"));
-    assert_eq!(run_driver(&dir.0, &bundle.crate_name, &rlib, &driver).trim(), "1");
-
-    // Real Ruby V1 mutant: break clamp_bound upper clamp (`elsif x > hi` returns `x` instead of `hi`).
-    let mutated_ruby = V1_PURE_SPEC.replacen("elsif x > hi\n      hi", "elsif x > hi\n      x", 1);
-    assert_ne!(mutated_ruby, V1_PURE_SPEC, "v1 Ruby mutation must take effect");
-    let mut_ir = compile("scalar_guard_mut.rbst", &mutated_ruby).expect("mutated v1 Ruby compiles");
-    let mutant = emit_laws_anneal_bundle(&mut_ir, AnnealProfile::V1Scalar).expect("mutated v1 bundle");
-    preflight_bundle(&mutant).expect("mutated v1 bundle passes preflight");
-    let mut_dir = temp_dir("anneal_v1_mut_exec");
-    let mut_rlib = rustc_compile(&mut_dir.0, &mutant.crate_name, "lib", &mutant.rust_source);
-    assert_eq!(run_driver(&mut_dir.0, &mutant.crate_name, &mut_rlib, &driver).trim(), "0", "real Ruby V1 mutant must return 0");
-
-    if skip_live_anneal_requested() {
-        return;
-    }
-    let v1_dir = temp_dir("live_v1");
-    let live = verify_bundle_with_cargo_anneal(&bundle, &v1_dir.0);
-    assert_eq!(live.status, AnnealRunStatus::Verified, "live v1 failed: {}", live.detail);
-    let audit = live.audit.expect("v1 receipt audit");
-    assert!(audit.valid && audit.untainted, "v1 audit failed: {:?}", audit.errors);
-
-    let v1_mut_dir = temp_dir("live_v1_mut");
-    let killed = verify_bundle_with_cargo_anneal(&mutant, &v1_mut_dir.0);
-    assert_eq!(killed.status, AnnealRunStatus::Failed, "real Ruby v1 mutant must be killed: {}", killed.detail);
-}
-
-#[test]
-fn anneal_v2_preflight_rustc_and_live_positive_plus_mutant_kill() {
-    let ir = compile("packet_guard.rbst", V2_STRUCT_SPEC).expect("v2 compiles");
-    assert!(has_v2_memory_constructs(&ir));
-    let bundle = emit_laws_anneal_bundle(&ir, AnnealProfile::V2Memory).expect("v2 bundle");
-    assert_eq!(bundle.roots, vec![v2_root_name("packet_guard")]);
-    preflight_bundle(&bundle).expect("v2 preflight ok");
-
-    let dir = temp_dir("anneal_v2");
-    let rlib = rustc_compile(&dir.0, &bundle.crate_name, "lib", &bundle.rust_source);
-    let driver = format!("fn main() {{ println!(\"{{}}\", {}::{}(&[1u8, 2, 3])); }}\n", bundle.crate_name, v2_root_name("packet_guard"));
-    assert_eq!(run_driver(&dir.0, &bundle.crate_name, &rlib, &driver).trim(), "1");
-
-    // Real Ruby V2 mutant: break valid_header? (`h.version >= 1` -> `h.version >= 2`) while header_law expects `>= 1`.
-    let mutated_ruby = V2_STRUCT_SPEC.replacen("h.ok && h.version >= 1", "h.ok && h.version >= 2", 1);
-    assert_ne!(mutated_ruby, V2_STRUCT_SPEC, "v2 Ruby mutation must take effect");
-    let mut_ir = compile("packet_guard_mut.rbst", &mutated_ruby).expect("mutated v2 Ruby compiles");
-    let mutant = emit_laws_anneal_bundle(&mut_ir, AnnealProfile::V2Memory).expect("mutated v2 bundle");
-    preflight_bundle(&mutant).expect("mutated v2 bundle passes preflight");
-    let mut_dir = temp_dir("anneal_v2_mut_exec");
-    let mut_rlib = rustc_compile(&mut_dir.0, &mutant.crate_name, "lib", &mutant.rust_source);
-    assert_eq!(run_driver(&mut_dir.0, &mutant.crate_name, &mut_rlib, &driver).trim(), "0", "real Ruby V2 mutant must return 0");
-
-    if skip_live_anneal_requested() {
-        return;
-    }
-    let v2_dir = temp_dir("live_v2");
-    let live = verify_bundle_with_cargo_anneal(&bundle, &v2_dir.0);
-    assert_eq!(live.status, AnnealRunStatus::Verified, "live v2 failed: {}", live.detail);
-    let receipt = live.receipt.expect("v2 receipt");
-    let receipt_json = serde_json::to_string(&receipt).expect("serialize receipt");
-    let audit = audit_receipt_v3_for_profile(&receipt_json, AnnealProfile::V2Memory);
-    assert!(audit.valid && audit.untainted, "v2 audit failed: {:?}", audit.errors);
-    assert!(receipt.assumptions.iter().any(|a| a.to_ascii_lowercase().contains("profile v2")), "missing profile v2 assumption");
-
-    let v2_mut_dir = temp_dir("live_v2_mut");
-    let killed = verify_bundle_with_cargo_anneal(&mutant, &v2_mut_dir.0);
-    assert_eq!(killed.status, AnnealRunStatus::Failed, "real Ruby v2 mutant must be killed: {}", killed.detail);
-}
 
 #[test]
 fn transitive_helper_eligibility_recursion_and_nested_v1_inlining() {
@@ -504,40 +385,5 @@ end
             f.eligibility
         );
     }
-    assert!(emit_laws_anneal_bundle(&ir, AnnealProfile::V1Scalar).is_err());
 
-    let nested_v1 = r#"
-laws "nested_guard" do
-  # : (i64, i64) -> i64
-  def min_two(a, b)
-    if a < b
-      return a
-    end
-    b
-  end
-
-  # : (i64, i64, i64) -> i64
-  def min_three(a, b, c)
-    min_two(min_two(a, b), c)
-  end
-
-  law :min_three_le_all, forall: { a: { type: :i64, min: -10, max: 10 }, b: { type: :i64, min: -10, max: 10 }, c: { type: :i64, min: -10, max: 10 } }, cases: 32 do |a, b, c|
-    m = min_three(a, b, c)
-    m <= a && m <= b && m <= c
-  end
-end
-"#;
-    let nir = compile("nested_guard.rbst", nested_v1).expect("nested v1 compiles");
-    let bundle = emit_laws_anneal_bundle(&nir, AnnealProfile::V1Scalar).expect("nested v1 bundle");
-    let dir = temp_dir("nested_v1_pos");
-    let rlib = rustc_compile(&dir.0, &bundle.crate_name, "lib", &bundle.rust_source);
-    let drv = format!("fn main() {{ println!(\"{{}}\", {}::{}()); }}\n", bundle.crate_name, v1_root_name("nested_guard"));
-    assert_eq!(run_driver(&dir.0, &bundle.crate_name, &rlib, &drv).trim(), "1");
-
-    let mut_src = nested_v1.replacen("if a < b", "if a > b", 1);
-    let mir = compile("nested_guard_mut.rbst", &mut_src).expect("nested mutant compiles");
-    let mbundle = emit_laws_anneal_bundle(&mir, AnnealProfile::V1Scalar).expect("nested mutant bundle");
-    let mdir = temp_dir("nested_v1_mut");
-    let mrlib = rustc_compile(&mdir.0, &mbundle.crate_name, "lib", &mbundle.rust_source);
-    assert_eq!(run_driver(&mdir.0, &mbundle.crate_name, &mrlib, &drv).trim(), "0");
 }

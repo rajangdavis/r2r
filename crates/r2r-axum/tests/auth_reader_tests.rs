@@ -211,7 +211,7 @@ end
     let auth = ir.auth.as_ref().unwrap();
     assert_eq!(auth.key_epoch.current, 1);
     assert!(auth.key_epoch.accept_previous);
-    assert_eq!(auth.key_epoch.secret_env, "TRAX_AUTH_SECRET");
+    assert_eq!(auth.key_epoch.secret_env, "SOKURYU_AUTH_SECRET");
     assert_eq!(auth.token_ttl_secs, 900);
     let oauth = auth.oauth2.as_ref().unwrap();
     assert!(oauth.pkce_s256);
@@ -219,7 +219,7 @@ end
     assert_eq!(oauth.token_path, "/oauth/token");
     let creds = ir.credentials.as_ref().unwrap();
     assert_eq!(creds.path, "config/credentials.yml.enc");
-    assert_eq!(creds.key_env, "TRAX_MASTER_KEY");
+    assert_eq!(creds.key_env, "SOKURYU_MASTER_KEY");
     assert_eq!(creds.key_file.as_deref(), Some("config/master.key"));
     assert_eq!(ir.settings.len(), 1);
     assert!(ir.settings[0].secret);

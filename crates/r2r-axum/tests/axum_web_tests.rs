@@ -1,6 +1,6 @@
 use r2r_axum::{compile, emit_files};
 use std::path::PathBuf;
-mod common;
+use crate::common;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -301,7 +301,7 @@ fn full_stack_web_app_live_compiled_locked_offline_http_e2e() {
     ).unwrap();
 
     let app_src = r##"
-application "trax_fullstack", version: "0.1.0" do
+application "sokuryu_fullstack", version: "0.1.0" do
   set :rust, :none
   set :views, "app/views"
   set :locales, "config/locales"
@@ -311,8 +311,8 @@ application "trax_fullstack", version: "0.1.0" do
 
   setting :secret_key, env: "SECRET_KEY_BASE", secret: true
   cookies secret: :secret_key
-  session cookie: :_trax_session, encrypted: true, http_only: true, same_site: :lax
-  flash cookie: :_trax_flash
+  session cookie: :_sokuryu_session, encrypted: true, http_only: true, same_site: :lax
+  flash cookie: :_sokuryu_flash
 
   use_layer :fetch_metadata
   use_layer :csrf
@@ -504,7 +504,7 @@ mod http_e2e {
         // 2. GET /notes -> EN locale, CSRF cookie + embedded {{ csrf_token }}
         let res = build_app().oneshot(Request::builder().uri("/notes").body(axum::body::Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let csrf_cookie = extract_set_cookie(&res, "_trax_csrf").expect("csrf cookie set");
+        let csrf_cookie = extract_set_cookie(&res, "_sokuryu_csrf").expect("csrf cookie set");
         let html = body_text(res).await;
         assert!(html.contains("<h1>Notes Board</h1>"), "html={html}");
         assert!(html.contains("Hello, guest!"), "html={html}");
@@ -527,7 +527,7 @@ mod http_e2e {
         let res_fm = build_app().oneshot(
             Request::builder().method("POST").uri("/login")
                 .header("sec-fetch-site", "cross-site")
-                .header("cookie", format!("_trax_csrf={csrf_cookie}"))
+                .header("cookie", format!("_sokuryu_csrf={csrf_cookie}"))
                 .header("x-csrf-token", &csrf_tok)
                 .body(axum::body::Body::empty()).unwrap()
         ).await.unwrap();
@@ -541,7 +541,7 @@ mod http_e2e {
 
         let res_badcsrf = build_app().oneshot(
             Request::builder().method("POST").uri("/login")
-                .header("cookie", format!("_trax_csrf={csrf_cookie}"))
+                .header("cookie", format!("_sokuryu_csrf={csrf_cookie}"))
                 .header("x-csrf-token", "tampered-token")
                 .body(axum::body::Body::empty()).unwrap()
         ).await.unwrap();
@@ -550,7 +550,7 @@ mod http_e2e {
         // 6. Unauthenticated POST /notes hits before_action :require_auth -> 401
         let res_unauth = build_app().oneshot(
             Request::builder().method("POST").uri("/notes")
-                .header("cookie", format!("_trax_csrf={csrf_cookie}"))
+                .header("cookie", format!("_sokuryu_csrf={csrf_cookie}"))
                 .header("x-csrf-token", &csrf_tok)
                 .body(axum::body::Body::empty()).unwrap()
         ).await.unwrap();
@@ -561,19 +561,19 @@ mod http_e2e {
             Request::builder().method("POST").uri("/login")
                 .header("sec-fetch-site", "same-origin")
                 .header("content-type", "application/x-www-form-urlencoded")
-                .header("cookie", format!("_trax_csrf={csrf_cookie}"))
+                .header("cookie", format!("_sokuryu_csrf={csrf_cookie}"))
                 .header("x-csrf-token", &csrf_tok)
                 .body(axum::body::Body::from("user=ada")).unwrap()
         ).await.unwrap();
         assert_eq!(res_login.status(), StatusCode::OK);
-        let sess_cookie = extract_set_cookie(&res_login, "_trax_session").expect("session cookie");
+        let sess_cookie = extract_set_cookie(&res_login, "_sokuryu_session").expect("session cookie");
         let prefs_cookie = extract_set_cookie(&res_login, "prefs").expect("prefs cookie");
         let vault_cookie = extract_set_cookie(&res_login, "vault").expect("vault cookie");
         assert!(!sess_cookie.contains("ada"), "session must be AES-256-GCM encrypted");
         assert!(!vault_cookie.contains("secret42"), "encrypted cookie must not expose plaintext");
 
         // 8. Signed & encrypted cookie roundtrip + tamper & cross-name rejection
-        let auth_cookies = format!("_trax_csrf={csrf_cookie}; _trax_session={sess_cookie}; prefs={prefs_cookie}; vault={vault_cookie}");
+        let auth_cookies = format!("_sokuryu_csrf={csrf_cookie}; _sokuryu_session={sess_cookie}; prefs={prefs_cookie}; vault={vault_cookie}");
         let res_who = build_app().oneshot(
             Request::builder().uri("/whoami").header("cookie", &auth_cookies).body(axum::body::Body::empty()).unwrap()
         ).await.unwrap();
@@ -588,7 +588,7 @@ mod http_e2e {
         bad_sess.replace_range(0..1, if bad_sess.starts_with('A') { "B" } else { "A" });
         let res_tamper = build_app().oneshot(
             Request::builder().uri("/admin/dashboards")
-                .header("cookie", format!("_trax_session={bad_sess}"))
+                .header("cookie", format!("_sokuryu_session={bad_sess}"))
                 .body(axum::body::Body::empty()).unwrap()
         ).await.unwrap();
         assert_eq!(res_tamper.status(), StatusCode::UNAUTHORIZED);
@@ -602,15 +602,15 @@ mod http_e2e {
         ).await.unwrap();
         assert_eq!(res_create.status(), StatusCode::SEE_OTHER);
         assert_eq!(res_create.headers().get(axum::http::header::LOCATION).unwrap(), "/notes");
-        let flash_cookie = extract_set_cookie(&res_create, "_trax_flash").expect("flash cookie");
+        let flash_cookie = extract_set_cookie(&res_create, "_sokuryu_flash").expect("flash cookie");
 
         let res_flash = build_app().oneshot(
             Request::builder().uri("/notes")
-                .header("cookie", format!("{auth_cookies}; _trax_flash={flash_cookie}"))
+                .header("cookie", format!("{auth_cookies}; _sokuryu_flash={flash_cookie}"))
                 .body(axum::body::Body::empty()).unwrap()
         ).await.unwrap();
         assert_eq!(res_flash.status(), StatusCode::OK);
-        assert!(has_delete_cookie(&res_flash, "_trax_flash"), "flash must clear with Max-Age=0 after read");
+        assert!(has_delete_cookie(&res_flash, "_sokuryu_flash"), "flash must clear with Max-Age=0 after read");
         let html_flash = body_text(res_flash).await;
         assert!(html_flash.contains("Hello, ada!"));
         assert!(html_flash.contains("<div id=\"flash\">Note saved!</div>"));
@@ -651,7 +651,7 @@ mod http_e2e {
         assert_eq!(body_text(res_html).await, "html-note-42");
 
         // 12. Multipart file upload with CSRF field + zero-copy bytes::Bytes verification
-        let boundary = "----TraxBound77";
+        let boundary = "----SokuryuBound77";
         let mp_body = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"authenticity_token\"\r\n\r\n{csrf_tok}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\nhello-pic\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nzero-copy-payload\r\n--{boundary}--\r\n"
         );
@@ -684,7 +684,7 @@ mod http_e2e {
                 .body(axum::body::Body::empty()).unwrap()
         ).await.unwrap();
         assert_eq!(res_out.status(), StatusCode::NO_CONTENT);
-        assert!(has_delete_cookie(&res_out, "_trax_session"));
+        assert!(has_delete_cookie(&res_out, "_sokuryu_session"));
         assert!(has_delete_cookie(&res_out, "prefs"));
     }
 }

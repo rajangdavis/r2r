@@ -100,9 +100,8 @@ fn try_skip_char(bytes: &[u8], q: usize) -> Option<usize> {
     (2..=4).find(|&w| i + w < bytes.len() && bytes[i + w] == b'\'' && (bytes[i] & 0x80) != 0).map(|w| i + w + 1)
 }
 
-/// Emit a Profile v2 (`V2Memory`) `Spec.lean` universally quantifying over all
-/// valid queries `q : Query` (arbitrary symbolic `q.callerMem`), requiring
-/// return scalar `1u64` with `q.callerMem` preserved.
+/// Test-only scaffolding: emit a Profile v2 (`V2Memory`) `Spec.lean` for fixed `expectedReturn = 1u64` harnesses (not a universal user-program proof; real deductive extraction is `CT-5b`).
+#[doc(hidden)]
 pub fn emit_v2_spec_lean(spec_fn_name: &str) -> String {
     format!(
 r#"module
@@ -137,10 +136,8 @@ end
 "#)
 }
 
-/// Emit a Profile v2 (`V2Memory`) `Proof.lean` using `Anneal.MirSymExec.V2`
-/// (`symExecTreeV2` + `symExecTreeV2_sound` + `spec_and_behaviorV2_of_exec_eq`)
-/// to discharge `UnitTheoremV2` for 0-arg `fn() -> u64` or 1-arg `fn(&[u8]) -> u64`
-/// single-body roots universally over arbitrary `q.callerMem`.
+/// Test-only scaffolding: emit a Profile v2 (`V2Memory`) `Proof.lean` discharging fixed `1u64` harnesses (not a universal user-program proof; real deductive extraction is `CT-5b`).
+#[doc(hidden)]
 pub fn emit_v2_proof_lean(spec_fn_name: &str, fuel: usize) -> String {
     r#"module
 prelude

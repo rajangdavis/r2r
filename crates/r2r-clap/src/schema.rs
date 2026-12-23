@@ -95,6 +95,10 @@ pub const RESERVED_HELPERS: &[&str] = &[
     "request_id",
     "progress_token",
     "cancelled?",
+    "http_request",
+    "http_multipart",
+    "html_dom_nodes",
+    "regex_replace_all",
 ];
 
 /// `BodyExtension` for the CLI domain: refuses MCP-only built-ins with CLI-specific messages.
@@ -151,6 +155,12 @@ pub struct CliIr {
     /// Whether `set :pqc, :strict` was declared (enforced by `PqcStrictPass`).
     #[serde(default)]
     pub pqc_strict: bool,
+    /// Whether `set :profile, :compact` was declared (emits size/speed-tuned `[profile.release]`).
+    #[serde(default)]
+    pub compact_profile: bool,
+    /// Whether `set :parser, :direct` was declared (emits zero-clap pure-`std` CLI parser).
+    #[serde(default)]
+    pub direct_parser: bool,
     pub args: Vec<ArgsStruct>,
     pub commands: Vec<CommandSpec>,
     pub helpers: Vec<HelperSpec>,
@@ -197,9 +207,23 @@ pub struct CliIr {
     /// Whether any runtime-reachable body uses dynamic `Sqlite.*` helpers.
     #[serde(default)]
     pub uses_sqlite_runtime: bool,
+    /// Whether any body uses `Crypto.*` AEAD/CSPRNG helpers (`ring` + `base64`).
+    #[serde(default)]
+    pub uses_crypto_aead_runtime: bool,
+    /// Whether any command, helper, method, or law calls generic HTTP/HTML/Regex primitives.
+    #[serde(default)]
+    pub uses_http_client: bool,
     /// Optional declarative SQLite surface (`database :sqlite`, `table`, `query`, `execute`).
     #[serde(default)]
     pub sql: Option<r2r_sql::SqlIr>,
+}
+
+impl CliIr {
+    /// Whether any runtime or law stdlib tag benefits from vetted SIMD `memchr = "2"`.
+    pub fn uses_memchr(&self) -> bool {
+        const MEMCHR_TAGS: &[&str] = &["json_read", "json_fast", "json_scan", "stream_line", "par_line", "memchr"];
+        MEMCHR_TAGS.iter().any(|t| self.stdlib_runtime.contains(*t) || self.law_stdlib_runtime.contains(*t))
+    }
 }
 
 /// An `args :CamelName do ... end` struct shared by commands and laws.
@@ -330,6 +354,10 @@ pub struct FieldSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandSpec {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     pub line: usize,
     pub args_struct: Option<String>,
     pub about: Option<String>,
@@ -338,6 +366,8 @@ pub struct CommandSpec {
     pub body: LoweredBody,
     #[serde(default)]
     pub declared_effects: Option<Vec<Effect>>,
+    #[serde(default)]
+    pub uses_http_client: bool,
 }
 
 /// One `helper :name, args: [...], returns: ... do |...| ... end` declaration.
@@ -354,6 +384,8 @@ pub struct HelperSpec {
     pub used_in_laws: bool,
     #[serde(default)]
     pub declared_effects: Option<Vec<Effect>>,
+    #[serde(default)]
+    pub uses_http_client: bool,
 }
 
 /// Keyword parameter specification on a `helper`.
@@ -376,6 +408,8 @@ pub struct LawSpec {
     pub params: Vec<FieldSpec>,
     #[serde(with = "lowered_body_serde")]
     pub body: LoweredBody,
+    #[serde(default)]
+    pub uses_http_client: bool,
 }
 
 /// One `rust_crate "name", "version"` declaration.

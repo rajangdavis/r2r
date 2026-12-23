@@ -3,7 +3,6 @@
 //! Narrow-waist IR provenance attachment (`r2r build`, `r2r inspect --manifest`)
 //! and Phoenix causal provenance auditing (`r2r doctor`).
 
-use r2r_core::fips::sha256_hex;
 use r2r_core::provenance::{CausalProvenance, IrNoticeSeverity, IrPerfNotice};
 use r2r_core::{BuildManifest, CompiledUnit, DomainRegistry};
 use r2r_ir::{
@@ -52,17 +51,6 @@ pub fn lower_spec_to_ir(path: &str, source: &str) -> Option<IrModule> {
     }
 }
 
-fn hash_declared_laws(unit: &CompiledUnit) -> Option<String> {
-    if unit.reflection.laws.is_empty() {
-        return None;
-    }
-    let mut buf = String::new();
-    for law in &unit.reflection.laws {
-        let _ = writeln!(buf, "{}|{}|{}", law.name, law.is_property, law.cases);
-    }
-    Some(sha256_hex(buf.as_bytes()))
-}
-
 /// Attaches canonical narrow-waist IR digests and `CausalProvenance` onto `unit`
 /// right before `BuildManifest::from_unit(...)` when the spec lowers to `r2r-ir`.
 pub fn attach_ir_provenance(path: &str, source: &str, unit: &mut CompiledUnit) {
@@ -73,6 +61,7 @@ pub fn attach_ir_provenance(path: &str, source: &str, unit: &mut CompiledUnit) {
     let digest = ir_digest(&ir_mod);
     let perf_notices: Vec<IrPerfNotice> = raw_notices.iter().map(map_perf_notice).collect();
 
+    let laws_declared_count = ir_mod.laws.len().max(unit.reflection.laws.len()) as u64;
     let (laws_executed_count, eval_suite_digest) = if !ir_mod.laws.is_empty() {
         let cfg = EvalConfig {
             fuel: PROVENANCE_LAW_FUEL,
@@ -85,8 +74,6 @@ pub fn attach_ir_provenance(path: &str, source: &str, unit: &mut CompiledUnit) {
         } else {
             (executed, None)
         }
-    } else if !unit.reflection.laws.is_empty() {
-        (unit.reflection.laws.len() as u64, hash_declared_laws(unit))
     } else {
         (0, None)
     };
@@ -98,7 +85,8 @@ pub fn attach_ir_provenance(path: &str, source: &str, unit: &mut CompiledUnit) {
         laws_executed_count,
         None,
         perf_notices,
-    );
+    )
+    .with_laws_declared(laws_declared_count);
 
     let placeholder = CompiledUnit {
         reflection: unit.reflection.clone(), files: std::collections::BTreeMap::new(),
@@ -126,6 +114,7 @@ pub struct DoctorProvenanceAudit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ir_sha256: Option<String>,
     pub stale_eval: bool,
+    pub laws_declared_count: u64,
     pub laws_executed_count: u64,
     pub warning_notices: usize,
     pub findings: Vec<ProvenanceFinding>,
@@ -148,7 +137,7 @@ pub fn audit_manifest_provenance(manifest: &BuildManifest) -> DoctorProvenanceAu
         });
     }
 
-    let (stale_eval, laws_executed_count, warning_notices) = match &manifest.provenance {
+    let (stale_eval, laws_declared_count, laws_executed_count, warning_notices) = match &manifest.provenance {
         None => {
             has_error = true;
             findings.push(ProvenanceFinding {
@@ -156,7 +145,7 @@ pub fn audit_manifest_provenance(manifest: &BuildManifest) -> DoctorProvenanceAu
                 severity: "error".to_string(),
                 message: "manifest has no `provenance` causal witness record".to_string(),
             });
-            (true, 0, 0)
+            (true, 0, 0, 0)
         }
         Some(prov) => {
             let stale = prov.stale_eval || prov.is_stale_eval();
@@ -194,7 +183,7 @@ pub fn audit_manifest_provenance(manifest: &BuildManifest) -> DoctorProvenanceAu
                     });
                 }
             }
-            (stale, prov.laws_executed_count, warn_count)
+            (stale, prov.laws_declared_count, prov.laws_executed_count, warn_count)
         }
     };
 
@@ -203,6 +192,7 @@ pub fn audit_manifest_provenance(manifest: &BuildManifest) -> DoctorProvenanceAu
         passed: !has_error,
         ir_sha256,
         stale_eval,
+        laws_declared_count,
         laws_executed_count,
         warning_notices,
         findings,
@@ -225,7 +215,7 @@ fn find_local_manifest(base: &Path) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
-/// Discovers an `r2r-manifest.json` in the current working directory (or `./build/*/`)
+/// Discovers an `r2r-manifest.json` in the current working directory (or `./build/*/`) 
 /// and audits its causal provenance chain for `r2r doctor`.
 pub fn discover_and_audit_manifest() -> Option<DoctorProvenanceAudit> {
     let cwd = std::env::current_dir().ok()?;
@@ -243,11 +233,19 @@ pub fn format_doctor_provenance_text(audit: &DoctorProvenanceAudit, out: &mut St
     if let Some(p) = &audit.manifest_path {
         let _ = writeln!(out, "  manifest: {p}");
     }
-    let _ = writeln!(
-        out,
-        "  passed: {}  stale_eval: {}  laws_executed: {}  perf_warnings: {}",
-        audit.passed, audit.stale_eval, audit.laws_executed_count, audit.warning_notices
-    );
+    if audit.laws_declared_count > 0 {
+        let _ = writeln!(
+            out,
+            "  passed: {}  stale_eval: {}  laws_declared: {}  laws_executed: {}  perf_warnings: {}",
+            audit.passed, audit.stale_eval, audit.laws_declared_count, audit.laws_executed_count, audit.warning_notices
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  passed: {}  stale_eval: {}  laws_executed: {}  perf_warnings: {}",
+            audit.passed, audit.stale_eval, audit.laws_executed_count, audit.warning_notices
+        );
+    }
     if let Some(h) = &audit.ir_sha256 {
         let _ = writeln!(out, "  ir_sha256: {h}");
     }
@@ -262,10 +260,12 @@ mod tests {
     use super::*;
     use r2r_core::invariants::CompilePolicy;
     use r2r_core::profile::Profiler;
-    use r2r_core::reflect::{ReflectionTable, REFLECTION_SCHEMA_VERSION};
+    use r2r_core::reflect::{ReflectLaw, ReflectionTable, REFLECTION_SCHEMA_VERSION};
     use std::collections::BTreeMap;
 
     const SAMPLE_CORE_SPEC: &str = "core \"prov_unit\", version: \"0.1.0\" do\n  set :profile, :no_std_core\n  set :rust, :none\n  fn :double_u64, returns: :u64 do\n    param :x, :u64\n    body do |x|\n      x.saturating_add(x)\n    end\n  end\n  law :double_ge_input, cases: 16 do\n    forall :x, :u64, min: 0, max: 1000\n    body do |x|\n      double_u64(x) >= x\n    end\n  end\nend\n";
+
+    const SAMPLE_CORE_NO_IR_LAWS: &str = "core \"prov_unit\", version: \"0.1.0\" do\n  set :profile, :no_std_core\n  set :rust, :none\n  fn :double_u64, returns: :u64 do\n    param :x, :u64\n    body do |x|\n      x.saturating_add(x)\n    end\n  end\nend\n";
 
     fn dummy_unit() -> CompiledUnit {
         let files = BTreeMap::from([("src/lib.rs".to_string(), "pub fn x() {}".to_string())]);
@@ -288,6 +288,7 @@ mod tests {
         assert!(unit.ir_sha256.as_ref().is_some_and(|s| s.len() == 64));
         assert!(unit.ir_sha384.as_ref().is_some_and(|s| s.len() == 96));
         let prov = unit.provenance.as_ref().expect("provenance attached");
+        assert_eq!(prov.laws_declared_count, 1);
         assert_eq!(prov.laws_executed_count, 1);
         assert!(!prov.stale_eval);
 
@@ -295,7 +296,34 @@ mod tests {
         let audit = audit_manifest_provenance(&manifest);
         assert!(audit.passed, "expected fresh manifest to pass audit: {:?}", audit.findings);
         assert!(!audit.stale_eval);
+        assert_eq!(audit.laws_declared_count, 1);
         assert_eq!(audit.laws_executed_count, 1);
+    }
+
+    #[test]
+    fn declared_laws_without_ir_execution_fail_closed_with_vacuous_laws() {
+        let mut unit = dummy_unit();
+        unit.reflection.laws.push(ReflectLaw {
+            name: "declared_only".into(),
+            line: 1,
+            forall: None,
+            cases: 16,
+            is_property: true,
+            target_effects: Vec::new(),
+        });
+        attach_ir_provenance("prov_unit.rbst", SAMPLE_CORE_NO_IR_LAWS, &mut unit);
+        let prov = unit.provenance.as_ref().expect("provenance attached");
+        assert_eq!(prov.laws_declared_count, 1);
+        assert_eq!(prov.laws_executed_count, 0);
+        assert!(prov.stale_eval);
+
+        let manifest = BuildManifest::from_unit(&unit, &CompilePolicy::default(), &[]);
+        let audit = audit_manifest_provenance(&manifest);
+        assert!(!audit.passed);
+        assert!(audit.stale_eval);
+        assert_eq!(audit.laws_declared_count, 1);
+        assert_eq!(audit.laws_executed_count, 0);
+        assert!(audit.findings.iter().any(|f| f.code == "PROV-VACUOUS-LAWS"));
     }
 
     #[test]

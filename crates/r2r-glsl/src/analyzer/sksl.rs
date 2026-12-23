@@ -17,9 +17,10 @@ impl<'a> Analyzer<'a> {
         if self.raw.is_fragment {
             return Ok(());
         }
-        let sksl_only = !self.raw.targets.is_empty()
-            && self.raw.targets.iter().all(|t| *t == Target::Sksl);
-        if sksl_only {
+        let valid_shader_target = !self.raw.targets.is_empty()
+            && (self.raw.targets.iter().all(|t| *t == Target::Sksl)
+                || self.raw.targets.iter().all(|t| *t == Target::GlslEs300));
+        if valid_shader_target {
             return Ok(());
         }
         for (u, loc) in self.raw.uniforms.iter().zip(&self.raw.uniform_locs) {
@@ -31,7 +32,7 @@ impl<'a> Analyzer<'a> {
                     )
                 } else {
                     format!(
-                        "uniform `{}` of type `image`/`shader` requires `target :sksl`",
+                        "uniform `{}` of type `image`/`shader` requires `target :sksl` or `target :glsl_es300`",
                         u.name
                     )
                 };

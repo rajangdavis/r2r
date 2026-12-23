@@ -884,6 +884,32 @@ mod mock_port_e2e_tests {
                 vec![0xF0, 0x0A, 0xF7],
             ]
         );
+
+        assert_eq!(runtime::frame_pace_ms("Alpha Synth", 3), 6);
+        assert_eq!(runtime::frame_pace_ms("WIDI Bluetooth", 39), 39);
+        assert!(runtime::is_bluetooth_port("WIDI BLE"));
+        assert!(!runtime::is_bluetooth_port("Alpha Synth"));
+
+        for val in 1..=6 {
+            runtime::send_cc_quiet("alpha", 1, 20 + val, val * 10);
+        }
+        runtime::send_hex_quiet("alpha", "F0 00 20 6B 01 F7");
+        runtime::send_hex_quiet("alpha", "F0 00 20 6B 02 F7");
+        runtime::flush_quiet();
+
+        assert_eq!(
+            midir::take_sent(),
+            vec![
+                vec![0xB0, 21, 10],
+                vec![0xB0, 22, 20],
+                vec![0xB0, 23, 30],
+                vec![0xB0, 24, 40],
+                vec![0xB0, 25, 50],
+                vec![0xB0, 26, 60],
+                vec![0xF0, 0x00, 0x20, 0x6B, 0x01, 0xF7],
+                vec![0xF0, 0x00, 0x20, 0x6B, 0x02, 0xF7],
+            ]
+        );
     }
 }
 "#;

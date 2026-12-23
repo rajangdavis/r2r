@@ -17,48 +17,65 @@ impl HtmlByteSink for Vec<u8> {
     fn push_byte(&mut self, byte: u8) { self.push(byte); }
 }
 
-/// Escapes HTML special characters directly into `out` via zero-alloc slice scanning.
+#[inline(always)]
+fn swar_has_html_special(w: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let z = |b: u8| { let x = w ^ LO.wrapping_mul(b as u64); x.wrapping_sub(LO) & !x & HI };
+    (z(b'&') | z(b'<') | z(b'>') | z(b'"') | z(b'\'')) != 0
+}
+
+/// Escapes HTML special characters directly into `out` via SWAR + zero-alloc slice scanning.
 #[inline]
 pub fn write_escaped_html(out: &mut String, input: &str) {
     let bytes = input.as_bytes();
-    let mut last = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        let esc = match b {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            b'\'' => "&#x27;",
-            _ => continue,
-        };
+    let (mut i, mut last, len) = (0usize, 0usize, bytes.len());
+    while i + 8 <= len {
+        let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+        if !swar_has_html_special(w) { i += 8; continue; }
+        for j in i..i + 8 {
+            let esc = match bytes[j] { b'&' => "&amp;", b'<' => "&lt;", b'>' => "&gt;", b'"' => "&quot;", b'\'' => "&#x27;", _ => continue };
+            if last < j { out.push_str(&input[last..j]); }
+            out.push_str(esc);
+            last = j + 1;
+        }
+        i += 8;
+    }
+    while i < len {
+        let esc = match bytes[i] { b'&' => "&amp;", b'<' => "&lt;", b'>' => "&gt;", b'"' => "&quot;", b'\'' => "&#x27;", _ => { i += 1; continue; } };
         if last < i { out.push_str(&input[last..i]); }
         out.push_str(esc);
         last = i + 1;
+        i += 1;
     }
-    if last < bytes.len() { out.push_str(&input[last..]); }
+    if last < len { out.push_str(&input[last..]); }
 }
 
-/// Escapes HTML special characters directly into a byte sink via zero-alloc slice scanning.
+/// Escapes HTML special characters directly into a byte sink via SWAR + zero-alloc slice scanning.
 #[inline]
 pub fn write_escaped_html_bytes(out: &mut impl HtmlByteSink, input: &str) {
     let bytes = input.as_bytes();
-    let mut last = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        let esc: &[u8] = match b {
-            b'&' => b"&amp;",
-            b'<' => b"&lt;",
-            b'>' => b"&gt;",
-            b'"' => b"&quot;",
-            b'\'' => b"&#x27;",
-            _ => continue,
-        };
+    let (mut i, mut last, len) = (0usize, 0usize, bytes.len());
+    while i + 8 <= len {
+        let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+        if !swar_has_html_special(w) { i += 8; continue; }
+        for j in i..i + 8 {
+            let esc: &[u8] = match bytes[j] { b'&' => b"&amp;", b'<' => b"&lt;", b'>' => b"&gt;", b'"' => b"&quot;", b'\'' => b"&#x27;", _ => continue };
+            if last < j { out.push_bytes(&bytes[last..j]); }
+            out.push_bytes(esc);
+            last = j + 1;
+        }
+        i += 8;
+    }
+    while i < len {
+        let esc: &[u8] = match bytes[i] { b'&' => b"&amp;", b'<' => b"&lt;", b'>' => b"&gt;", b'"' => b"&quot;", b'\'' => b"&#x27;", _ => { i += 1; continue; } };
         if last < i { out.push_bytes(&bytes[last..i]); }
         out.push_bytes(esc);
         last = i + 1;
+        i += 1;
     }
-    if last < bytes.len() { out.push_bytes(&bytes[last..]); }
+    if last < len { out.push_bytes(&bytes[last..]); }
 }
-
 /// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`).
 pub fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -206,12 +223,17 @@ pub fn is_all_emoji_html(input: &str) -> bool {
     saw_emoji
 }
 
+/// Resolves a logical asset path against sorted `ASSET_DIGESTS` without allocation on hits.
+pub fn asset_path_cow(logical: &str) -> std::borrow::Cow<'static, str> {
+    match ASSET_DIGESTS.binary_search_by_key(&logical, |&(k, _)| k) {
+        Ok(idx) => std::borrow::Cow::Borrowed(ASSET_DIGESTS[idx].1),
+        Err(_) => std::borrow::Cow::Owned(format!("/assets/{logical}")),
+    }
+}
+
 /// Resolves a logical asset path against `ASSET_DIGESTS`, falling back to `/assets/{logical}`.
 pub fn asset_path(logical: &str) -> String {
-    for &(k, v) in ASSET_DIGESTS {
-        if k == logical { return v.to_string(); }
-    }
-    format!("/assets/{logical}")
+    asset_path_cow(logical).into_owned()
 }
 "##;
 
@@ -258,8 +280,13 @@ pub(crate) fn scan_loop_meta_usage(nodes: &[TemplateNode]) -> LoopMetaUsage {
                     walk(then_branch, usage);
                     walk(else_branch, usage);
                 }
-                TemplateNode::IfEq { var, then_branch, else_branch, .. }
-                | TemplateNode::IfSound { var, then_branch, else_branch, .. }
+                TemplateNode::IfEq { var, literal, rhs_is_var, then_branch, else_branch, .. } => {
+                    usage.record_path(var);
+                    if *rhs_is_var { usage.record_path(literal); }
+                    walk(then_branch, usage);
+                    walk(else_branch, usage);
+                }
+                TemplateNode::IfSound { var, then_branch, else_branch, .. }
                 | TemplateNode::IfAllEmoji { var, then_branch, else_branch, .. } => {
                     usage.record_path(var);
                     walk(then_branch, usage);
@@ -308,6 +335,11 @@ pub(crate) fn loop_meta_bool_expr(path: &str, depth: usize) -> Option<String> {
 /// Converts `(expr, owned)` to a `&str`-compatible Rust argument expression.
 pub(crate) fn as_str_ref(expr: String, owned: bool) -> String {
     if owned { format!("&{expr}") } else { expr }
+}
+
+/// Formats a `(expr, is_owned_string)` pair as a `&str` slice expression for comparisons.
+pub(crate) fn as_str_slice(expr: String, owned: bool) -> String {
+    if owned { format!("{expr}.as_str()") } else { expr }
 }
 
 /// Escapes static HTML attribute text at compile time.
@@ -433,7 +465,7 @@ pub(crate) fn emit_for_slice_header(
     }
 }
 
-/// Emits `<img src="..." ...>` into either a `String` buffer (`is_bytes = false`) or an `HtmlByteSink` (`is_bytes = true`).
+/// Emits `<img ... src="..." />` into either a `String` buffer (`is_bytes = false`) or an `HtmlByteSink` (`is_bytes = true`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_image_tag<F>(
     logical: &str,
@@ -460,40 +492,40 @@ pub(crate) fn emit_image_tag<F>(
             out.push(format!("{pad}write_escaped_html(&mut {target}, {arg});"));
         }
     };
-    push_lit("<img src=\"", out);
-    push_esc(&format!("&asset_path({logical:?})"), out);
-    let mut static_tail = String::from("\"");
+    let mut static_head = String::from("<img");
     for attr in attrs {
         match &attr.value {
             TagAttrValue::Static(val) => {
-                static_tail.push(' ');
-                static_tail.push_str(&attr.name);
-                static_tail.push_str("=\"");
-                static_tail.push_str(&html_escape_static(val));
-                static_tail.push('"');
+                static_head.push(' ');
+                static_head.push_str(&attr.name);
+                static_head.push_str("=\"");
+                static_head.push_str(&html_escape_static(val));
+                static_head.push('"');
             }
             TagAttrValue::Bool(true) => {
-                static_tail.push(' ');
-                static_tail.push_str(&attr.name);
-                static_tail.push_str("=\"");
-                static_tail.push_str(&attr.name);
-                static_tail.push('"');
+                static_head.push(' ');
+                static_head.push_str(&attr.name);
+                static_head.push_str("=\"");
+                static_head.push_str(&attr.name);
+                static_head.push('"');
             }
             TagAttrValue::Bool(false) => {}
             TagAttrValue::Var(var) => {
-                static_tail.push(' ');
-                static_tail.push_str(&attr.name);
-                static_tail.push_str("=\"");
-                push_lit(&static_tail, out);
-                static_tail.clear();
+                static_head.push(' ');
+                static_head.push_str(&attr.name);
+                static_head.push_str("=\"");
+                push_lit(&static_head, out);
+                static_head.clear();
                 let (expr, owned) = resolve_var(var);
                 push_esc(&as_str_ref(expr, owned), out);
-                static_tail.push('"');
+                static_head.push('"');
             }
         }
     }
-    static_tail.push('>');
-    push_lit(&static_tail, out);
+    static_head.push_str(" src=\"");
+    push_lit(&static_head, out);
+    push_esc(&format!("&*asset_path_cow({logical:?})"), out);
+    push_lit("\" />", out);
 }
 
 /// Emits a sanitizer or editable-profile expression into a `String` buffer.

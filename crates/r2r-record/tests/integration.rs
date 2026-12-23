@@ -1,0 +1,9 @@
+#[path = "digests_record_tests.rs"] mod digests_record_tests;
+#[path = "password_guardrail_record_tests.rs"] mod password_guardrail_record_tests;
+#[path = "r2a_record_tests.rs"] mod r2a_record_tests;
+#[path = "r2b2_multidb_tests.rs"] mod r2b2_multidb_tests;
+#[path = "r2b2_schema_diff_tests.rs"] mod r2b2_schema_diff_tests;
+#[path = "r2b_record_tests.rs"] mod r2b_record_tests;
+#[path = "record_dirty_callbacks_tests.rs"] mod record_dirty_callbacks_tests;
+#[path = "record_standalone_tests.rs"] mod record_standalone_tests;
+#[path = "table_timestamps_tests.rs"] mod table_timestamps_tests;

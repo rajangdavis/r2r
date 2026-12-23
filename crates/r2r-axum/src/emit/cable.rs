@@ -1,6 +1,7 @@
 //! ActionCable WebSocket runtime and channel callback emitter.
 
 use crate::emit::body::{rust_str, safe_local_ident, split_call_args};
+use crate::emit::cable_connect::{emit_auth_fn, emit_connect_fn, emit_connect_helpers, emit_identity_struct, emit_upgrade_fn};
 use crate::emit::cable_tpl::CABLE_RUNTIME_TPL;
 use crate::ir::AxumIr;
 use crate::ir_cable::{CableChannelSpec, CablePerformSpec};
@@ -11,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CVar { User, RoomId, Data, Str, Int, Bool }
+enum CVar { User, RoomId, Member, Data, Ident, Str, Int, Bool }
 
 struct CbCtx {
     vars: BTreeMap<String, CVar>,
@@ -21,74 +22,25 @@ struct CbCtx {
 pub fn emit_cable_rs(ir: &AxumIr) -> String {
     let Some(ref cable) = ir.cable else { return String::new(); };
     let mut out = String::new();
-    out.push_str("//! Generated ActionCable WebSocket endpoint and channel runtime.\n");
+    out.push_str("//! Generated Sokuryu Cable WebSocket endpoint and channel runtime.\n");
     out.push_str("#![allow(dead_code, unused_variables)]\n\n");
-    if ir.sql.database.is_some() {
-        out.push_str("type CableDb = std::sync::Arc<crate::db::DbHandle>;\n\n");
-    } else {
-        out.push_str("type CableDb = ();\n\n");
-    }
+    out.push_str(if ir.sql.database.is_some() { "type CableDb = std::sync::Arc<crate::db::DbHandle>;\n\n" } else { "type CableDb = ();\n\n" });
+    emit_identity_struct(&mut out, &cable.identified_by);
     out.push_str(CABLE_RUNTIME_TPL);
     out.push('\n');
-    emit_auth_fn(&mut out, ir, cable.authenticate_with.as_deref());
-    emit_upgrade_fn(&mut out, ir.sql.database.is_some());
-    emit_admit_fn(&mut out, ir, &cable.channels);
-    emit_lifecycle_fn(&mut out, &cable.channels, true);
-    emit_lifecycle_fn(&mut out, &cable.channels, false);
-    emit_perform_fn(&mut out, &cable.channels);
+    emit_connect_helpers(&mut out);
+    if let Some(ref connect) = cable.connect {
+        emit_connect_fn(&mut out, ir, connect);
+        emit_upgrade_fn(&mut out, ir.sql.database.is_some(), true);
+    } else {
+        emit_auth_fn(&mut out, ir, cable.authenticate_with.as_deref());
+        emit_upgrade_fn(&mut out, ir.sql.database.is_some(), false);
+    }
+    emit_admit_fn(&mut out, ir, &cable.channels, &cable.identified_by);
+    emit_lifecycle_fn(&mut out, &cable.channels, &cable.identified_by, true);
+    emit_lifecycle_fn(&mut out, &cable.channels, &cable.identified_by, false);
+    emit_perform_fn(&mut out, &cable.channels, &cable.identified_by);
     out
-}
-
-fn emit_auth_fn(out: &mut String, ir: &AxumIr, auth_sym: Option<&str>) {
-    out.push_str("fn cable_authenticate(headers: &axum::http::HeaderMap) -> Option<CableUser> {\n");
-    let Some(sym) = auth_sym else {
-        out.push_str("    Some(CableUser { id: 0, key: \"anonymous\".to_string(), name: \"anonymous\".to_string() })\n}\n\n");
-        return;
-    };
-    let has_web_crypto = ir.needs_web_crypto();
-    if has_web_crypto {
-        out.push_str("    let raw = crate::web_runtime::read_cookie(headers, \"session_token\", true)");
-        if sym != "session_token" {
-            let _ = write!(out, "\n        .or_else(|| crate::web_runtime::read_cookie(headers, {}, true))", rust_str(sym));
-        }
-        if ir.session.is_some() {
-            let sym_id = format!("{sym}_id");
-            let _ = write!(
-                out,
-                "\n        .or_else(|| {{ let s = crate::web_runtime::SessionStore::from_headers(headers); s.get(\"user_id\").or_else(|| s.get({})).or_else(|| s.get({})).map(str::to_string) }})",
-                rust_str(&sym_id),
-                rust_str(sym),
-            );
-        }
-        if ir.has_auth() {
-            out.push_str("\n        .or_else(|| crate::auth::authorize_http_request(headers, \"cable\", 0, \"\", &[], None).ok().map(|c| c.sub))");
-        }
-        out.push_str(";\n    raw.map(|v| parse_cable_user(&v))\n");
-    } else if ir.has_auth() {
-        out.push_str("    crate::auth::authorize_http_request(headers, \"cable\", 0, \"\", &[], None).ok().map(|c| parse_cable_user(&c.sub))\n");
-    } else {
-        out.push_str("    headers.get(\"x-cable-user\").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()).map(parse_cable_user)\n");
-    }
-    out.push_str("}\n\n");
-}
-
-fn emit_upgrade_fn(out: &mut String, has_db: bool) {
-    if has_db {
-        out.push_str("/// Axum WebSocket upgrade handler for the ActionCable endpoint.\n");
-        out.push_str("pub async fn cable_upgrade(axum::extract::State(db): axum::extract::State<std::sync::Arc<crate::db::DbHandle>>, ws: axum::extract::ws::WebSocketUpgrade, headers: axum::http::HeaderMap) -> axum::response::Response {\n");
-    } else {
-        out.push_str("/// Axum WebSocket upgrade handler for the ActionCable endpoint.\n");
-        out.push_str("pub async fn cable_upgrade(ws: axum::extract::ws::WebSocketUpgrade, headers: axum::http::HeaderMap) -> axum::response::Response {\n");
-        out.push_str("    let db: CableDb = ();\n");
-    }
-    out.push_str("    let auth_user = cable_authenticate(&headers);\n");
-    out.push_str("    ws.protocols([\"actioncable-v1-json\"]).on_upgrade(move |socket| async move {\n");
-    out.push_str("        match auth_user {\n");
-    out.push_str("            Some(user) => run_cable_session(socket, user, db).await,\n");
-    out.push_str("            None => send_unauthorized_and_close(socket).await,\n");
-    out.push_str("        }\n");
-    out.push_str("    })\n");
-    out.push_str("}\n\n");
 }
 
 fn setting_secret_expr(ir: &AxumIr, sname: &str) -> String {
@@ -108,20 +60,11 @@ fn setting_secret_expr(ir: &AxumIr, sname: &str) -> String {
 }
 
 fn to_pascal_ident(s: &str) -> String {
-    s.split('_')
-        .filter(|p| !p.is_empty())
-        .map(|part| {
-            let mut c = part.chars();
-            match c.next() {
-                None => String::new(),
-                Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(),
-            }
-        })
-        .collect()
+    s.split('_').filter(|p| !p.is_empty()).map(|p| { let mut c = p.chars(); c.next().map_or_else(String::new, |f| f.to_ascii_uppercase().to_string() + c.as_str()) }).collect()
 }
 
 fn map_sql_arg_expr(arg_name: &str, ty: ScalarType, room_param: Option<&str>) -> String {
-    let is_room = room_param.is_some_and(|rp| rp == arg_name) || arg_name == "room_id" || arg_name == "room";
+    let is_room = room_param.is_some_and(|rp| rp == arg_name) || arg_name == "room_id" || arg_name == "room" || arg_name == "id";
     let is_user = arg_name.contains("user") || arg_name == "member_id";
     match (is_room, is_user, ty) {
         (true, _, ScalarType::String) => "room_id.to_string()".to_string(),
@@ -138,48 +81,53 @@ fn map_sql_arg_expr(arg_name: &str, ty: ScalarType, room_param: Option<&str>) ->
     }
 }
 
-fn emit_member_and_subscribe_sql(out: &mut String, ir: &AxumIr, ch: &CableChannelSpec, rparam: Option<&str>) {
+fn emit_member_and_subscribe_sql(out: &mut String, ir: &AxumIr, ch: &CableChannelSpec, rparam: Option<&str>) -> bool {
+    let mut binds_member = false;
     if let Some(ref qname) = ch.member_of {
         if ir.sql.database.is_some() {
             if let Some(q) = ir.sql.queries.iter().find(|q| &q.name == qname) {
                 let fields: Vec<String> = q.args.iter().map(|a| format!("{}: {}", a.name, map_sql_arg_expr(&a.name, a.ty, rparam))).collect();
-                let call_args = if fields.is_empty() {
-                    "db".to_string()
-                } else {
-                    format!("db, &crate::db::{}Params {{ {} }}", to_pascal_ident(qname), fields.join(", "))
-                };
-                let check = match q.returns {
-                    QueryReturn::Scalar(ScalarType::I64 | ScalarType::I32) => "matches!(__m, Ok(n) if n > 0)",
-                    QueryReturn::Scalar(ScalarType::Bool) => "matches!(__m, Ok(true))",
-                    QueryReturn::Scalar(ScalarType::String) => "matches!(__m, Ok(ref s) if !s.is_empty())",
-                    QueryReturn::OptionalRecord(_) => "matches!(__m, Ok(Some(_)))",
-                    QueryReturn::ListRecord(_) => "matches!(__m, Ok(ref v) if !v.is_empty())",
-                    QueryReturn::Record(_) => "__m.is_ok()",
-                    QueryReturn::Scalar(ScalarType::F64) => "matches!(__m, Ok(n) if n > 0.0)",
-                };
-                let _ = writeln!(out, "            let __m = crate::db::{qname}({call_args}).await;");
-                let _ = writeln!(out, "            if !({check}) {{ return None; }}");
+                let call_args = if fields.is_empty() { "db".to_string() } else { format!("db, &crate::db::{}Params {{ {} }}", to_pascal_ident(qname), fields.join(", ")) };
+                match q.returns {
+                    QueryReturn::OptionalRecord(_) => { let _ = writeln!(out, "            let __member = match crate::db::{qname}({call_args}).await {{ Ok(Some(__v)) => __v, _ => return None }};"); binds_member = true; }
+                    QueryReturn::Record(_) => { let _ = writeln!(out, "            let __member = match crate::db::{qname}({call_args}).await {{ Ok(__v) => __v, Err(_) => return None }};"); binds_member = true; }
+                    _ => {
+                        let check = match q.returns {
+                            QueryReturn::Scalar(ScalarType::I64 | ScalarType::I32) => "matches!(__m, Ok(n) if n > 0)",
+                            QueryReturn::Scalar(ScalarType::Bool) => "matches!(__m, Ok(true))",
+                            QueryReturn::Scalar(ScalarType::String) => "matches!(__m, Ok(ref s) if !s.is_empty())",
+                            QueryReturn::OptionalScalar(_) => "matches!(__m, Ok(Some(_)))",
+                            QueryReturn::ListRecord(_) => "matches!(__m, Ok(ref v) if !v.is_empty())",
+                            QueryReturn::Scalar(ScalarType::F64) => "matches!(__m, Ok(n) if n > 0.0)",
+                            _ => "__m.is_ok()",
+                        };
+                        let _ = writeln!(out, "            let __m = crate::db::{qname}({call_args}).await;");
+                        let _ = writeln!(out, "            if !({check}) {{ return None; }}");
+                    }
+                }
             }
-        } else {
-            out.push_str("            if room_id <= 0 { return None; }\n");
-        }
+        } else { out.push_str("            if room_id <= 0 { return None; }\n"); }
     }
     if let Some(ref ename) = ch.on_subscribe {
         if ir.sql.database.is_some() {
             if let Some(e) = ir.sql.executes.iter().find(|e| &e.name == ename) {
                 let fields: Vec<String> = e.args.iter().map(|a| format!("{}: {}", a.name, map_sql_arg_expr(&a.name, a.ty, rparam))).collect();
-                let call_args = if fields.is_empty() {
-                    "db".to_string()
-                } else {
-                    format!("db, &crate::db::{}Params {{ {} }}", to_pascal_ident(ename), fields.join(", "))
-                };
+                let call_args = if fields.is_empty() { "db".to_string() } else { format!("db, &crate::db::{}Params {{ {} }}", to_pascal_ident(ename), fields.join(", ")) };
                 let _ = writeln!(out, "            let _ = crate::db::{ename}({call_args}).await;");
+                if ir.has_response_cache() { out.push_str("            crate::response_cache::bump_write_gen();\n"); }
             }
         }
     }
+    binds_member
 }
 
-fn emit_admit_fn(out: &mut String, ir: &AxumIr, channels: &[CableChannelSpec]) {
+fn seed_ident_vars(vars: &mut BTreeMap<String, CVar>, identified_by: &[String]) {
+    for id in identified_by {
+        vars.insert(id.clone(), CVar::Ident);
+    }
+}
+
+fn emit_admit_fn(out: &mut String, ir: &AxumIr, channels: &[CableChannelSpec], identified_by: &[String]) {
     out.push_str("async fn cable_admit(conn: &CableConn, db: &CableDb, identifier: &str, id_val: &serde_json::Value) -> Option<CableSub> {\n");
     out.push_str("    let ch_class = id_val.get(\"channel\").and_then(|v| v.as_str())?;\n");
     out.push_str("    match ch_class {\n");
@@ -207,15 +155,13 @@ fn emit_admit_fn(out: &mut String, ir: &AxumIr, channels: &[CableChannelSpec]) {
             }
         } else if let Some(ref rparam) = ch.room_param {
             let _ = writeln!(out, "            let room_id = parse_identifier_int(id_val, {})?;", rust_str(rparam));
-            emit_member_and_subscribe_sql(out, ir, ch, Some(rparam));
+            let binds_member = emit_member_and_subscribe_sql(out, ir, ch, Some(rparam));
             let stream_expr = if let Some((ref params, ref body)) = ch.stream_for {
                 let mut vars = BTreeMap::new();
-                if params.len() == 1 {
-                    vars.insert(params[0].clone(), CVar::RoomId);
-                } else if params.len() >= 2 {
-                    vars.insert(params[0].clone(), CVar::User);
-                    vars.insert(params[1].clone(), CVar::RoomId);
-                }
+                seed_ident_vars(&mut vars, identified_by);
+                let rty = if binds_member { CVar::Member } else { CVar::RoomId };
+                if params.len() == 1 { vars.insert(params[0].clone(), rty); }
+                else if params.len() >= 2 { vars.insert(params[0].clone(), CVar::User); vars.insert(params[1].clone(), rty); }
                 let eval = lower_cb_expr(&vars, body).unwrap_or_else(|| "room_id.to_string()".to_string());
                 let prefix = format!("{}:", ch.channel_name);
                 format!(
@@ -233,6 +179,7 @@ fn emit_admit_fn(out: &mut String, ir: &AxumIr, channels: &[CableChannelSpec]) {
             );
         } else if let Some((ref params, ref body)) = ch.stream_from {
             let mut vars = BTreeMap::new();
+            seed_ident_vars(&mut vars, identified_by);
             if let Some(p0) = params.first() {
                 vars.insert(p0.clone(), CVar::User);
             }
@@ -254,8 +201,9 @@ fn emit_admit_fn(out: &mut String, ir: &AxumIr, channels: &[CableChannelSpec]) {
     out.push_str("        _ => None,\n    }\n}\n\n");
 }
 
-fn emit_lifecycle_fn(out: &mut String, channels: &[CableChannelSpec], is_after: bool) {
+fn emit_lifecycle_fn(out: &mut String, channels: &[CableChannelSpec], identified_by: &[String], is_after: bool) {
     let fn_name = if is_after { "cable_after_subscribe" } else { "cable_on_unsubscribe" };
+    out.push_str("#[allow(unused_variables)]\n");
     let _ = writeln!(out, "async fn {fn_name}(conn: &CableConn, db: &CableDb, sub: &CableSub) {{");
     let mut any = false;
     for ch in channels {
@@ -267,6 +215,7 @@ fn emit_lifecycle_fn(out: &mut String, channels: &[CableChannelSpec], is_after: 
                 any = true;
             }
             let mut vars = BTreeMap::new();
+            seed_ident_vars(&mut vars, identified_by);
             if params.len() == 1 {
                 let p0 = &params[0];
                 if ch.room_param.as_deref() == Some(p0.as_str()) || p0 == "room_id" || p0 == "room" {
@@ -290,8 +239,9 @@ fn emit_lifecycle_fn(out: &mut String, channels: &[CableChannelSpec], is_after: 
     out.push_str("}\n\n");
 }
 
-fn bind_perform_vars(ch: &CableChannelSpec, perf: &CablePerformSpec) -> BTreeMap<String, CVar> {
+fn bind_perform_vars(ch: &CableChannelSpec, perf: &CablePerformSpec, identified_by: &[String]) -> BTreeMap<String, CVar> {
     let mut vars = BTreeMap::new();
+    seed_ident_vars(&mut vars, identified_by);
     let p = &perf.params;
     if p.is_empty() {
         return vars;
@@ -313,7 +263,8 @@ fn bind_perform_vars(ch: &CableChannelSpec, perf: &CablePerformSpec) -> BTreeMap
     vars
 }
 
-fn emit_perform_fn(out: &mut String, channels: &[CableChannelSpec]) {
+fn emit_perform_fn(out: &mut String, channels: &[CableChannelSpec], identified_by: &[String]) {
+    out.push_str("#[allow(unused_variables)]\n");
     out.push_str("async fn cable_perform(conn: &CableConn, db: &CableDb, sub: &CableSub, action: &str, data: &serde_json::Value) {\n");
     let has_any = channels.iter().any(|c| !c.performs.is_empty());
     if !has_any {
@@ -324,7 +275,7 @@ fn emit_perform_fn(out: &mut String, channels: &[CableChannelSpec]) {
     out.push_str("    match (sub.channel_class.as_str(), action) {\n");
     for ch in channels {
         for perf in &ch.performs {
-            let vars = bind_perform_vars(ch, perf);
+            let vars = bind_perform_vars(ch, perf, identified_by);
             let _ = writeln!(out, "        ({}, {}) => {{", rust_str(&ch.class_name), rust_str(&perf.action));
             out.push_str(&lower_cb_body(&vars, &perf.body_source, 12));
             out.push_str("        }\n");
@@ -398,6 +349,11 @@ fn cb_stmt(ctx: &mut CbCtx, node: &ruby_prism::Node<'_>, indent: usize) -> Optio
                 let payload = cb_json_string(ctx, &pos[1])?;
                 return Some(format!("{pad}broadcast(&({stream}), {payload});"));
             }
+            "broadcast" if pos.len() == 1 && !kw.is_empty() => {
+                let stream = cb_string(ctx, &pos[0])?;
+                let payload = cb_kw_json_string(ctx, &kw)?;
+                return Some(format!("{pad}broadcast(&({stream}), {payload});"));
+            }
             "broadcast_turbo" if !pos.is_empty() => {
                 let stream = cb_join_stream(ctx, &pos)?;
                 let action = kw.get("action").and_then(|n| cb_string(ctx, n))?;
@@ -448,7 +404,9 @@ fn cb_string(ctx: &mut CbCtx, node: &ruby_prism::Node<'_>) -> Option<String> {
         CVar::User => "conn.user.key.clone()".to_string(),
         CVar::RoomId => "room_id.to_string()".to_string(),
         CVar::Int | CVar::Bool => format!("({expr}).to_string()"),
+        CVar::Member => "room_id.to_string()".to_string(),
         CVar::Data => "data.to_string()".to_string(),
+        CVar::Ident => String::new(),
     })
 }
 
@@ -475,6 +433,15 @@ fn cb_json_val(ctx: &mut CbCtx, node: &ruby_prism::Node<'_>) -> Option<String> {
         return Some(format!("serde_json::json!([{}])", els.join(", ")));
     }
     if node.as_nil_node().is_some() { return Some("serde_json::Value::Null".to_string()); }
+    if let Some(c) = node.as_call_node() {
+        if c.receiver().is_none() && c.name().as_slice() == b"json_object" {
+            let (pos, kw) = split_call_args(&c)?;
+            if let Some(p0) = pos.first() { return cb_json_val(ctx, p0); }
+            let mut kvs = Vec::new();
+            for (k, v) in &kw { kvs.push(format!("{}: {}", rust_str(k), cb_json_val(ctx, v)?)); }
+            return Some(format!("serde_json::json!({{ {} }})", kvs.join(", ")));
+        }
+    }
     let (expr, ty) = cb_val(ctx, node)?;
     Some(match ty {
         CVar::User => "serde_json::json!({ \"id\": conn.user.id, \"name\": conn.user.name })".to_string(),
@@ -528,8 +495,9 @@ fn cb_val(ctx: &mut CbCtx, node: &ruby_prism::Node<'_>) -> Option<(String, CVar)
         let ty = *ctx.vars.get(name)?;
         return Some(match ty {
             CVar::User => ("conn.user.key.clone()".to_string(), CVar::User),
-            CVar::RoomId => ("room_id".to_string(), CVar::RoomId),
+            CVar::RoomId | CVar::Member => ("room_id".to_string(), CVar::RoomId),
             CVar::Data => ("data.clone()".to_string(), CVar::Data),
+            CVar::Ident => (format!("conn.identity.{}.clone()", safe_local_ident(name)), CVar::Str),
             CVar::Int | CVar::Bool => (safe_local_ident(name), ty),
             CVar::Str => (format!("{}.clone()", safe_local_ident(name)), CVar::Str),
         });
@@ -549,12 +517,10 @@ fn cb_val(ctx: &mut CbCtx, node: &ruby_prism::Node<'_>) -> Option<(String, CVar)
             })
             .and_then(|n| ctx.vars.get(n).copied());
         if recv_ty == Some(CVar::User) && pos.is_empty() {
-            return match cname {
-                "id" => Some(("conn.user.id".to_string(), CVar::Int)),
-                "name" => Some(("conn.user.name.clone()".to_string(), CVar::Str)),
-                "key" => Some(("conn.user.key.clone()".to_string(), CVar::Str)),
-                _ => None,
-            };
+            return match cname { "id" => Some(("conn.user.id".to_string(), CVar::Int)), "name" => Some(("conn.user.name.clone()".to_string(), CVar::Str)), "key" => Some(("conn.user.key.clone()".to_string(), CVar::Str)), _ => None };
+        }
+        if recv_ty == Some(CVar::Member) && pos.is_empty() {
+            return match cname { "id" => Some(("__member.id".to_string(), CVar::Int)), "class_name" => Some(("__member.class_name.clone()".to_string(), CVar::Str)), _ => Some((format!("__member.{}.to_string()", safe_local_ident(cname)), CVar::Str)) };
         }
         if recv_ty == Some(CVar::Data) && cname == "[]" && pos.len() == 1 {
             let k = prism_util::as_symbol_or_string(&pos[0])?;
@@ -566,8 +532,9 @@ fn cb_val(ctx: &mut CbCtx, node: &ruby_prism::Node<'_>) -> Option<(String, CVar)
         if let Some(&ty) = ctx.vars.get(cname) {
             return Some(match ty {
                 CVar::User => ("conn.user.key.clone()".to_string(), CVar::User),
-                CVar::RoomId => ("room_id".to_string(), CVar::RoomId),
+                CVar::RoomId | CVar::Member => ("room_id".to_string(), CVar::RoomId),
                 CVar::Data => ("data.clone()".to_string(), CVar::Data),
+                CVar::Ident => (format!("conn.identity.{}.clone()", safe_local_ident(cname)), CVar::Str),
                 CVar::Int | CVar::Bool => (safe_local_ident(cname), ty),
                 CVar::Str => (format!("{}.clone()", safe_local_ident(cname)), CVar::Str),
             });

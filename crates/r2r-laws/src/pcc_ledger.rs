@@ -13,6 +13,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     std::str::from_utf8(&hex).unwrap_or_default().to_string()
 }
 
+pub(crate) fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Tier-0 deterministic law-suite ledger entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tier0Ledger {
@@ -35,6 +39,29 @@ impl Tier0Ledger {
     }
 }
 
+/// Execution status for bounded Kani verification harnesses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KaniRunStatus {
+    Empty,
+    EmittedUnproved,
+    Proved,
+    Failed,
+    ToolchainMissing,
+}
+
+impl KaniRunStatus {
+    /// Return the canonical lowercase status string stored in `KaniLedger`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::EmittedUnproved => "emitted_unproved",
+            Self::Proved => "proved",
+            Self::Failed => "failed",
+            Self::ToolchainMissing => "toolchain_missing",
+        }
+    }
+}
+
 /// Bounded Kani harness emission ledger entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KaniLedger {
@@ -42,23 +69,33 @@ pub struct KaniLedger {
     pub harness_names: Vec<String>,
     pub harness_sha256: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<String>,
 }
 
 impl KaniLedger {
+    /// Build a `KaniLedger` from emitted harness source without claiming proof.
     pub fn from_source(source: &str) -> Self {
+        Self::from_run(source, KaniRunStatus::EmittedUnproved)
+    }
+
+    /// Build a `KaniLedger` from harness source and an observed Kani run outcome.
+    pub fn from_run(source: &str, run_status: KaniRunStatus) -> Self {
         let harness_names = extract_kani_harness_names(source);
         let harness_count = harness_names.len();
         let harness_sha256 = sha256_hex(source.as_bytes());
-        let status = if harness_count > 0 {
-            "emitted".to_string()
+        let assumptions = crate::kani::extract_kani_assumptions_from_source(source);
+        let status = if harness_count == 0 {
+            KaniRunStatus::Empty.as_str().to_string()
         } else {
-            "empty".to_string()
+            run_status.as_str().to_string()
         };
         Self {
             harness_count,
             harness_names,
             harness_sha256,
             status,
+            assumptions,
         }
     }
 }
@@ -77,6 +114,10 @@ pub struct AnnealLedger {
     pub spec_closure_sha256: Option<String>,
     pub bundle_sha256: String,
     pub tool_version: Option<String>,
+    #[serde(default)]
+    pub universal_proof: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted_source_sha256: Option<String>,
 }
 
 impl AnnealLedger {
@@ -141,6 +182,8 @@ impl AnnealLedger {
             spec_closure_sha256,
             bundle_sha256,
             tool_version: run.tool_version.clone(),
+            universal_proof: false,
+            emitted_source_sha256: None,
         }
     }
 }
@@ -156,11 +199,20 @@ pub struct PccLedger {
 }
 
 impl PccLedger {
+    /// True iff a Kani ledger entry exists with non-zero harnesses and `status == "proved"`.
+    pub fn is_kani_proved(&self) -> bool {
+        self.kani
+            .as_ref()
+            .is_some_and(|k| k.status == "proved" && k.harness_count > 0)
+    }
+
     /// True iff an Anneal Receipt v3 entry exists and passed every fail-closed check.
     pub fn is_anneal_verified(&self) -> bool {
         self.anneal.as_ref().is_some_and(|a| {
             a.status == "verified"
                 && a.untainted
+                && a.universal_proof
+                && a.emitted_source_sha256.as_deref().is_some_and(is_valid_sha256_hex)
                 && a.schema_version == 3
                 && (a.profile == "v1_scalar" || a.profile == "v2_memory")
                 && a.taint_reasons.is_empty()
@@ -256,10 +308,12 @@ impl PccLedger {
         let _ = writeln!(out, "    </dl></div>");
 
         if let Some(k) = &self.kani {
-            let (k_label, k_color) = if k.harness_count > 0 {
-                ("EMITTED", "#065f46")
-            } else {
-                ("EMPTY", "#92400e")
+            let (k_label, k_color) = match k.status.as_str() {
+                "proved" => ("PROVED", "#065f46"),
+                "failed" => ("FAILED", "#991b1b"),
+                "emitted_unproved" => ("EMITTED (UNPROVED)", "#92400e"),
+                "toolchain_missing" => ("UNPROVED (NO KANI)", "#92400e"),
+                _ => ("EMPTY", "#92400e"),
             };
             let _ = writeln!(
                 out,
@@ -448,7 +502,9 @@ mod tests {
                 "assumptions": ["experimental pointer-free MIR semantics"],
                 "spec_closure_sha256": "11".repeat(32),
                 "bundle_sha256": "22".repeat(32),
-                "tool_version": "0.4.1"
+                "tool_version": "0.4.1",
+                "universal_proof": true,
+                "emitted_source_sha256": "33".repeat(32)
             }
         })
         .to_string();
@@ -469,9 +525,14 @@ mod tests {
             "experimental pointer-free MIR semantics",
             "Experimental Profile V2 MIR semantics",
         );
-        let valid: PccLedger = serde_json::from_str(&valid_json).expect("parse valid json");
+        let mut valid: PccLedger = serde_json::from_str(&valid_json).expect("parse valid json");
         assert!(valid.is_anneal_verified());
         assert!(!valid.has_unverified_anneal_failure());
+        valid.anneal.as_mut().unwrap().universal_proof = false;
+        assert!(!valid.is_anneal_verified());
+        valid.anneal.as_mut().unwrap().universal_proof = true;
+        valid.anneal.as_mut().unwrap().emitted_source_sha256 = Some("bad".into());
+        assert!(!valid.is_anneal_verified());
     }
 
     #[test]

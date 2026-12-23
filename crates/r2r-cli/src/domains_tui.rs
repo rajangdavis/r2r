@@ -173,6 +173,7 @@ pub(super) fn compile_tui_part(
         deps: pf.deps,
         dev_deps: pf.dev_deps,
         assets: BTreeMap::new(),
+        binary_assets: BTreeMap::new(),
         features: BTreeMap::new(),
         entry_fn: "run".to_string(),
         entry_from_fn: None,

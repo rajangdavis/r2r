@@ -919,3 +919,83 @@ end
 "#;
     assert_error_code(fold_u32_max, "E-ZERO-BAD-BOUNDS");
 }
+
+#[test]
+fn kani_module_discloses_assumptions_emits_cover_and_compiles_under_cfg_kani() {
+    let spec = r#"
+core "kani_oracle_core", version: "0.1.0" do
+  set :profile, :no_std_core
+  set :float, :allow
+
+  enum :Mode, variants: [:idle, :run]
+  bitflags :Flags, flags: [:read, :write]
+
+  state :Gauge do
+    field :level, :u32, default: 0, min: 0, max: 100
+    field :mode, :Mode, default: :idle
+    invariant :bounded do |s|
+      s.level <= 100
+    end
+  end
+
+  step :set_level, state: :Gauge, returns: :u32 do
+    param :next_level, :u32, min: 1, max: 100
+    body do |state, next_level|
+      state.level = next_level
+      state.level
+    end
+  end
+
+  law :flags_and_float_finite, cases: 8 do
+    forall :x, :f64
+    forall :m, :Mode
+    forall :fl, :Flags
+    forall :n, :u32, min: 1, max: 50
+    body do |x, m, fl, n|
+      (m == Mode::Idle || m == Mode::Run) && (fl.intersect(Flags::ALL).bits() == fl.bits()) && (x + 0.0 == x) && n >= 1 && n <= 50
+    end
+  end
+end
+"#;
+    let files = ZeroCoreDomain.emit("kani_oracle_core.rbst", spec).expect("emit ok");
+    let lib = files.get("src/lib.rs").expect("src/lib.rs");
+    for needle in [
+        "// r2r-kani-assumption:",
+        "enum Mode variant idx < 2",
+        "bitflags Flags masked to Flags::ALL.bits()",
+        "state Gauge assumes check_invariants()",
+        "u32 bounded by min=1",
+        "u32 bounded by max=100",
+        "f64 is_finite()",
+        "kani::cover!(true, \"non-vacuous kani harness proof_step_gauge_set_level\")",
+        "kani::cover!(true, \"non-vacuous kani harness proof_law_flags_and_float_finite\")",
+    ] {
+        assert!(lib.contains(needle), "missing `{needle}` in emitted src/lib.rs");
+    }
+
+    let kdir = std::env::temp_dir().join(format!("r2r_zero_kani_oracle_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&kdir);
+    std::fs::create_dir_all(&kdir).expect("create kdir");
+    let proc_rs = kdir.join("kani_proc.rs");
+    let proc_so = kdir.join(format!("{}kani_proc{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX));
+    std::fs::write(&proc_rs, "extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro_attribute]\npub fn proof(_attr: TokenStream, item: TokenStream) -> TokenStream { format!(\"#[allow(dead_code)] {item}\").parse().unwrap() }\n").unwrap();
+    assert!(std::process::Command::new("rustc").args(["--crate-type", "proc-macro", "--edition", "2021", "--crate-name", "kani_proc", "-o"]).arg(&proc_so).arg(&proc_rs).output().unwrap().status.success());
+    let kani_shim = kdir.join("kani.rs");
+    let kani_rlib = kdir.join("libkani.rlib");
+    std::fs::write(&kani_shim, "#![no_std]\npub use kani_proc::proof;\npub fn any<T: Default>() -> T { T::default() }\npub fn assume(_cond: bool) {}\n#[macro_export] macro_rules! cover { ($cond:expr $(, $($rest:tt)*)?) => {{ let _: bool = $cond; }}; }\n").unwrap();
+    assert!(std::process::Command::new("rustc").args(["--crate-type", "lib", "--edition", "2021", "--crate-name", "kani", "--extern"]).arg(format!("kani_proc={}", proc_so.display())).arg("-o").arg(&kani_rlib).arg(&kani_shim).output().unwrap().status.success());
+
+    let lib_rs = kdir.join("lib.rs");
+    let out_rlib = kdir.join("libkani_oracle_core.rlib");
+    std::fs::write(&lib_rs, lib).unwrap();
+    let out = std::process::Command::new("rustc")
+        .args(["--crate-type", "lib", "--edition", "2021", "--cfg", "kani", "-D", "warnings", "--extern"])
+        .arg(format!("kani={}", kani_rlib.display()))
+        .arg("-L").arg(&kdir)
+        .arg("-o").arg(&out_rlib)
+        .arg(&lib_rs)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&kdir);
+    assert!(out.status.success(), "--cfg kani rustc failed:\n{}", String::from_utf8_lossy(&out.stderr));
+}

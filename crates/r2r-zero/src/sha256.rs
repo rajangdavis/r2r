@@ -27,7 +27,12 @@ const K: [u32; 64] = [
     0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
 ];
 
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+#[inline(always)]
+const fn hex_nibble(n: u8) -> u8 {
+    let n = n & 0x0f;
+    let is_alpha = (9u8.wrapping_sub(n) >> 7) & 1;
+    b'0' + n + is_alpha * (b'a' - b'0' - 10)
+}
 
 /// Streaming FIPS 180-4 SHA-256 hasher with zero heap allocation.
 #[derive(Debug, Clone)]
@@ -113,6 +118,35 @@ impl Default for Sha256 {
     }
 }
 
+#[inline]
+fn scrub_bytes(buf: &mut [u8]) {
+    let mut i = 0;
+    while i < buf.len() {
+        buf[i] = core::hint::black_box(0u8);
+        i += 1;
+    }
+    let _ = core::hint::black_box(&*buf);
+}
+
+#[inline]
+fn scrub_u32s(buf: &mut [u32]) {
+    let mut i = 0;
+    while i < buf.len() {
+        buf[i] = core::hint::black_box(0u32);
+        i += 1;
+    }
+    let _ = core::hint::black_box(&*buf);
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        scrub_u32s(&mut self.state);
+        scrub_bytes(&mut self.buf);
+        self.buf_len = 0;
+        self.total_bytes = 0;
+    }
+}
+
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
     let mut i = 0;
@@ -165,6 +199,7 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[5] = state[5].wrapping_add(f);
     state[6] = state[6].wrapping_add(g);
     state[7] = state[7].wrapping_add(h);
+    scrub_u32s(&mut w);
 }
 
 /// Computes the one-shot SHA-256 digest of `data`.
@@ -185,8 +220,8 @@ pub fn format_hex32(digest: &[u8; 32]) -> [u8; 64] {
     let mut i = 0;
     while i < 32 {
         let b = digest[i];
-        out[i * 2] = HEX_LOWER[(b >> 4) as usize];
-        out[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+        out[i * 2] = hex_nibble(b >> 4);
+        out[i * 2 + 1] = hex_nibble(b & 0x0f);
         i += 1;
     }
     out

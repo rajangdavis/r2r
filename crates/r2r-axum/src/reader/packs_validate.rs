@@ -232,10 +232,11 @@ impl<'pr> ruby_prism::Visit<'pr> for BodyAccessScanner<'_> {
                     let kind = match cname {
                         "create" | "create!" | "insert" | "insert_all" | "update" | "update!"
                         | "update_all" | "delete" | "delete_all" | "destroy" | "destroy_all"
-                        | "upsert" | "upsert_all" | "save" | "save!" => Some(PackRefKind::TableWrite),
-                        "find" | "find_by" | "all" | "where" | "first" | "last" | "count"
+                        | "upsert" | "upsert_all" | "save" | "save!" | "reset_counters" => Some(PackRefKind::TableWrite),
+                        "find" | "find_by" | "find_by!" | "find_by_token_for" | "find_by_token_for!" | "authenticate_by" | "all" | "where" | "first" | "first!" | "last" | "count"
                         | "exists?" | "paginate" | "order" | "limit" | "offset" | "eager_load"
-                        | "includes" | "group" | "having" | "pluck" | "select" => Some(PackRefKind::TableRead),
+                        | "includes" | "group" | "having" | "pluck" | "select"
+                        | "find_each" | "in_batches" | "strict_loading" => Some(PackRefKind::TableRead),
                         _ => None,
                     };
                     if let Some(kind) = kind {

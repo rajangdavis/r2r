@@ -1,6 +1,8 @@
 use crate::emit::body::{parse_status_code, rust_str, split_call_args};
+use crate::emit::body_model_r2::{extract_hash_map, lower_preload_call, maybe_normalize_filter_val};
 use crate::emit::body_model_writes::{
-    build_ext_model_params_arg, coerce_filter_value, format_model_call, try_lower_ext_model_chain,
+    build_ext_model_params_arg, coerce_col_value, coerce_filter_value_for_col, format_model_call,
+    is_digested_filter_col, try_lower_ext_model_chain,
 };
 use crate::emit::body_sql::DeferredQuery;
 use crate::emit::body_sql_expr::{coerce_to_scalar, lower_expr, lower_json_expr, strip_outer_parens, Expr, SqlLowerCtx, VarType};
@@ -15,6 +17,34 @@ const ERR_500: &str = "(axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Jso
 
 fn json_resp_expr(status: u16, body: &str) -> String {
     format!("(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::OK), [(axum::http::header::CONTENT_TYPE, \"application/json\")], {body}).into_response()")
+}
+
+fn rescue_not_found_none(ir: &crate::ir::AxumIr) -> Option<String> {
+    let rescue = ir.cp5c.app_controller.rescues.iter()
+        .chain(ir.cp5c.controller_extras.values().flat_map(|e| e.rescues.iter()))
+        .find(|r| r.exception == "not_found" || r.exception.ends_with("RecordNotFound"))?;
+    let mut src = rescue.body_source.trim();
+    for (open, close) in [("do", "end"), ("{", "}")] {
+        src = src.strip_prefix(open).unwrap_or(src).trim();
+        src = src.strip_suffix(close).unwrap_or(src).trim();
+    }
+    let parsed = ruby_prism::parse(src.as_bytes());
+    if parsed.errors().next().is_some() { return None; }
+    let program = parsed.node().as_program_node()?;
+    let stmt = program.statements().body().iter().next()?;
+    let call = stmt.as_call_node()?;
+    let name = std::str::from_utf8(call.name().as_slice()).ok()?;
+    let (pos, kw) = split_call_args(&call)?;
+    match name {
+        "head" => Some(format!("axum::http::StatusCode::from_u16({}).unwrap_or(axum::http::StatusCode::NOT_FOUND).into_response()", parse_status_code(pos.first()?)?)),
+        "redirect_to" => Some(format!("(axum::http::StatusCode::from_u16(302).unwrap_or(axum::http::StatusCode::FOUND), [(axum::http::header::LOCATION, {}), (axum::http::header::CONTENT_TYPE, \"text/html; charset=utf-8\")]).into_response()", rust_str(&prism_util::as_string(pos.first()?)?))),
+        "text" | "render" => {
+            let node = if name == "text" { pos.first()? } else { kw.get("plain")? };
+            let body = rust_str(&prism_util::as_string(node)?);
+            Some(format!("(axum::http::StatusCode::OK, [(axum::http::header::CONTENT_TYPE, \"text/plain; charset=utf-8\")], {body}).into_response()"))
+        }
+        _ => None,
+    }
 }
 
 /// Build the optional `, &crate::db::<Fn>Params { ... }` argument snippet for a model chain.
@@ -36,14 +66,23 @@ pub(crate) fn build_model_params_arg(
         ModelQueryKind::Insert { .. }
         | ModelQueryKind::InsertFrom { .. }
         | ModelQueryKind::UpdateAll { .. }
+        | ModelQueryKind::Becomes { .. }
         | ModelQueryKind::Destroy => return build_ext_model_params_arg(ctx, fn_name, chain, env),
         _ => {
             for f in &chain.filters {
-                if f.filter.op.is_unary() { continue; }
+                if f.filter.op.binds_no_param() { continue; }
                 if seen.insert(f.filter.param_name.clone()) {
                     let val = lower_expr(ctx, f.value_node.as_ref()?, env)?;
-                    let c = coerce_filter_value(&val, f.filter.op, f.filter.ty);
+                    let dig = is_digested_filter_col(ctx, &chain.model, f.filter.table_alias.as_deref(), &f.filter.column);
+                    let c = coerce_filter_value_for_col(&val, f.filter.op, f.filter.ty, dig);
+                    let c = maybe_normalize_filter_val(ctx, &chain.model, f.filter.table_alias.as_deref(), &f.filter.column, f.filter.op, c, f.filter.ty);
                     inits.push(format!("{}: {c}", f.filter.param_name));
+                }
+            }
+            for ea in &chain.expr_args {
+                if seen.insert(ea.param_name.clone()) {
+                    let val = lower_expr(ctx, &ea.value_node, env)?;
+                    inits.push(format!("{}: {}", ea.param_name, coerce_to_scalar(&val, ea.ty)));
                 }
             }
             if let ModelQueryKind::GroupHaving { having_param, .. } = &chain.kind {
@@ -55,12 +94,20 @@ pub(crate) fn build_model_params_arg(
                     inits.push(format!("{having_param}: {vc}"));
                 }
             }
-            if let Some(ref lim) = chain.limit {
+            if let Some(v) = chain.limit_lit {
+                if seen.insert("limit".to_string()) {
+                    inits.push(format!("limit: {}_i64", v));
+                }
+            } else if let Some(ref lim) = chain.limit {
                 if seen.insert("limit".to_string()) {
                     inits.push(format!("limit: {}", coerce_to_scalar(&lower_expr(ctx, lim, env)?, ScalarType::I64)));
                 }
             }
-            if let Some(ref off) = chain.offset {
+            if let Some(v) = chain.offset_lit {
+                if seen.insert("offset".to_string()) {
+                    inits.push(format!("offset: {}_i64", v));
+                }
+            } else if let Some(ref off) = chain.offset {
                 if seen.insert("offset".to_string()) {
                     inits.push(format!("offset: {}", coerce_to_scalar(&lower_expr(ctx, off, env)?, ScalarType::I64)));
                 }
@@ -85,12 +132,8 @@ fn lower_model_struct_literal(
     let mut inits = Vec::with_capacity(fields.len());
     for f in &fields {
         if let Some(vnode) = kw.get(&f.name) {
-            if vnode.as_nil_node().is_some() && f.optional {
-                inits.push(format!("{}: None", f.name));
-            } else {
-                let c = coerce_to_scalar(&lower_expr(ctx, vnode, env)?, f.ty);
-                inits.push(if f.optional { format!("{}: Some({c})", f.name) } else { format!("{}: {c}", f.name) });
-            }
+            let val = coerce_col_value(ctx, model_name, vnode, f, env)?;
+            inits.push(format!("{}: {val}", f.name));
         } else if f.optional {
             inits.push(format!("{}: None", f.name));
         } else {
@@ -100,19 +143,6 @@ fn lower_model_struct_literal(
     Some(format!("crate::db::{model_name} {{ {} }}", inits.join(", ")))
 }
 
-fn extract_hash_map<'a>(node: &ruby_prism::Node<'a>) -> Option<BTreeMap<String, ruby_prism::Node<'a>>> {
-    let elems: Vec<ruby_prism::Node<'a>> = if let Some(h) = node.as_hash_node() {
-        h.elements().iter().collect()
-    } else if let Some(kh) = node.as_keyword_hash_node() {
-        kh.elements().iter().collect()
-    } else { return None; };
-    let mut map = BTreeMap::new();
-    for e in elems {
-        let assoc = e.as_assoc_node()?;
-        map.insert(prism_util::as_symbol_or_string(&assoc.key())?, assoc.value());
-    }
-    Some(map)
-}
 
 fn lower_upsert_rows_arg(
     ctx: &mut SqlLowerCtx<'_>,
@@ -161,6 +191,7 @@ pub(crate) fn try_lower_model_expr(
             }
         }
     }
+    if let Some(tr) = crate::emit::body_model_dirty::try_lower_model_track_class_call(ctx, call, env) { return Some(tr); }
     if ctx.ir.sql.database.is_none() { return None; }
     let chain = parse_model_chain(&call.as_node(), &ctx.ir.sql).ok()??;
     let fn_name = find_model_query(&ctx.ir.sql, &chain.model, &chain.kind)?.fn_name.clone();
@@ -191,6 +222,7 @@ pub(crate) fn try_lower_model_expr(
             build_model_params_arg(ctx, &fn_name, &chain, env)?,
             VarType::ListModelRow { model: chain.model.clone(), assoc: Some(assoc.clone()) },
         ),
+        ModelQueryKind::Preload { .. } => lower_preload_call(ctx, &fn_name, &chain, env)?,
         ModelQueryKind::GroupHaving { .. } => (
             build_model_params_arg(ctx, &fn_name, &chain, env)?,
             VarType::GroupRow,
@@ -401,11 +433,16 @@ fn lower_render_one<'a>(
 ) -> Option<String> {
     let pad = " ".repeat(indent);
     if let Some(chain) = resolve_deferred_chain(arg, deferred, &ctx.ir.sql) {
-        let nf_payload = match nf_node {
-            Some(n) => lower_json_expr(ctx, n, env)?,
-            None => "serde_json::json!({ \"error\": \"not found\" })".to_string(),
+        let nf_code = match rescue_not_found_none(ctx.ir) {
+            Some(code) => format!("{pad}        {code}\n"),
+            None => {
+                let nf_payload = match nf_node {
+                    Some(n) => lower_json_expr(ctx, n, env)?,
+                    None => "serde_json::json!({ \"error\": \"not found\" })".to_string(),
+                };
+                format!("{pad}        (axum::http::StatusCode::NOT_FOUND, axum::Json({nf_payload})).into_response()\n")
+            }
         };
-        let nf_code = format!("{pad}        (axum::http::StatusCode::NOT_FOUND, axum::Json({nf_payload})).into_response()\n");
         return emit_fused_find_with_ref(ctx, ser, &chain, status, &nf_code, env, indent);
     }
     let expr = lower_expr(ctx, arg, env)?;
@@ -415,13 +452,23 @@ fn lower_render_one<'a>(
             let write_fn = serializer_write_fn(ser, assoc.as_deref(), false)?;
             Some(format!("{pad}{{\n{pad}    let mut buf = bytes::BytesMut::with_capacity(512);\n{pad}    {write_fn}(&mut buf, &{});\n{pad}    {resp}\n{pad}}}", strip_outer_parens(&expr.code)))
         }
+        VarType::TrackedModelRow { model } if model == &ser.model => {
+            let write_fn = serializer_write_fn(ser, None, false)?;
+            Some(format!("{pad}{{\n{pad}    let mut buf = bytes::BytesMut::with_capacity(512);\n{pad}    {write_fn}(&mut buf, &({}).record);\n{pad}    {resp}\n{pad}}}", strip_outer_parens(&expr.code)))
+        }
         VarType::OptModelRow { model, assoc } if model == &ser.model => {
             let write_fn = serializer_write_fn(ser, assoc.as_deref(), false)?;
-            let nf_payload = match nf_node {
-                Some(n) => lower_json_expr(ctx, n, env)?,
-                None => "serde_json::json!({ \"error\": \"not found\" })".to_string(),
+            let nf_expr = match rescue_not_found_none(ctx.ir) {
+                Some(code) => code,
+                None => {
+                    let nf_payload = match nf_node {
+                        Some(n) => lower_json_expr(ctx, n, env)?,
+                        None => "serde_json::json!({ \"error\": \"not found\" })".to_string(),
+                    };
+                    format!("(axum::http::StatusCode::NOT_FOUND, axum::Json({nf_payload})).into_response()")
+                }
             };
-            Some(format!("{pad}match {} {{\n{pad}    Some(ref row) => {{ let mut buf = bytes::BytesMut::with_capacity(512); {write_fn}(&mut buf, row); {resp} }}\n{pad}    None => (axum::http::StatusCode::NOT_FOUND, axum::Json({nf_payload})).into_response(),\n{pad}}}", strip_outer_parens(&expr.code)))
+            Some(format!("{pad}match {} {{\n{pad}    Some(ref row) => {{ let mut buf = bytes::BytesMut::with_capacity(512); {write_fn}(&mut buf, row); {resp} }}\n{pad}    None => {nf_expr},\n{pad}}}", strip_outer_parens(&expr.code)))
         }
         _ => None,
     }

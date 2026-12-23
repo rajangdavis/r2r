@@ -177,21 +177,31 @@ fn emit_axum_layers_wires_security_headers_sameorigin_and_outermost_gzip() {
     assert!(code.contains("x-permitted-cross-domain-policies"));
     assert!(code.contains("x-xss-protection"));
     assert!(code.contains("strict-transport-security"));
-    assert!(code.contains("flate2::write::GzEncoder"));
+    assert!(code.contains("flate2::Compress::new_gzip("));
+    assert!(code.contains("compress.reset()"));
+    assert!(!code.contains("flate2::Crc"));
+    assert!(code.contains("thread_local!"));
+    assert!(code.contains("compress_gzip_bytes"));
+    assert!(!code.contains("GzEncoder"));
     assert!(code.contains("accept-encoding"));
     assert!(code.contains("axum::http::Method::HEAD"));
     assert!(code.contains("bytes.is_empty()"));
     assert!(code.contains("too_large"));
     let sse_pos = code.find("text/event-stream").expect("apply_gzip_front must detect SSE");
+    let media_pos = code.find("is_precompressed_media(ct)").or_else(|| code.find("ct.map(is_precompressed_media)")).expect("apply_gzip_front must skip precompressed media");
     let buf_pos = code.find("axum::body::to_bytes").expect("gzip body buffering present");
     assert!(sse_pos < buf_pos, "SSE guard must short-circuit before body buffering");
+    assert!(media_pos < buf_pos, "media guard must short-circuit before body buffering");
     assert!(code.contains("|| is_sse"));
+    assert!(code.contains("|| is_media"));
 
     let mut standalone_gz = String::new();
     emit_axum_gzip_front_fn(&mut standalone_gz);
     assert!(standalone_gz.contains("async fn apply_gzip_front("));
+    assert!(standalone_gz.contains("fn is_precompressed_media("));
     assert!(standalone_gz.contains("text/event-stream"));
     assert!(standalone_gz.contains("|| is_sse"));
+    assert!(standalone_gz.contains("|| is_media"));
 
     let no_gzip = emit_axum_layers_rs(&layers[..1], false);
     assert!(no_gzip.contains("apply_security_headers"));
@@ -379,7 +389,7 @@ fn emit_axum_layers_security_and_method_override_code_shape_and_zero_diff() {
     // Default CSRF constants
     let def_csrf = compile("def_csrf.rbst", r##"middleware "d" do use_layer :csrf end"##).unwrap();
     let def_code = emit_axum_layers_rs(&def_csrf.layers, false);
-    assert!(def_code.contains(r#"pub const CSRF_COOKIE_NAME: &str = "_trax_csrf";"#));
+    assert!(def_code.contains(r#"pub const CSRF_COOKIE_NAME: &str = "_sokuryu_csrf";"#));
     assert!(def_code.contains(r#"pub const CSRF_HEADER_NAME: &str = "x-csrf-token";"#));
     assert!(def_code.contains(r#"pub const CSRF_SECRET_ENV: &str = "SECRET_KEY_BASE";"#));
     assert!(def_code.contains("pub const CSRF_SKIP_PATHS: &[&str] = &[];"));
@@ -410,7 +420,7 @@ end
     assert!(code.contains("pub fn init_csrf_key() -> Result<(), String>"));
     assert!(code.contains("pub fn init_csrf_key_from_bytes(secret: &[u8]) -> Result<(), String>"));
     assert!(code.contains("ring::hkdf::HKDF_SHA256"));
-    assert!(code.contains(r#"b"trax:csrf:v1""#));
+    assert!(code.contains(r#"b"sokuryu:csrf:v1""#));
     assert!(code.contains(r#"b"cookie-hmac""#));
     assert!(code.contains("fn ct_eq("));
     assert!(!code.contains("verify_slices_are_equal"));
@@ -487,7 +497,7 @@ end"##,
     let rid_pos = both_code.find(".layer(axum::middleware::from_fn(apply_request_id))").unwrap();
     assert!(sec_pos < tr_pos && tr_pos < rid_pos, "request_id must wrap outermost around trace");
     assert!(both_code.contains("OTEL_SERVICE_NAME"));
-    assert!(both_code.contains("TRAX_OTEL_LOG"));
+    assert!(both_code.contains("SOKURYU_OTEL_LOG"));
     assert!(both_code.contains("x-request-id"));
     assert!(both_code.contains("traceparent"));
 
@@ -583,4 +593,225 @@ end"##,
 
     let compat_svc = emit_trace_module_with_service(true, false, Some("custom-svc"));
     assert!(compat_svc.contains(r#"DEFAULT_SERVICE_NAME: &str = "custom-svc""#));
+}
+
+#[test]
+fn rack_defaults_single_pass_etag_and_zero_alloc_marker() {
+    let src = r##"
+middleware "rack_opt" do
+  use_layer :rack_defaults, security_headers: true, etag: true, session_cookie: "_sid"
+end
+"##;
+    let ir = compile("rack_opt.rbst", src).unwrap();
+    let code = emit_axum_layers_rs(&ir.layers, false);
+    let d_start = code.find("fn r2r_rack_digest(").expect("r2r_rack_digest emitted");
+    let d_end = code.find("fn r2r_random_token(").expect("r2r_random_token emitted");
+    let digest_fn = &code[d_start..d_end];
+    assert!(!digest_fn.contains("DefaultHasher"), "r2r_rack_digest must use single-pass mixing, not DefaultHasher");
+    assert!(!digest_fn.contains("format!"), "r2r_rack_digest must format on stack without format!");
+    assert!(digest_fn.contains("chunks_exact(8)"));
+    assert!(digest_fn.contains("[u8; 32]"));
+    assert!(code.contains("let mut etag_buf = [0u8; 36];"));
+    assert!(code.contains("HeaderValue::from_bytes(&etag_buf)"));
+    assert!(code.contains(r#"let marker_val = headers.remove("x-rack-defaults");"#));
+    assert!(!code.contains("map(str::to_owned)).unwrap_or_default()"));
+
+    let harness = format!(
+        "#![forbid(unsafe_code)]\n{digest_fn}\nfn main() {{\n\
+for input in [&b\"\"[..], &b\"abc\"[..], &b\"0123456789abcdef01234\"[..]] {{\n\
+    let d1 = r2r_rack_digest(input, false);\n\
+    let d2 = r2r_rack_digest(input, false);\n\
+    assert_eq!(d1, d2);\n\
+    assert!(d1.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));\n\
+}}\n\
+assert_ne!(r2r_rack_digest(b\"0123456789abcdef01234\", false), r2r_rack_digest(b\"0123456789abcdef01235\", false));\n\
+assert_ne!(r2r_rack_digest(b\"hello\", true), r2r_rack_digest(b\"hello\", true));\n\
+}}\n"
+    );
+    let tmp = std::env::temp_dir().join(format!("r2r_tower_rack_digest_{}", std::process::id()));
+    let src_path = tmp.with_extension("rs");
+    let bin_path = tmp.with_extension("bin");
+    std::fs::write(&src_path, harness).unwrap();
+    let status = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "-D", "warnings", "-o"])
+        .arg(&bin_path)
+        .arg(&src_path)
+        .status()
+        .expect("invoke rustc");
+    assert!(status.success(), "r2r_rack_digest oracle failed to compile");
+    let run = std::process::Command::new(&bin_path).status().expect("run digest oracle");
+    assert!(run.success(), "r2r_rack_digest oracle failed runtime assertions");
+    let _ = std::fs::remove_file(&src_path);
+    let _ = std::fs::remove_file(&bin_path);
+}
+
+#[test]
+fn compression_layer_gzip_level_emits_custom_default_and_preserves_standalone() {
+    let ir = compile(
+        "comp_lvl.rbst",
+        r##"middleware "comp_lvl" do
+  use_layer :compression, gzip_level: 3
+end"##,
+    )
+    .unwrap();
+    assert_eq!(
+        ir.layers[0].options.get("gzip_level").map(String::as_str),
+        Some("3")
+    );
+    let code = emit_axum_layers_rs(&ir.layers, false);
+    assert!(code.contains("async fn apply_gzip_front("));
+    assert!(code.contains("fn is_precompressed_media("));
+    assert!(code.contains("SOKURYU_FRONT_GZIP_LEVEL"));
+    assert!(code.contains("            3,
+"));
+
+    let mut standalone = String::new();
+    emit_axum_gzip_front_fn(&mut standalone);
+    assert!(standalone.contains("async fn apply_gzip_front("));
+    assert!(standalone.contains("SOKURYU_FRONT_GZIP_LEVEL"));
+    assert!(standalone.contains("            6,
+"));
+}
+
+#[test]
+fn apply_gzip_front_zero_alloc_and_early_short_circuit() {
+    let ir = compile(
+        "comp_zero.rbst",
+        r##"middleware "comp_zero" do
+  use_layer :compression
+end"##,
+    )
+    .unwrap();
+    let code = emit_axum_layers_rs(&ir.layers, false);
+    let start = code.find("async fn apply_gzip_front(").expect("apply_gzip_front");
+    let body = &code[start..];
+    assert!(!body.contains("to_ascii_lowercase"), "apply_gzip_front must not allocate with to_ascii_lowercase");
+    assert!(body.contains(r#"eq_ignore_ascii_case(b"accept-encoding")"#));
+    assert!(body.contains(r#"eq_ignore_ascii_case(b"no-transform")"#));
+    assert!(body.contains(r#"eq_ignore_ascii_case(b"text/event-stream")"#));
+    let vary_pos = body.find("res.headers_mut().insert(axum::http::header::VARY").expect("Vary insert");
+    let early_pos = body.find("if is_head || !client_accepts_gzip || status.is_informational()").expect("early return");
+    let ce_pos = body.find("axum::http::header::CONTENT_ENCODING").expect("CONTENT_ENCODING");
+    let cc_pos = body.find("axum::http::header::CACHE_CONTROL").expect("CACHE_CONTROL");
+    let cl_pos = body.find("axum::http::header::CONTENT_LENGTH").expect("CONTENT_LENGTH");
+    let ct_pos = body.find("axum::http::header::CONTENT_TYPE").expect("CONTENT_TYPE");
+    assert!(vary_pos < early_pos, "Vary: accept-encoding must be inserted before early return");
+    assert!(early_pos < ce_pos && early_pos < cc_pos && early_pos < cl_pos && early_pos < ct_pos, "early return must precede header scans");
+}
+
+#[test]
+fn front_cache_len_empty_fast_path_and_zero_vec_key() {
+    let ir = compile(
+        "front_s4.rbst",
+        r##"middleware "front_s4" do
+  use_layer :front, enabled: :front, cache_mb: 16
+end"##,
+    )
+    .unwrap();
+    let code = emit_axum_layers_rs(&ir.layers, false);
+    assert!(code.contains("static FRONT_CACHE_LEN: std::sync::atomic::AtomicUsize"));
+    assert!(code.contains("if FRONT_CACHE_MB > 0 { front_cache_key(&req) } else { None }"));
+    let lookup_start = code.find("fn front_lookup(").expect("front_lookup");
+    let lookup_end = code.find("fn front_if_none_match(").expect("front_if_none_match");
+    let lookup_body = &code[lookup_start..lookup_end];
+    let atomic_pos = lookup_body
+        .find("FRONT_CACHE_LEN.load(std::sync::atomic::Ordering::Relaxed) == 0")
+        .expect("empty fast path");
+    let lock_pos = lookup_body.find("front_cache().read()").expect("front_cache read");
+    assert!(atomic_pos < lock_pos, "FRONT_CACHE_LEN == 0 must precede RwLock read");
+
+    let key_start = code.find("fn front_cache_key(").expect("front_cache_key");
+    let key_end = code.find("fn front_ttl_seconds(").expect("front_ttl_seconds");
+    let key_body = &code[key_start..key_end];
+    assert!(key_body.contains("String::with_capacity("));
+    assert!(!key_body.contains(".collect::<Vec<_>>().join("));
+    assert!(!key_body.contains("format!("));
+}
+
+#[test]
+fn method_override_uses_stack_future_pass_through_and_rack_defaults_fast_paths() {
+    let mo_ir = compile(
+        "mo_s4.rbst",
+        r##"middleware "mo_s4" do
+  use_layer :method_override
+end"##,
+    )
+    .unwrap();
+    let mo_code = emit_axum_layers_rs(&mo_ir.layers, false);
+    assert!(mo_code.contains("pub enum MethodOverrideFuture<F>"));
+    assert!(mo_code.contains("type Future = MethodOverrideFuture<S::Future>;"));
+    assert_eq!(mo_code.matches("MethodOverrideFuture::Pass(").count(), 3);
+    assert_eq!(mo_code.matches("Box::pin(").count(), 1);
+
+    let rd_ir = compile(
+        "rd_s4.rbst",
+        r##"middleware "rd_s4" do
+  use_layer :rack_defaults, security_headers: true, etag: true, refresh_cookies: ["a", "b"], session_cookie: "_sid", hsts_secs: 31536000, version: "v1"
+end"##,
+    )
+    .unwrap();
+    let rd_code = emit_axum_layers_rs(&rd_ir.layers, false);
+    assert!(rd_code.contains("let if_none_match = if is_get {"));
+    assert!(rd_code.contains("if request.headers().contains_key(header::COOKIE)"));
+    assert_eq!(rd_code.matches("request.headers().get_all(header::COOKIE)").count(), 1);
+    assert!(rd_code.contains("let need_etag = !is_live_hdr && matches!(status_u16, 200 | 201)"));
+    assert!(rd_code.contains("let need_preload = false;"));
+    assert!(rd_code.contains(r#"header::HeaderName::from_static("x-frame-options")"#));
+    assert!(rd_code.contains(r#"header::HeaderName::from_static("strict-transport-security")"#));
+    assert!(rd_code.contains(r#"header::HeaderName::from_static("x-version")"#));
+}
+
+#[test]
+fn response_cache_put_with_headers_arc_zero_copy_and_fallback_oracle() {
+    let module = r2r_tower::emit_response_cache_rs(1);
+    let oracle = format!(
+        r##"{module}
+#[test]
+fn put_with_headers_arc_returns_entry_or_original_vec() {{
+    clear();
+    let body = b"hello-arc".to_vec();
+    let arc = put_with_headers_arc(
+        "k_arc".to_string(),
+        200,
+        "text/plain".to_string(),
+        Some("\"e1\"".to_string()),
+        vec![("x-custom".to_string(), "1".to_string())],
+        body,
+        0,
+    )
+    .expect("must store and return Arc");
+    assert_eq!(arc.body, b"hello-arc");
+    assert_eq!(get_arc("k_arc").unwrap().body, b"hello-arc");
+
+    let oversized = vec![9u8; MAX_BODY_BYTES + 1];
+    let returned = put_with_headers_arc(
+        "k_big".to_string(),
+        200,
+        "text/plain".to_string(),
+        None,
+        Vec::new(),
+        oversized,
+        0,
+    )
+    .expect_err("oversized body must return original Vec");
+    assert_eq!(returned.len(), MAX_BODY_BYTES + 1);
+    assert_eq!(returned[0], 9u8);
+}}
+"##
+    );
+    let tmp = std::env::temp_dir().join(format!("r2r_tower_rc_arc_{}", std::process::id()));
+    let src_path = tmp.with_extension("rs");
+    let bin_path = tmp.with_extension("bin");
+    std::fs::write(&src_path, oracle).unwrap();
+    let status = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "--test", "-D", "warnings", "-o"])
+        .arg(&bin_path)
+        .arg(&src_path)
+        .status()
+        .expect("invoke rustc");
+    assert!(status.success(), "response_cache arc oracle failed to compile");
+    let run = std::process::Command::new(&bin_path).status().expect("run oracle");
+    let _ = std::fs::remove_file(&src_path);
+    let _ = std::fs::remove_file(&bin_path);
+    assert!(run.success(), "response_cache arc oracle failed");
 }

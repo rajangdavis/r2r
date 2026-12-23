@@ -28,6 +28,7 @@ pub struct CompilePolicy {
     pub forbid_impure_laws: bool,
     pub fips_strict: bool,
     pub pqc_strict: bool,
+    pub release: bool,
 }
 
 impl Default for CompilePolicy {
@@ -38,6 +39,7 @@ impl Default for CompilePolicy {
             forbid_impure_laws: true,
             fips_strict: false,
             pqc_strict: false,
+            release: false,
         }
     }
 }
@@ -1006,27 +1008,20 @@ version = "0.13.2"
 
         // proptest only in [dev-dependencies] -> PASSES
         let mut dev_only_files = clean_files();
-        dev_only_files.insert(
-            "Cargo.toml".to_string(),
-            "[package]\nname = \"calc\"\n[dependencies]\nclap = \"4.5\"\n[dev-dependencies]\nproptest = \"1.5\"\n"
-                .to_string(),
-        );
-        dev_only_files.insert("Cargo.lock".to_string(), lock.to_string());
+        dev_only_files.insert("Cargo.toml".into(), "[package]\nname = \"calc\"\n[dependencies]\nclap = \"4.5\"\n[dev-dependencies]\nproptest = \"1.5\"\n".into());
+        dev_only_files.insert("Cargo.lock".into(), lock.into());
         assert!(pass.check(&table, &dev_only_files, &strict).is_ok());
 
         // Transitive runtime dependency to p256 -> FAILS with E-PQC-LOCKFILE
         let mut runtime_p256_files = clean_files();
-        runtime_p256_files.insert(
-            "Cargo.toml".to_string(),
-            "[package]\nname = \"calc\"\n[dependencies]\nclap = \"4.5\"\nlegacy_auth = \"0.1\"\n[dev-dependencies]\nproptest = \"1.5\"\n"
-                .to_string(),
-        );
-        runtime_p256_files.insert("Cargo.lock".to_string(), lock.to_string());
-        let err = pass
-            .check(&table, &runtime_p256_files, &strict)
-            .unwrap_err();
+        runtime_p256_files.insert("Cargo.toml".into(), "[package]\nname = \"calc\"\n[dependencies]\nclap = \"4.5\"\nlegacy_auth = \"0.1\"\n[dev-dependencies]\nproptest = \"1.5\"\n".into());
+        runtime_p256_files.insert("Cargo.lock".into(), lock.into());
+        let err = pass.check(&table, &runtime_p256_files, &strict).unwrap_err();
         assert_eq!(err.diagnostics.len(), 1);
         assert_eq!(err.diagnostics[0].code.as_deref(), Some("E-PQC-LOCKFILE"));
         assert!(err.diagnostics[0].message.contains("p256"));
     }
+
+    #[test]
+    fn compile_policy_default_has_release_false() { assert!(!CompilePolicy::default().release); }
 }

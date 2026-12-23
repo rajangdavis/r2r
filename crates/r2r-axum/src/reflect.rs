@@ -363,6 +363,25 @@ pub fn build_reflection(ir: &AxumIr) -> ReflectionTable {
         });
     }
 
+    for h in &ir.cp5c.helpers {
+        let mut effs = crate::emit::secret_rt::body_secret_effects(ir, &h.body_source);
+        if (h.return_secret.is_some() || h.params.iter().any(|p| p.secret.is_some())) && !effs.contains(&Effect::Secret) {
+            effs.push(Effect::Secret);
+        }
+        if effs.is_empty() { effs.push(Effect::Pure); }
+        helpers.push(ReflectHelper {
+            name: format!("helper::{}", h.name),
+            line: h.line,
+            params: h.params.iter().map(|p| format!("{}: {}", p.name, crate::reader::helpers::helper_param_type(p).rust_param_type())).collect(),
+            return_type: crate::reader::helpers::helper_return_type(h).rust_type(),
+            fallible: false,
+            used_in_runtime: true,
+            used_in_laws: false,
+            effects: r2r_core::effects::normalize_effects(effs),
+            declared_effects: None,
+        });
+    }
+
     for ch in &ir.t7c.channels {
         entrypoints.push(ReflectEntrypoint {
             name: format!("GET {}", ch.path),

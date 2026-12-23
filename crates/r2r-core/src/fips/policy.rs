@@ -287,6 +287,26 @@ pub const BANNED_ALGO_TOKENS: &[BannedAlgoToken] = &[
         reason: "scrypt is not a NIST SP 800-132 / FIPS 140-3 approved KDF",
         alternative: "aws_lc_rs::pbkdf2 (PBKDF2-HMAC-SHA-256)",
     },
+    BannedAlgoToken {
+        token: "ring::",
+        reason: "ring does not carry a CMVP FIPS 140-3 validation certificate",
+        alternative: "aws_lc_rs (via aws-lc-fips-sys)",
+    },
+    BannedAlgoToken {
+        token: "HMAC_SHA1",
+        reason: "HMAC-SHA-1 is disallowed for new/legacy FIPS 140-3 authentication",
+        alternative: "aws_lc_rs::hmac::HMAC_SHA256",
+    },
+    BannedAlgoToken {
+        token: "HMAC_SHA1_FOR_LEGACY_USE_ONLY",
+        reason: "HMAC-SHA-1 is disallowed for FIPS 140-3 strict mode",
+        alternative: "aws_lc_rs::hmac::HMAC_SHA256",
+    },
+    BannedAlgoToken {
+        token: "PBKDF2_HMAC_SHA1",
+        reason: "PBKDF2-HMAC-SHA-1 is disallowed under FIPS 140-3 strict mode",
+        alternative: "aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA256",
+    },
 ];
 
 pub(crate) fn normalize_crate_name(name: &str) -> String {
@@ -322,5 +342,23 @@ mod tests {
         assert!(is_approved_fips_provider("AWS_LC_FIPS_SYS"));
         assert!(is_approved_fips_provider("rustls_webpki"));
         assert!(!is_approved_fips_provider("ring"));
+    }
+
+    #[test]
+    fn banned_algo_tokens_catch_ring_and_hmac_sha1_variants() {
+        let src = concat!(
+            "fn f() {\n",
+            "    ring::pbkdf2::derive();\n",
+            "    let _ = aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY;\n",
+            "    let _ = aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA1;\n",
+            "    let _ = HMAC_SHA1;\n",
+            "}\n",
+        );
+        let hits = crate::fips::scan_rust_source_for_banned_algos(src);
+        let tokens: Vec<&str> = hits.iter().map(|(_, t)| t.token).collect();
+        assert!(tokens.contains(&"ring::"), "{tokens:?}");
+        assert!(tokens.contains(&"HMAC_SHA1_FOR_LEGACY_USE_ONLY"), "{tokens:?}");
+        assert!(tokens.contains(&"PBKDF2_HMAC_SHA1"), "{tokens:?}");
+        assert!(tokens.contains(&"HMAC_SHA1"), "{tokens:?}");
     }
 }

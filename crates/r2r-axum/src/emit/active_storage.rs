@@ -1,4 +1,4 @@
-//! Rails 7/8 ActiveStorage verifier, signed blob IDs, disk service URLs, direct uploads, and `TraxUpload`.
+//! Rails 7/8 ActiveStorage verifier, signed blob IDs, disk service URLs, direct uploads, and `SokuryuUpload`.
 #![forbid(unsafe_code)]
 
 use crate::ir::AxumIr;
@@ -31,7 +31,7 @@ pub fn ir_uses_active_storage(ir: &AxumIr) -> bool {
         "active_storage_",
         "inline_disposition",
         "image_variant",
-        "TraxUpload",
+        "SokuryuUpload",
     ];
     r2r_html::ir_uses_active_storage_helpers(&ir.html)
         || any_body_matches(ir, |body| NEEDLES.iter().any(|n| body.contains(n)))
@@ -42,13 +42,13 @@ pub fn emit_active_storage_rs() -> String {
     ACTIVE_STORAGE_TPL.to_string()
 }
 
-const ACTIVE_STORAGE_TPL: &str = r##"//! Rails 7/8 ActiveStorage verifier, signed IDs, disk URLs, direct uploads, and `TraxUpload`.
+const ACTIVE_STORAGE_TPL: &str = r##"//! Rails 7/8 ActiveStorage verifier, signed IDs, disk URLs, direct uploads, and `SokuryuUpload`.
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
 /// Uploaded or generated ActiveStorage blob payload ready to persist to local disk.
 #[derive(Debug, Clone)]
-pub struct TraxUpload {
+pub struct SokuryuUpload {
     pub filename: String,
     pub content_type: String,
     pub metadata: String,
@@ -57,7 +57,7 @@ pub struct TraxUpload {
     pub bytes: Vec<u8>,
 }
 
-impl TraxUpload {
+impl SokuryuUpload {
     /// Persist bytes under `<root>/<key[0..2]>/<key[2..4]>/<key>` and return the generated key (or `""` on IO error).
     pub fn store(&self, root: &str) -> String {
         let key = active_storage_key();
@@ -94,9 +94,7 @@ pub fn active_storage_key() -> String {
     let mut out = String::with_capacity(28);
     let mut buf = [0u8; 64];
     while out.len() < 28 {
-        if rng.fill(&mut buf).is_err() {
-            break;
-        }
+        rng.fill(&mut buf).expect("CSPRNG failure");
         for &b in &buf {
             if b < 252 {
                 out.push(ALPHABET[(b % 36) as usize] as char);
@@ -132,29 +130,43 @@ pub fn inline_disposition(filename: &str) -> String {
     format!("inline; filename=\"{plain}\"; filename*=UTF-8''{star}")
 }
 
-fn active_storage_hmac_key(secret: &[u8]) -> [u8; 64] {
-    static CACHED: std::sync::OnceLock<(Vec<u8>, [u8; 64])> = std::sync::OnceLock::new();
-    let (cached_secret, cached_key) = CACHED.get_or_init(|| {
-        let mut key = [0u8; 64];
-        let iters = std::num::NonZeroU32::new(1_000).expect("non-zero pbkdf2 iterations");
-        ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, iters, b"ActiveStorage", secret, &mut key);
-        (secret.to_vec(), key)
+fn active_storage_hmac_key(secret: &[u8]) -> std::sync::Arc<ring::hmac::Key> {
+    static FP_KEY: std::sync::OnceLock<ring::hmac::Key> = std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<[u8; 32], std::sync::Arc<ring::hmac::Key>>>,
+    > = std::sync::OnceLock::new();
+    let fp_key = FP_KEY.get_or_init(|| {
+        ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
+            .expect("OS CSPRNG failed")
     });
-    if cached_secret.as_slice() == secret {
-        return *cached_key;
+    let mut fp = [0u8; 32];
+    fp.copy_from_slice(ring::hmac::sign(fp_key, secret).as_ref());
+    let cache = CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    if let Some(k) = cache.read().ok().and_then(|g| g.get(&fp).cloned()) {
+        return k;
     }
-    let mut key = [0u8; 64];
+    let mut derived = zeroize::Zeroizing::new([0u8; 64]);
     let iters = std::num::NonZeroU32::new(1_000).expect("non-zero pbkdf2 iterations");
-    ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, iters, b"ActiveStorage", secret, &mut key);
+    ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, iters, b"ActiveStorage", secret, &mut *derived);
+    let key = std::sync::Arc::new(ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &*derived));
+    drop(derived);
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= 128 { guard.clear(); }
+        guard.insert(fp, std::sync::Arc::clone(&key));
+    }
     key
 }
 
 fn hex_encode_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let hex_nib = |n: u8| -> char {
+        let lo = n & 0x0f;
+        let alpha = (9u8.wrapping_sub(lo)) >> 7;
+        (b'0' + lo + alpha * 39) as char
+    };
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+        out.push(hex_nib(b >> 4));
+        out.push(hex_nib(b));
     }
     out
 }
@@ -165,12 +177,18 @@ fn hex_decode_20(s: &str) -> Option<[u8; 20]> {
         return None;
     }
     let nibble = |b: u8| -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
+        let lt = |x: u8, bound: u8| -> u8 { ((u16::from(x).wrapping_sub(u16::from(bound))) >> 15) as u8 };
+        let m_dec = (lt(b, b'9' + 1) & (1 ^ lt(b, b'0'))).wrapping_neg();
+        let m_low = (lt(b, b'f' + 1) & (1 ^ lt(b, b'a'))).wrapping_neg();
+        let m_upp = (lt(b, b'F' + 1) & (1 ^ lt(b, b'A'))).wrapping_neg();
+        if (m_dec | m_low | m_upp) == 0 {
+            return None;
         }
+        Some(
+            (m_dec & b.wrapping_sub(b'0'))
+                | (m_low & b.wrapping_sub(b'a').wrapping_add(10))
+                | (m_upp & b.wrapping_sub(b'A').wrapping_add(10)),
+        )
     };
     let mut out = [0u8; 20];
     for i in 0..20 {
@@ -235,8 +253,7 @@ fn active_storage_sign_until(secret: &[u8], data: &str, purpose: &str, expires: 
     let exp = expires.map(|at| format!(",\"exp\":\"{at}\"")).unwrap_or_default();
     let json = format!("{{\"_rails\":{{\"data\":{data}{exp},\"pur\":{}}}}}", activesupport_json_string(purpose));
     let b64 = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
-    let derived = active_storage_hmac_key(secret);
-    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &derived);
+    let hmac_key = active_storage_hmac_key(secret);
     let tag = ring::hmac::sign(&hmac_key, b64.as_bytes());
     format!("{b64}--{}", hex_encode_lower(tag.as_ref()))
 }
@@ -245,8 +262,7 @@ fn active_storage_verified(secret: &[u8], token: &str, purpose: &str) -> Option<
     use base64::Engine;
     let (b64, digest) = token.rsplit_once("--")?;
     let tag = hex_decode_20(digest)?;
-    let derived = active_storage_hmac_key(secret);
-    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &derived);
+    let hmac_key = active_storage_hmac_key(secret);
     ring::hmac::verify(&hmac_key, b64.as_bytes(), &tag).ok()?;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(b64)
@@ -398,7 +414,7 @@ mod tests {
         let files = crate::emit::files(&ir);
         let emitted = files.get("src/active_storage.rs").expect("active_storage.rs emitted");
         assert!(emitted.contains("#![forbid(unsafe_code)]"));
-        assert!(emitted.contains("pub struct TraxUpload"));
+        assert!(emitted.contains("pub struct SokuryuUpload"));
         assert!(emitted.contains("pub fn active_storage_blob_id("));
         assert!(emitted.contains("pub async fn active_storage_disk_upload("));
         assert!(files.contains_key("src/rails_crypto.rs"));

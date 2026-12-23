@@ -54,6 +54,8 @@ const ALL_EFFECTS: &[Effect] = &[
     Effect::Elicit,
     Effect::Crypto,
     Effect::Proc,
+    Effect::Secret,
+    Effect::ConstantTime,
 ];
 
 fn synth_table(rng: &mut SplitMix64, idx: usize) -> ReflectionTable {

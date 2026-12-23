@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Executable-oracle + adversarial tests for the Tier-3 director: the closed
 //! SLM -> JEPA -> r2r -> SLM loop is emitted into a zero-heap crate, compiled
 //! under no_std and std with -D warnings, and driven from a linked binary.

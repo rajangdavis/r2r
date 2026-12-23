@@ -1,8 +1,8 @@
 use crate::ir::AxumIr;
 use std::fmt::Write as _;
 
-/// Emit `src/mail_inbox.rs` mounting dev-only `/trax/mails`, `/trax/mails.json`, and
-/// `POST /trax/mails/clear` routes. Fail-closed (`404 Not Found`) when `TRAX_ENV=production`
+/// Emit `src/mail_inbox.rs` mounting dev-only `/sokuryu/mails`, `/sokuryu/mails.json`, and
+/// `POST /sokuryu/mails/clear` routes. Fail-closed (`404 Not Found`) when `SOKURYU_ENV=production`
 /// or `R2R_ENV=production`. Zero JS, strict HTML escaping on every rendered mail field.
 pub fn emit_mail_inbox_rs(ir: &AxumIr) -> String {
     let mut out = String::new();
@@ -12,21 +12,22 @@ pub fn emit_mail_inbox_rs(ir: &AxumIr) -> String {
     out
 }
 
-const MAIL_INBOX_RUNTIME: &str = r##"use axum::extract::State;
+const MAIL_INBOX_RUNTIME: &str = r##"use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use serde::Deserialize;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use std::fmt::Write as _;
 
-/// Returns `true` when running in production (`TRAX_ENV=production` or `R2R_ENV=production`).
+/// Returns `true` when running in production (`SOKURYU_ENV=production` or `R2R_ENV=production`).
 pub fn is_production_env() -> bool {
     let is_prod = |var: &str| {
         std::env::var(var)
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("production"))
     };
-    is_prod("TRAX_ENV") || is_prod("R2R_ENV")
+    is_prod("SOKURYU_ENV") || is_prod("R2R_ENV")
 }
 
 /// Strict HTML escaping for every untrusted mail field (zero XSS).
@@ -49,16 +50,16 @@ pub fn escape_html(raw: &str) -> String {
 pub fn render_inbox_html(messages: &[crate::jobs::MailMessage]) -> String {
     let mut html = String::with_capacity(1024 + messages.len() * 256);
     html.push_str("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">");
-    html.push_str("<title>Trax Dev Mail Inbox</title>");
+    html.push_str("<title>Sokuryu Dev Mail Inbox</title>");
     html.push_str("<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;color:#111;background:#fafafa}");
     html.push_str("header{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #111;padding-bottom:.75rem;margin-bottom:1.5rem}");
     html.push_str("article{background:#fff;border:1px solid #d4d4d8;border-radius:6px;padding:1rem;margin-bottom:1rem}");
     html.push_str("pre{background:#f4f4f5;padding:.75rem;overflow-x:auto;border-radius:4px;white-space:pre-wrap}");
     html.push_str("button{background:#111;color:#fff;border:0;padding:.45rem .9rem;border-radius:4px;cursor:pointer}");
     html.push_str(".meta{font-size:.875rem;color:#52525b;margin:.25rem 0}</style></head><body>");
-    html.push_str("<header><h1>Trax Dev Mail Inbox (");
+    html.push_str("<header><h1>Sokuryu Dev Mail Inbox (");
     let _ = write!(html, "{}", messages.len());
-    html.push_str(")</h1><form method=\"post\" action=\"/trax/mails/clear\"><button type=\"submit\">Clear Inbox</button></form></header>");
+    html.push_str(")</h1><form method=\"post\" action=\"/sokuryu/mails/clear\"><button type=\"submit\">Clear Inbox</button></form></header>");
     if messages.is_empty() {
         html.push_str("<p>No captured development emails yet.</p>");
     } else {
@@ -136,19 +137,178 @@ async fn handle_inbox_clear(
     }
     (
         StatusCode::SEE_OTHER,
-        [(header::LOCATION, "/trax/mails")],
+        [(header::LOCATION, "/sokuryu/mails")],
     )
         .into_response()
 }
 
-/// Mount the dev-only mail inbox routes (`/trax/mails`, `/trax/mails.json`,
-/// `POST /trax/mails/clear`). Always returns `404` when `TRAX_ENV=production` or
-/// `R2R_ENV=production`.
+#[derive(Deserialize)]
+struct PreviewQuery {
+    part: Option<String>,
+}
+
+/// Render a single `MailMessage` inspection/preview page (zero JS, strict escaping).
+pub fn render_mail_detail_html(title: &str, msg: &crate::jobs::MailMessage, back_href: &str, raw_href: Option<&str>) -> String {
+    let to = msg.to_address().unwrap_or_else(|| "(none)".to_string());
+    let mut html = String::with_capacity(2048);
+    html.push_str("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">");
+    let _ = write!(html, "<title>{}</title>", escape_html(title));
+    html.push_str("<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;color:#111;background:#fafafa}");
+    html.push_str("table{width:100%;border-collapse:collapse;background:#fff;margin:1rem 0}th,td{border:1px solid #d4d4d8;padding:.5rem;text-align:left}");
+    html.push_str("pre{background:#f4f4f5;padding:.75rem;overflow-x:auto;border-radius:4px;white-space:pre-wrap}");
+    html.push_str("iframe{width:100%;min-height:320px;border:1px solid #d4d4d8;background:#fff;border-radius:4px}</style></head><body>");
+    let _ = write!(html, "<p><a href=\"{}\">&larr; Back</a>", escape_html(back_href));
+    if let Some(raw) = raw_href {
+        let _ = write!(html, " | <a href=\"{}\">Raw MIME</a>", escape_html(raw));
+    }
+    html.push_str("</p>");
+    let _ = write!(html, "<h1>{}</h1>", escape_html(&msg.subject));
+    html.push_str("<table><tbody>");
+    let _ = write!(html, "<tr><th>From</th><td>{}</td></tr>", escape_html(&msg.from));
+    let _ = write!(html, "<tr><th>To</th><td>{}</td></tr>", escape_html(&to));
+    let _ = write!(html, "<tr><th>Mailer</th><td>{}::{}</td></tr>", escape_html(&msg.mailer), escape_html(&msg.mail));
+    let _ = write!(html, "<tr><th>Sent At</th><td>{}</td></tr>", msg.sent_at_unix);
+    html.push_str("</tbody></table>");
+    if !msg.attachments.is_empty() {
+        html.push_str("<h2>Attachments</h2><table><thead><tr><th>Filename</th><th>Content-Type</th><th>Bytes</th></tr></thead><tbody>");
+        for att in &msg.attachments {
+            let _ = write!(
+                html,
+                "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                escape_html(&att.filename),
+                escape_html(&att.content_type),
+                att.data.len(),
+            );
+        }
+        html.push_str("</tbody></table>");
+    }
+    html.push_str("<h2>Plain Text</h2>");
+    let _ = write!(html, "<pre>{}</pre>", escape_html(&msg.text_body));
+    if !msg.html_body.is_empty() {
+        html.push_str("<h2>HTML Body</h2>");
+        let _ = write!(
+            html,
+            "<iframe sandbox=\"\" srcdoc=\"{}\"></iframe>",
+            escape_html(&msg.html_body),
+        );
+    }
+    html.push_str("</body></html>");
+    html
+}
+
+async fn handle_mail_show(
+    State(inbox): State<crate::jobs::SharedMailInbox>,
+    Path(id): Path<u64>,
+) -> Response {
+    if is_production_env() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(msg) = inbox.get(id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let html = render_mail_detail_html(&format!("Mail #{}", msg.id), &msg, "/sokuryu/mails", None);
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        html,
+    )
+        .into_response()
+}
+
+async fn handle_mailers_index() -> Response {
+    if is_production_env() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let previews = crate::jobs::registered_mail_previews();
+    let mut html = String::from("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sokuryu Mailer Previews</title></head><body><h1>Sokuryu Mailer Previews</h1><ul>");
+    for entry in previews {
+        let href = format!("/sokuryu/mailers/{}/{}", entry.mailer, entry.action);
+        let _ = write!(
+            html,
+            "<li><a href=\"{}\">{}::{}</a></li>",
+            escape_html(&href),
+            escape_html(entry.mailer),
+            escape_html(entry.action),
+        );
+    }
+    html.push_str("</ul></body></html>");
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        html,
+    )
+        .into_response()
+}
+
+async fn handle_mailer_preview(
+    Path((mailer, action)): Path<(String, String)>,
+    Query(query): Query<PreviewQuery>,
+) -> Response {
+    if is_production_env() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(msg) = crate::jobs::render_mail_preview(&mailer, &action) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match query.part.as_deref() {
+        Some("text") => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            msg.text_body,
+        )
+            .into_response(),
+        Some("raw") => match crate::jobs::build_raw_mime(&msg) {
+            Ok(raw) => (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                raw,
+            )
+                .into_response(),
+            Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+        },
+        _ => {
+            let raw_href = format!("/sokuryu/mailers/{mailer}/{action}?part=raw");
+            let html = render_mail_detail_html(
+                &format!("{mailer}::{action} Preview"),
+                &msg,
+                "/sokuryu/mailers",
+                Some(&raw_href),
+            );
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                html,
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Mount the dev-only mail inbox & preview routes. Always returns `404` when
+/// `SOKURYU_ENV=production` or `R2R_ENV=production`.
 pub fn mail_inbox_router(inbox: crate::jobs::SharedMailInbox) -> Router {
     Router::new()
-        .route("/trax/mails", get(handle_inbox_html))
-        .route("/trax/mails.json", get(handle_inbox_json))
-        .route("/trax/mails/clear", post(handle_inbox_clear))
+        .route("/sokuryu/mails", get(handle_inbox_html))
+        .route("/sokuryu/mails.json", get(handle_inbox_json))
+        .route("/sokuryu/mails/clear", post(handle_inbox_clear))
+        .route("/sokuryu/mails/{id}", get(handle_mail_show))
+        .route("/sokuryu/mailers", get(handle_mailers_index))
+        .route("/sokuryu/mailers/{mailer}/{action}", get(handle_mailer_preview))
         .with_state(inbox)
 }
 "##;

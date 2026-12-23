@@ -41,6 +41,10 @@ pub fn rack_defaults_needs_full_middleware(layers: &[TowerLayerSpec]) -> bool {
     })
 }
 
+pub(crate) fn rack_defaults_has_session(layer: &TowerLayerSpec) -> bool {
+    opt_non_empty(layer, "session_cookie")
+}
+
 pub(crate) fn rack_defaults_buffers(layer: &TowerLayerSpec) -> bool {
     opt_bool_true(layer, "etag") || !split_csv(layer.options.get("preload")).is_empty()
 }
@@ -85,24 +89,45 @@ fn r2r_rack_exempt(path: &str) -> bool {
     }
     if etag {
         out.push_str(r##"
-fn r2r_rack_digest(bytes: &[u8], unique: bool) -> String {
-    use std::hash::Hasher;
+fn r2r_rack_digest(bytes: &[u8], unique: bool) -> [u8; 32] {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static STARTED: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
-    let salt = unique.then(|| {
-        let started = *STARTED.get_or_init(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
-        (started, SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-    });
-    let mut first = std::collections::hash_map::DefaultHasher::new();
-    first.write(bytes);
-    let mut second = std::collections::hash_map::DefaultHasher::new();
-    second.write_u8(1);
-    second.write(bytes);
-    if let Some((started, serial)) = salt {
-        first.write_u128(started); first.write_u64(serial);
-        second.write_u128(started); second.write_u64(serial);
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ (bytes.len() as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let v = u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
+        h1 = (h1 ^ v).wrapping_mul(0x1000_0000_01b3).rotate_left(27);
+        h2 = h2.wrapping_add(v ^ 0x94d0_49bb_1331_11eb).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_right(31);
     }
-    format!("{:016x}{:016x}", first.finish(), second.finish())
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= (b as u64) << (i * 8);
+        }
+        h1 = (h1 ^ tail).wrapping_mul(0x1000_0000_01b3).rotate_left(19);
+        h2 = h2.wrapping_add(tail).wrapping_mul(0x94d0_49bb_1331_11eb).rotate_right(29);
+    }
+    if unique {
+        let started = *STARTED.get_or_init(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        h1 ^= (started as u64) ^ serial.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h2 ^= ((started >> 64) as u64).wrapping_add(serial.rotate_left(17));
+    }
+    h1 ^= h1 >> 30; h1 = h1.wrapping_mul(0xbf58_476d_1ce4_e5b9); h1 ^= h1 >> 27; h1 = h1.wrapping_mul(0x94d0_49bb_1331_11eb); h1 ^= h1 >> 31;
+    h2 ^= h2 >> 30; h2 = h2.wrapping_mul(0xbf58_476d_1ce4_e5b9); h2 ^= h2 >> 27; h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb); h2 ^= h2 >> 31;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        let b1 = ((h1 >> ((7 - i) * 8)) & 0xff) as usize;
+        out[i * 2] = HEX[b1 >> 4];
+        out[i * 2 + 1] = HEX[b1 & 0xf];
+        let b2 = ((h2 >> ((7 - i) * 8)) & 0xff) as usize;
+        out[16 + i * 2] = HEX[b2 >> 4];
+        out[16 + i * 2 + 1] = HEX[b2 & 0xf];
+    }
+    out
 }
 "##);
     }
@@ -126,21 +151,18 @@ fn r2r_rack_accept_format(accept: &str, xhr: bool) -> bool {
     if has_session {
         out.push_str(r##"
 fn r2r_random_token() -> String {
-    use std::io::Read;
-    let mut buf = [0u8; 16];
-    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf)).is_err() {
-        use std::hash::Hasher;
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (mut h1, mut h2) = (std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new());
-        h1.write_u128(nanos); h1.write_u64(seq);
-        h2.write_u64(seq); h2.write_u128(nanos);
-        buf[..8].copy_from_slice(&h1.finish().to_le_bytes());
-        buf[8..].copy_from_slice(&h2.finish().to_le_bytes());
-    }
+    let rng = ring::rand::SystemRandom::new();
+    let mut buf = zeroize::Zeroizing::new([0u8; 16]);
+    ring::rand::SecureRandom::fill(&rng, &mut *buf).expect("OS CSPRNG unavailable");
     let mut out = String::with_capacity(32);
-    for b in buf { use std::fmt::Write; let _ = write!(out, "{b:02x}"); }
+    let nib = |n: u8| -> char {
+        let gt9 = ((9u8.wrapping_sub(n)) >> 7) & 1;
+        (b'0' + n + gt9 * (b'a' - b'0' - 10)) as char
+    };
+    for &b in buf.iter() {
+        out.push(nib(b >> 4));
+        out.push(nib(b & 0x0f));
+    }
     out
 }
 "##);
@@ -155,19 +177,31 @@ fn emit_version_header_block(out: &mut String, lock_name: &str, hdr_name: &str, 
     let _ = writeln!(out, "        if let Some(value) = {lock_name}.get_or_init(|| {{");
     let _ = writeln!(out, "            let raw = std::env::var(\"{upper_esc}\").ok().or_else(|| std::env::var(\"{raw_esc}\").ok()).unwrap_or_else(|| \"{raw_esc}\".to_string());");
     let _ = writeln!(out, "            if raw.is_empty() {{ None }} else {{ HeaderValue::from_str(&raw).ok() }}");
-    let _ = writeln!(out, "        }}) {{ headers.insert(\"{hdr_name}\", value.clone()); }}");
+    let _ = writeln!(out, "        }}) {{ headers.insert(header::HeaderName::from_static(\"{hdr_name}\"), value.clone()); }}");
     let _ = writeln!(out, "    }}");
 }
 
-fn emit_buffer_block(out: &mut String, etag: bool) {
+fn emit_buffer_block(out: &mut String, etag: bool, has_preload: bool) {
     let parts_mut = if etag { "mut " } else { "" };
     out.push_str(r##"    let starts_ci = |bytes: &[u8], prefix: &[u8]| bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix);
+    let status_u16 = response.status().as_u16();
     let bufferable_type = response.headers().get(header::CONTENT_TYPE).is_some_and(|v| {
         let b = v.as_bytes();
         starts_ci(b, b"text/html") || starts_ci(b, b"text/vnd.turbo-stream.html") || starts_ci(b, b"application/json") || starts_ci(b, b"text/javascript")
     });
-    if matches!(response.status().as_u16(), 200 | 201 | 401) && !response.headers().contains_key(header::CONTENT_ENCODING) && bufferable_type {
 "##);
+    if etag {
+        out.push_str("    let is_live_hdr = response.headers().get(\"x-rack-defaults\").and_then(|v| v.to_str().ok()).is_some_and(|m| m.split(',').any(|token| token.trim() == \"live\"));\n");
+        out.push_str("    let need_etag = !is_live_hdr && matches!(status_u16, 200 | 201) && !response.headers().contains_key(header::ETAG) && !response.headers().contains_key(header::LAST_MODIFIED);\n");
+    } else {
+        out.push_str("    let need_etag = false;\n");
+    }
+    if has_preload {
+        out.push_str("    let need_preload = matches!(status_u16, 200 | 201 | 401);\n");
+    } else {
+        out.push_str("    let need_preload = false;\n");
+    }
+    out.push_str("    if (need_etag || need_preload) && !response.headers().contains_key(header::CONTENT_ENCODING) && bufferable_type {\n");
     let _ = writeln!(out, "        let ({parts_mut}parts, body) = response.into_parts();");
     let _ = writeln!(out, "        let bytes = match axum::body::to_bytes(body, {BODY_LIMIT}).await {{");
     out.push_str(r##"            Ok(bytes) => bytes,
@@ -177,32 +211,40 @@ fn emit_buffer_block(out: &mut String, etag: bool) {
         full_page = head.len() >= 14 && head[..14].eq_ignore_ascii_case(b"<!doctype html");
 "##);
     if etag {
-        out.push_str(r##"        let live_marker = parts.headers.get("x-rack-defaults").and_then(|v| v.to_str().ok()).is_some_and(|m| m.split(',').any(|token| token.trim() == "live"));
-        if !live_marker && !bytes.is_empty() && matches!(parts.status.as_u16(), 200 | 201) && !parts.headers.contains_key(header::ETAG) && !parts.headers.contains_key(header::LAST_MODIFIED) {
-            if let Ok(value) = HeaderValue::from_str(&format!("W/\"{}\"", r2r_rack_digest(&bytes, full_page))) {
+        out.push_str(r##"        if need_etag && !bytes.is_empty() {
+            let digest = r2r_rack_digest(&bytes, full_page);
+            let mut etag_buf = [0u8; 36];
+            etag_buf[0] = b'W';
+            etag_buf[1] = b'/';
+            etag_buf[2] = b'"';
+            etag_buf[3..35].copy_from_slice(&digest);
+            etag_buf[35] = b'"';
+            if let Ok(value) = HeaderValue::from_bytes(&etag_buf) {
                 parts.headers.insert(header::ETAG, value);
             }
         }
-        let fresh = match (parts.headers.get(header::ETAG).and_then(|v| v.to_str().ok()), if_none_match.as_deref()) {
+"##);
+    }
+    out.push_str("        response = axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));\n    }\n");
+    if etag {
+        out.push_str(r##"    if is_get && matches!(response.status().as_u16(), 200 | 201) {
+        let fresh = match (response.headers().get(header::ETAG).and_then(|v| v.to_str().ok()), if_none_match.as_deref()) {
             (Some(etag), Some(listed)) => {
                 fn norm(t: &str) -> &str { let t = t.trim(); t.strip_prefix("W/").unwrap_or(t) }
                 listed.split(',').any(|tag| tag.trim() == "*" || norm(tag) == norm(etag))
             }
             _ => false,
         };
-        if fresh && is_get && matches!(parts.status.as_u16(), 200 | 201) {
+        if fresh {
+            let (mut parts, _) = response.into_parts();
             parts.status = StatusCode::NOT_MODIFIED;
             parts.headers.remove(header::CONTENT_TYPE);
             parts.headers.remove(header::CONTENT_LENGTH);
             response = axum::response::Response::from_parts(parts, axum::body::Body::empty());
-        } else {
-            response = axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));
         }
-"##);
-    } else {
-        out.push_str("        response = axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));\n");
     }
-    out.push_str("    }\n");
+"##);
+    }
 }
 
 fn emit_cookies_block(out: &mut String, refresh_cookies: &[&str], session_cookie: Option<&str>) {
@@ -276,7 +318,7 @@ pub fn emit_axum_rack_defaults_fn(out: &mut String, layer: &TowerLayerSpec) {
 "##);
     }
     if etag {
-        out.push_str("    let if_none_match = request.headers().get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(str::to_owned);\n");
+        out.push_str("    let if_none_match = if is_get { request.headers().get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(str::to_owned) } else { None };\n");
     }
     let mut wanted: Vec<&str> = Vec::new();
     let mut seen_cookies = BTreeSet::new();
@@ -284,10 +326,26 @@ pub fn emit_axum_rack_defaults_fn(out: &mut String, layer: &TowerLayerSpec) {
         if seen_cookies.insert(*c) { wanted.push(*c); }
     }
     if !wanted.is_empty() {
+        for idx in 0..wanted.len() {
+            let _ = writeln!(out, "    let mut __carried_{idx}: Option<String> = None;");
+        }
+        out.push_str("    if request.headers().contains_key(header::COOKIE) {\n");
+        out.push_str("        for hdr in request.headers().get_all(header::COOKIE).iter() {\n");
+        out.push_str("            if let Ok(raw) = hdr.to_str() {\n");
+        out.push_str("                for pair in raw.split(';') {\n");
+        out.push_str("                    if let Some((key, value)) = pair.trim().split_once('=') {\n");
+        out.push_str("                        match key.trim() {\n");
         for (idx, c) in wanted.iter().enumerate() {
             let esc = escape_rust_str(c);
-            let _ = writeln!(out, "    let __carried_{idx}: Option<String> = request.headers().get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).filter_map(|pair| pair.trim().split_once('=')).find(|(key, _)| key.trim() == \"{esc}\").map(|(_, value)| value.to_owned());");
+            let _ = writeln!(out, "                            \"{esc}\" if __carried_{idx}.is_none() => __carried_{idx} = Some(value.to_owned()),");
         }
+        out.push_str("                            _ => {}\n");
+        out.push_str("                        }\n");
+        out.push_str("                    }\n");
+        out.push_str("                }\n");
+        out.push_str("            }\n");
+        out.push_str("        }\n");
+        out.push_str("    }\n");
         let arms: Vec<String> = wanted.iter().enumerate().map(|(idx, c)| format!("\"{}\" => __carried_{idx}.clone(),", escape_rust_str(c))).collect();
         let _ = writeln!(out, "    let carried = |name: &str| -> Option<String> {{ match name {{ {} _ => None }} }};", arms.join(" "));
     }
@@ -296,30 +354,38 @@ pub fn emit_axum_rack_defaults_fn(out: &mut String, layer: &TowerLayerSpec) {
     let fp_mut = if buffers { "mut " } else { "" };
     let _ = writeln!(out, "    let {fp_mut}full_page = false;");
     if buffers {
-        emit_buffer_block(out, etag);
+        emit_buffer_block(out, etag, !preload_link.is_empty());
     }
     out.push_str(r##"    let status = response.status();
     let _ = (&status, full_page);
     let headers = response.headers_mut();
-    let marker = headers.remove("x-rack-defaults").and_then(|v| v.to_str().ok().map(str::to_owned)).unwrap_or_default();
-    let live = marker.split(',').any(|token| token.trim() == "live");
-    let engine = marker.split(',').any(|token| token.trim() == "engine");
-    let write_session = marker.split(',').any(|token| token.trim() == "write_session");
-    let from_action = marker.split(',').any(|token| token.trim() == "head");
-    let unauthenticated = marker.split(',').any(|token| token.trim() == "unauthenticated");
+    let marker_val = headers.remove("x-rack-defaults");
+    let (mut live, mut engine, mut write_session, mut from_action, mut unauthenticated) = (false, false, false, false, false);
+    if let Some(raw) = marker_val.as_ref().and_then(|v| v.to_str().ok()) {
+        for token in raw.split(',') {
+            match token.trim() {
+                "live" => live = true,
+                "engine" => engine = true,
+                "write_session" => write_session = true,
+                "head" => from_action = true,
+                "unauthenticated" => unauthenticated = true,
+                _ => {}
+            }
+        }
+    }
     let _ = (live, engine, write_session, from_action, unauthenticated);
 "##);
     if sec_headers {
         out.push_str("    if !live {\n");
         for (name, val) in SECURITY_HEADERS {
-            let _ = writeln!(out, "        if !headers.contains_key(\"{name}\") {{ headers.insert(\"{name}\", HeaderValue::from_static(\"{val}\")); }}");
+            let _ = writeln!(out, "        if !headers.contains_key(header::HeaderName::from_static(\"{name}\")) {{ headers.insert(header::HeaderName::from_static(\"{name}\"), HeaderValue::from_static(\"{val}\")); }}");
         }
         if hsts_secs > 0 {
-            let _ = writeln!(out, "        if !headers.contains_key(\"strict-transport-security\") {{ headers.insert(\"strict-transport-security\", HeaderValue::from_static(\"max-age={hsts_secs}\")); }}");
+            let _ = writeln!(out, "        if !headers.contains_key(header::HeaderName::from_static(\"strict-transport-security\")) {{ headers.insert(header::HeaderName::from_static(\"strict-transport-security\"), HeaderValue::from_static(\"max-age={hsts_secs}\")); }}");
         }
         if let Some(csp_val) = csp {
             let csp_esc = escape_rust_str(csp_val);
-            let _ = writeln!(out, "        if !headers.contains_key(\"content-security-policy\") {{ headers.insert(\"content-security-policy\", HeaderValue::from_static(\"{csp_esc}\")); }}");
+            let _ = writeln!(out, "        if !headers.contains_key(header::HeaderName::from_static(\"content-security-policy\")) {{ headers.insert(header::HeaderName::from_static(\"content-security-policy\"), HeaderValue::from_static(\"{csp_esc}\")); }}");
         }
         out.push_str("    }\n");
     }

@@ -1,10 +1,10 @@
 use crate::emit::body::{extract_params_subscript, rust_str, safe_local_ident, split_call_args};
 use crate::emit::body_http;
 use crate::emit::body_sql_web::lower_string_expr;
-use crate::ir::{AxumIr, ParamSource, ParamsSpec};
+use crate::ir::{AxumIr, ParamSource, ParamsSpec, RouteSpec};
 use r2r_core::prism_util;
 use r2r_core::types::ScalarType;
-use r2r_sql::{model_table, table_to_record_fields, AssocKind, QueryReturn, SqlAdapter};
+use r2r_sql::{QueryReturn, SqlAdapter};
 use std::collections::{BTreeMap, BTreeSet};
 pub(crate) use r2r_core::body::{extract_nil_check, unwrap_parens};
 pub(crate) use r2r_core::emit_util::strip_outer_parens;
@@ -22,16 +22,15 @@ pub(crate) enum VarType {
     ModelRow { model: String, assoc: Option<String> },
     OptModelRow { model: String, assoc: Option<String> },
     ListModelRow { model: String, assoc: Option<String> },
-    PageModelRow { model: String, assoc: Option<String> },
-    GroupRow,
-    JsonValue,
-    Nil,
+    PageModelRow { model: String, assoc: Option<String> }, TrackedModelRow { model: String }, ListPreloadRow { model: String, fn_name: String, path: Vec<String> }, PreloadRow { model: String, fn_name: String, path: Vec<String> },
+    GroupRow, JsonValue, Nil, Map, Bytes, BindingRecord { binding: String, record: String }, Opaque(String), Secret(r2r_core::types::SecretKind), OptSecret(r2r_core::types::SecretKind), Upload, SokuryuUpload, StoredUpload, Flash, UtcNow, ValidationErrors,
 }
 
 impl VarType {
     pub(crate) fn from_query_return(ret: &QueryReturn) -> Self {
         match ret {
             QueryReturn::Scalar(s) => Self::Scalar(*s),
+            QueryReturn::OptionalScalar(s) => Self::OptScalar(*s),
             QueryReturn::Record(r) => Self::Record(r.clone()),
             QueryReturn::OptionalRecord(r) => Self::OptRecord(r.clone()),
             QueryReturn::ListRecord(r) => Self::ListRecord(r.clone()),
@@ -42,6 +41,7 @@ impl VarType {
         match self {
             Self::OptRecord(r) => Some(Self::Record(r.clone())),
             Self::OptScalar(s) => Some(Self::Scalar(*s)),
+            Self::OptSecret(k) => Some(Self::Secret(*k)),
             Self::OptModelRow { model, assoc } => {
                 Some(Self::ModelRow { model: model.clone(), assoc: assoc.clone() })
             }
@@ -58,6 +58,7 @@ pub(crate) struct Expr {
 
 pub(crate) struct SqlLowerCtx<'a> {
     pub(crate) ir: &'a AxumIr,
+    pub(crate) route: Option<&'a RouteSpec>,
     pub(crate) pspec: Option<&'a ParamsSpec>,
     pub(crate) path_params: Vec<String>,
     pub(crate) uses_db: bool,
@@ -71,6 +72,8 @@ pub(crate) struct SqlLowerCtx<'a> {
     pub(crate) uses_flash: bool,
     pub(crate) uses_bag: bool,
     pub(crate) in_tx: bool,
+    pub(crate) in_role_value_block: bool,
+    pub(crate) in_model_method: bool,
 }
 
 fn to_pascal(s: &str) -> String {
@@ -89,10 +92,7 @@ fn to_pascal(s: &str) -> String {
 fn single_stmt_from<'a>(stmts: Option<ruby_prism::StatementsNode<'a>>) -> Option<ruby_prism::Node<'a>> {
     let mut it = stmts?.body().iter();
     let first = it.next()?;
-    if it.next().is_some() {
-        return None;
-    }
-    Some(first)
+    it.next().is_none().then_some(first)
 }
 
 pub(crate) fn lower_json_expr(
@@ -136,9 +136,10 @@ pub(crate) fn lower_json_expr(
         Some(expr.code)
     } else if expr.ty == VarType::Nil {
         Some("serde_json::Value::Null".to_string())
-    } else {
-        Some(format!("serde_json::json!({})", expr.code))
-    }
+    } else if expr.ty == VarType::ValidationErrors { Some(crate::emit::model_validation::validation_errors_json_value(&expr.code))
+    } else if matches!(expr.ty, VarType::TrackedModelRow { .. }) { Some(format!("serde_json::json!(&({}).record)", expr.code))
+    } else if matches!(expr.ty, VarType::Secret(_) | VarType::OptSecret(_)) { None
+    } else { Some(format!("serde_json::json!({})", expr.code)) }
 }
 
 fn lower_json_hash<'a>(
@@ -168,6 +169,8 @@ fn try_lower_map_call(
     let item_ty = match recv.ty {
         VarType::ListRecord(rec_name) => VarType::Record(rec_name),
         VarType::ListModelRow { model, assoc } => VarType::ModelRow { model, assoc },
+        VarType::ListPreloadRow { model, fn_name, path } => VarType::PreloadRow { model, fn_name, path },
+        VarType::ListScalar(sc) => VarType::Scalar(sc),
         _ => return None,
     };
     let block = call.block()?.as_block_node()?;
@@ -179,10 +182,10 @@ fn try_lower_map_call(
     }
     let param_name = std::str::from_utf8(param_node.name().as_slice()).ok()?.to_string();
     let param_ident = safe_local_ident(&param_name);
-    let body_node = single_stmt_from(block.body().and_then(|b| b.as_statements_node()))?;
+    let stmts: Vec<_> = block.body()?.as_statements_node()?.body().iter().collect();
     let mut inner_env = env.clone();
     inner_env.insert(param_name, item_ty);
-    let body_json = lower_json_expr(ctx, &body_node, &inner_env)?;
+    let body_json = crate::emit::body_sql_web::lower_map_block_body(ctx, &stmts, &mut inner_env)?;
     Some(format!(
         "{}.iter().map(|{param_ident}| {body_json}).collect::<Vec<_>>()",
         recv.code
@@ -208,18 +211,25 @@ pub(crate) fn lower_expr(
     if node.as_nil_node().is_some() {
         return Some(Expr { code: "serde_json::Value::Null".to_string(), ty: VarType::Nil, is_str_lit: false });
     }
-    if let Some(s) = prism_util::as_string(node) {
+    if let Some(s) = prism_util::as_string(node).or_else(|| prism_util::as_symbol(node)) {
         return Some(Expr { code: rust_str(&s), ty: VarType::Scalar(ScalarType::String), is_str_lit: true });
     }
-    if let Some(interp) = node.as_interpolated_string_node() {
-        return lower_interp_string(ctx, &interp, env);
-    }
+    if let Some(interp) = node.as_interpolated_string_node() { return lower_interp_string(ctx, &interp, env); }
     if let Some(lvar) = node.as_local_variable_read_node() {
         let name = std::str::from_utf8(lvar.name().as_slice()).ok()?;
-        let ty = env.get(name)?.clone();
-        return Some(Expr { code: safe_local_ident(name), ty, is_str_lit: false });
+        return Some(Expr { code: safe_local_ident(name), ty: env.get(name)?.clone(), is_str_lit: false });
+    }
+    if let Some(ivar) = node.as_instance_variable_read_node() {
+        let raw = std::str::from_utf8(ivar.name().as_slice()).ok()?;
+        let bare = raw.strip_prefix('@').unwrap_or(raw);
+        return Some(Expr { code: format!("__ivar_{}", safe_local_ident(bare)), ty: env.get(raw)?.clone(), is_str_lit: false });
+    }
+    if let Some(if_node) = node.as_if_node() {
+        return crate::emit::body_sql_stmts::try_lower_if_value_expr(ctx, &if_node, env)
+            .or_else(|| crate::emit::body_sql_web::try_lower_if_expr(ctx, &if_node, env));
     }
     if let Some(or_node) = node.as_or_node() {
+        if let Some(r) = crate::emit::body_sql_rails::try_lower_or_expr(ctx, &or_node, env) { return Some(r); }
         let lhs = lower_expr(ctx, &or_node.left(), env)?;
         let rhs = lower_expr(ctx, &or_node.right(), env)?;
         if let VarType::OptScalar(sc) = lhs.ty {
@@ -247,28 +257,27 @@ pub(crate) fn lower_expr(
         });
     }
     if let Some(arr) = node.as_array_node() {
-        let mut items = Vec::new();
-        let mut model_name: Option<String> = None;
+        if let Some(sa) = crate::emit::body_sql_rails::try_lower_string_array(ctx, &arr, env) { return Some(sa); }
+        let (mut items, mut model_name) = (Vec::new(), None::<String>);
         for elem in arr.elements().iter() {
             let e = lower_expr(ctx, &elem, env)?;
             let VarType::ModelRow { model, assoc: None } = e.ty else { return None; };
-            if let Some(ref prev) = model_name {
-                if prev != &model { return None; }
-            } else {
-                model_name = Some(model);
-            }
+            if model_name.as_ref().is_some_and(|p| p != &model) { return None; }
+            model_name = Some(model);
             items.push(e.code);
         }
-        if let Some(model) = model_name {
-            return Some(Expr {
-                code: format!("vec![{}]", items.join(", ")),
-                ty: VarType::ListModelRow { model, assoc: None },
-                is_str_lit: false,
-            });
-        }
-        return None;
+        return model_name.map(|model| Expr { code: format!("vec![{}]", items.join(", ")), ty: VarType::ListModelRow { model, assoc: None }, is_str_lit: false });
     }
     if let Some(call) = node.as_call_node() {
+        if let Ok(Some(lit)) = r2r_core::parse_duration_node(node) {
+            if let Some(secs) = lit.secs_exact() {
+                return Some(Expr {
+                    code: format!("{secs}_i64"),
+                    ty: VarType::Scalar(ScalarType::I64),
+                    is_str_lit: false,
+                });
+            }
+        }
         return lower_call_expr(ctx, &call, env);
     }
     None
@@ -294,6 +303,7 @@ fn lower_interp_string(
         } else if let Some(emb) = part.as_embedded_statements_node() {
             let inner = single_stmt_from(emb.statements())?;
             let expr = lower_expr(ctx, &inner, env)?;
+            if expr.ty == VarType::Unit { continue; }
             fmt.push_str("{}");
             args.push(expr.code);
         } else {
@@ -334,18 +344,23 @@ fn lower_call_expr(
             is_str_lit: false,
         });
     }
-    if let Some(db_expr) = try_lower_db_call(ctx, call, env) {
-        return Some(db_expr);
+    if let Some(bind_expr) = crate::emit::body_bindings::try_lower_binding_call(ctx, call, env) { return Some(bind_expr); }
+    if let Some(db_expr) = try_lower_db_call(ctx, call, env) { return Some(db_expr); }
+    if let Some(tx_expr) = crate::emit::body_role::try_lower_role_expr(ctx, call, env)
+        .or_else(|| crate::emit::body_sql_stmts::try_lower_rails_tx_expr(ctx, call, env))
+        .or_else(|| crate::emit::body_tx::try_lower_tx_expr(ctx, call, env)) { return Some(tx_expr); }
+    if let Some(model_expr) = crate::emit::body_model::try_lower_model_expr(ctx, call, env).or_else(|| crate::emit::body_model_r2::try_lower_r2_call(ctx, call, env)).or_else(|| crate::emit::model_r2b::try_lower_r2b_call(ctx, call, env)) { return Some(model_expr); }
+    if let Some(inlined) = crate::emit::body_sql_stmts::try_lower_inlined_model_method(ctx, call, env) { return Some(inlined); }
+    let prev_rh = crate::emit::body_sql_ext::set_in_route_handler(false);
+    let beh_opt = crate::emit::model_behavior::try_lower_behavior_call(ctx, call, env);
+    crate::emit::body_sql_ext::set_in_route_handler(prev_rh);
+    if let Some(mut behavior) = beh_opt {
+        if crate::emit::body_sql_ext::with_route_meta(|m| m.in_rescue_unique) { behavior.code = behavior.code.replace("Err(e) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ \"error\": e }))).into_response()", "Err(e) => return Err(e)"); }
+        return Some(behavior);
     }
-    if let Some(tx_expr) = crate::emit::body_tx::try_lower_tx_expr(ctx, call, env) {
-        return Some(tx_expr);
-    }
-    if let Some(model_expr) = crate::emit::body_model::try_lower_model_expr(ctx, call, env) {
-        return Some(model_expr);
-    }
-    if let Some(mapped) = try_lower_map_call(ctx, call, env) {
-        return Some(Expr { code: mapped, ty: VarType::JsonValue, is_str_lit: false });
-    }
+    if let Some(mapped) = try_lower_map_call(ctx, call, env) { return Some(Expr { code: mapped, ty: VarType::JsonValue, is_str_lit: false }); }
+    if let Some(sec) = crate::emit::secret_rt::try_lower_sql_secret_call(ctx, call, env) { return Some(sec); }
+    if let Some(rails) = crate::emit::body_sql_rails::try_lower_rails_call(ctx, call, env) { return Some(rails); }
     if call.receiver().is_none() {
         let cname = std::str::from_utf8(call.name().as_slice()).ok()?;
         if cname == "render_to_string" {
@@ -356,9 +371,13 @@ fn lower_call_expr(
             let code = body_http::lower_http_builtin_i64(call, &mut |n| lower_string_expr(ctx, n, env))?;
             return Some(Expr { code, ty: VarType::Scalar(ScalarType::I64), is_str_lit: false });
         }
-        if let Some((code, nh)) = body_http::lower_http_builtin_str(call, &mut |n| lower_string_expr(ctx, n, env)) {
+        if let Some((code, nh)) = body_http::lower_http_builtin_str(call, ctx.ir.cp5c.trust_forwarded_for, &mut |n| lower_string_expr(ctx, n, env)) {
             ctx.uses_headers |= nh;
             return Some(Expr { code, ty: VarType::Scalar(ScalarType::String), is_str_lit: false });
+        }
+        if let Some((code, nh)) = body_http::lower_http_builtin_bool(call, &mut |n| lower_string_expr(ctx, n, env)) {
+            ctx.uses_headers |= nh;
+            return Some(Expr { code, ty: VarType::Scalar(ScalarType::Bool), is_str_lit: false });
         }
         if cname == "turbo_frame_request?" && call.arguments().is_none() {
             ctx.uses_headers = true;
@@ -367,6 +386,9 @@ fn lower_call_expr(
         if cname == "turbo_stream_request?" && call.arguments().is_none() {
             ctx.uses_headers = true;
             return Some(Expr { code: "(crate::web_runtime::detect_request_format(\"\", &headers) == \"turbo_stream\")".to_string(), ty: VarType::Scalar(ScalarType::Bool), is_str_lit: false });
+        }
+        if let Some(h) = crate::emit::helpers::try_lower_helper_call(ctx, call, env) {
+            return Some(h);
         }
     }
     let recv_node = call.receiver()?;
@@ -378,7 +400,15 @@ fn lower_call_expr(
         return Some(Expr { code, ty: VarType::Scalar(ScalarType::String), is_str_lit: false });
     }
 
+    if call.block().is_none() {
+        let vargs: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+        if let Some(ve) = crate::emit::model_validation::try_lower_validation_call(ctx, &recv, op, &vargs, env) { return Some(ve); }
+        if let Some(de) = crate::emit::body_model_dirty::try_lower_dirty_expr(ctx, &recv, &recv_node, op, call, env) { return Some(de); }
+    }
+    if let Some(sm) = crate::emit::secret_rt::try_lower_sql_secret_method(&recv, op, call) { return Some(sm); }
     if call.arguments().is_none() {
+        if let Some(bm) = crate::emit::body_bindings::try_lower_binding_member(ctx, &recv, op) { return Some(bm); }
+        if let Some(nav) = crate::emit::body_sql_web::try_lower_list_or_safe_nav(ctx, &recv, op, call.is_safe_navigation()) { return Some(nav); }
         match op {
             "-@" => return Some(Expr { code: format!("(-({}))", recv.code), ty: recv.ty, is_str_lit: false }),
             "!" => return Some(Expr { code: format!("(!({}))", recv.code), ty: VarType::Scalar(ScalarType::Bool), is_str_lit: false }),
@@ -388,47 +418,23 @@ fn lower_call_expr(
                 }
                 return None;
             }
-            "valid?" if matches!(recv.ty, VarType::ModelRow { assoc: None, .. }) => {
-                return Some(Expr { code: format!("{}.validate().is_ok()", recv.code), ty: VarType::Scalar(ScalarType::Bool), is_str_lit: false });
-            }
             "to_s" => {
                 if matches!(recv.ty, VarType::OptScalar(ScalarType::String)) {
-                    return Some(Expr { code: format!("({}).unwrap_or_default()", recv.code), ty: VarType::Scalar(ScalarType::String), is_str_lit: false });
+                    return Some(Expr { code: format!("({}).clone().unwrap_or_default()", recv.code), ty: VarType::Scalar(ScalarType::String), is_str_lit: false });
                 }
                 return Some(Expr { code: format!("({}).to_string()", recv.code), ty: VarType::Scalar(ScalarType::String), is_str_lit: false });
             }
-            "length" | "size" | "count" if matches!(recv.ty, VarType::ListRecord(_) | VarType::ListModelRow { .. } | VarType::ListScalar(_) | VarType::GroupRow) => {
+            "length" | "size" | "count" if matches!(recv.ty, VarType::ListRecord(_) | VarType::ListModelRow { .. } | VarType::ListPreloadRow { .. } | VarType::ListScalar(_) | VarType::GroupRow) => {
                 return Some(Expr { code: format!("({}.len() as i64)", recv.code), ty: VarType::Scalar(ScalarType::I64), is_str_lit: false });
             }
-            "empty?" if matches!(recv.ty, VarType::ListRecord(_) | VarType::ListModelRow { .. } | VarType::ListScalar(_) | VarType::GroupRow) => {
+            "empty?" if matches!(recv.ty, VarType::ListRecord(_) | VarType::ListModelRow { .. } | VarType::ListPreloadRow { .. } | VarType::ListScalar(_) | VarType::GroupRow) => {
                 return Some(Expr { code: format!("{}.is_empty()", recv.code), ty: VarType::Scalar(ScalarType::Bool), is_str_lit: false });
             }
             field_name => {
-                if let VarType::Record(ref rec_name) = recv.ty {
-                    let rec = ctx.ir.sql.records.iter().find(|r| r.name == *rec_name)?;
-                    let f = rec.fields.iter().find(|f| f.name == field_name)?;
-                    let ty = if f.optional { VarType::OptScalar(f.ty) } else { VarType::Scalar(f.ty) };
-                    return Some(Expr { code: format!("{}.{field_name}", recv.code), ty, is_str_lit: false });
+                if let Some(rec_member) = crate::emit::helpers::try_lower_record_member(ctx, &recv, field_name) {
+                    return Some(rec_member);
                 }
-                if let VarType::ModelRow { ref model, ref assoc } = recv.ty {
-                    let m = ctx.ir.sql.models.iter().find(|m| m.name == *model)?;
-                    if let Some(tbl) = model_table(m, ctx.ir.sql.schema.as_ref()) {
-                        if let Some(f) = table_to_record_fields(tbl).into_iter().find(|f| f.name == field_name) {
-                            let ty = if f.optional { VarType::OptScalar(f.ty) } else { VarType::Scalar(f.ty) };
-                            return Some(Expr { code: format!("{}.{field_name}", recv.code), ty, is_str_lit: false });
-                        }
-                    }
-                    if assoc.as_deref() == Some(field_name) {
-                        let a = m.find_assoc(field_name)?;
-                        let ty = match a.kind {
-                            AssocKind::BelongsTo => VarType::ModelRow { model: a.target_model.clone(), assoc: None },
-                            AssocKind::HasMany => VarType::ListModelRow { model: a.target_model.clone(), assoc: None },
-                            AssocKind::HasOne => VarType::OptModelRow { model: a.target_model.clone(), assoc: None },
-                        };
-                        return Some(Expr { code: format!("{}.{field_name}", recv.code), ty, is_str_lit: false });
-                    }
-                }
-                return None;
+                return crate::emit::body_model_r2::try_lower_model_or_preload_member(ctx, &recv, field_name);
             }
         }
     }
@@ -436,6 +442,17 @@ fn lower_call_expr(
     let args: Vec<ruby_prism::Node<'_>> = call.arguments()?.arguments().iter().collect();
     if args.len() != 1 {
         return None;
+    }
+    if op == "is_a?" {
+        if let Some(name) = crate::reader::model_ext::constant_arg_name(&args[0]) {
+            let target = crate::reader::model_ext::sti_type_name(&ctx.ir.sql, &name).unwrap_or(name);
+            if let VarType::ModelRow { assoc: None, .. } = &recv.ty {
+                return Some(Expr { code: format!("{}.is_a({})", recv.code, rust_str(&target)), ty: VarType::Scalar(ScalarType::Bool), is_str_lit: false });
+            }
+            if let VarType::OptModelRow { assoc: None, .. } = &recv.ty {
+                return Some(Expr { code: format!("{}.as_ref().map(|r| r.is_a({})).unwrap_or(false)", recv.code, rust_str(&target)), ty: VarType::Scalar(ScalarType::Bool), is_str_lit: false });
+            }
+        }
     }
     let rhs = lower_expr(ctx, &args[0], env)?;
     match op {
@@ -447,16 +464,13 @@ fn lower_call_expr(
             };
             Some(Expr { code: format!("({} {op} {})", recv.code, rhs.code), ty, is_str_lit: false })
         }
-        "<" | "<=" | ">" | ">=" | "==" | "!=" => Some(Expr {
-            code: format!("({} {op} {})", recv.code, rhs.code),
-            ty: VarType::Scalar(ScalarType::Bool),
-            is_str_lit: false,
-        }),
+        "<" | "<=" | ">" | ">=" | "==" | "!=" => Some(crate::emit::body_sql_rails::lower_cmp_op(&recv, op, &rhs)),
         _ => None,
     }
 }
 
 fn lower_params_read(ctx: &mut SqlLowerCtx<'_>, field: &str) -> Option<Expr> {
+    if let Some(ext) = crate::emit::body_sql_stmts::try_lower_params_read_ext(ctx, field) { return Some(ext); }
     if let Some(ps) = ctx.pspec {
         if let Some(f) = ps.fields.iter().find(|f| f.name == field) {
             let ty = if f.optional { VarType::OptScalar(f.ty) } else { VarType::Scalar(f.ty) };
@@ -473,7 +487,8 @@ fn lower_params_read(ctx: &mut SqlLowerCtx<'_>, field: &str) -> Option<Expr> {
     }
     if ctx.path_params.iter().any(|p| p == field) {
         ctx.used_path_params.insert(field.to_string());
-        return Some(Expr { code: format!("path_{field}"), ty: VarType::Scalar(ScalarType::String), is_str_lit: false });
+        let ty = crate::emit::body_sql_ext::effective_path_param_type(ctx, field);
+        return Some(Expr { code: format!("path_{field}"), ty: VarType::Scalar(ty), is_str_lit: false });
     }
     None
 }
@@ -528,6 +543,12 @@ pub(crate) fn try_lower_db_call(
                 format!("crate::db::{fn_name}_on_tx(&mut *__tx{params_arg}).await?")
             }
         }
+    } else if ctx.in_model_method {
+        format!("crate::db::{fn_name}(&db{params_arg}).await?")
+    } else if ctx.in_role_value_block {
+        format!(
+            "match crate::db::{fn_name}(&db{params_arg}).await {{ Ok(v) => v, Err(e) => return Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({{ \"error\": e }}))).into_response()) }}"
+        )
     } else {
         format!(
             "match crate::db::{fn_name}(&db{params_arg}).await {{ Ok(v) => v, Err(e) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({{ \"error\": e }}))).into_response() }}"
@@ -538,19 +559,38 @@ pub(crate) fn try_lower_db_call(
 
 pub(crate) fn coerce_to_scalar(expr: &Expr, target: ScalarType) -> String {
     match target {
-        ScalarType::String => format!("({}).to_string()", expr.code),
+        ScalarType::String => match expr.ty {
+            VarType::OptScalar(ScalarType::String) => format!("({}).clone().unwrap_or_default()", expr.code),
+            VarType::OptScalar(_) => format!("({}).map(|v| v.to_string()).unwrap_or_default()", expr.code),
+            VarType::Upload | VarType::SokuryuUpload => format!("({}).as_ref().map(|u| u.filename.clone()).unwrap_or_default()", expr.code),
+            VarType::StoredUpload | VarType::Nil => "String::new()".to_string(),
+            VarType::TrackedModelRow { .. } => format!("serde_json::to_string(&({}).record).unwrap_or_default()", expr.code),
+            VarType::Record(_) | VarType::OptRecord(_) | VarType::ModelRow { .. } | VarType::ListRecord(_) => format!("serde_json::to_string(&({})).unwrap_or_default()", expr.code),
+            _ => format!("({}).to_string()", expr.code),
+        },
         ScalarType::I64 => match expr.ty {
             VarType::Scalar(ScalarType::I32) | VarType::U64 => format!("({}) as i64", expr.code),
+            VarType::OptScalar(ScalarType::I64) => format!("({}).unwrap_or(0_i64)", expr.code),
+            VarType::Nil => "0_i64".to_string(),
+            VarType::Unit => format!("{{ let _ = ({}); 0_i64 }}", expr.code),
             _ => expr.code.clone(),
         },
         ScalarType::I32 => match expr.ty {
             VarType::Scalar(ScalarType::I64) | VarType::U64 => format!("({}) as i32", expr.code),
+            VarType::OptScalar(ScalarType::I32) => format!("({}).unwrap_or(0_i32)", expr.code),
+            VarType::Nil => "0_i32".to_string(),
             _ => expr.code.clone(),
         },
         ScalarType::F64 => match expr.ty {
             VarType::Scalar(ScalarType::I64 | ScalarType::I32) | VarType::U64 => format!("({}) as f64", expr.code),
+            VarType::OptScalar(ScalarType::F64) => format!("({}).unwrap_or(0.0_f64)", expr.code),
+            VarType::Nil => "0.0_f64".to_string(),
             _ => expr.code.clone(),
         },
-        ScalarType::Bool => expr.code.clone(),
+        ScalarType::Bool => match expr.ty {
+            VarType::OptScalar(ScalarType::Bool) => format!("({}).unwrap_or(false)", expr.code),
+            VarType::Nil => "false".to_string(),
+            _ => expr.code.clone(),
+        },
     }
 }

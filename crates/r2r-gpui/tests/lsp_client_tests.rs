@@ -38,7 +38,7 @@ impl Drop for TempDir {
     }
 }
 
-mod common;
+use crate::common;
 
 fn lsp_stub_crates() -> Vec<StubCrate> {
     let mut stubs = common::gpui_stub_crates();

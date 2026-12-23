@@ -1,8 +1,9 @@
 [package]
 name = "r2r-cli"
-version = "0.1.1"
+version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
+autotests = false
 
 [[bin]]
 name = "r2r"
@@ -12,15 +13,31 @@ path = "src/main.rs"
 name = "r2r-repo"
 path = "src/repo_tools_main.rs"
 
+[features]
+default = ["full"]
+web = []
+full = [
+  "web",
+  "dep:r2r-glsl",
+  "dep:r2r-fframes",
+  "dep:r2r-gpui",
+  "dep:r2r-nsh",
+  "dep:r2r-ratatui",
+  "dep:r2r-midir",
+  "dep:r2r-audio",
+  "dep:r2r-dsp",
+  "dep:r2r-slm",
+]
+
 [dependencies]
 r2r-core = { path = "../r2r-core" }
 r2r-clap = { path = "../r2r-clap" }
 r2r-jiff = { path = "../r2r-jiff" }
-r2r-glsl = { path = "../r2r-glsl" }
-r2r-fframes = { path = "../r2r-fframes" }
-r2r-gpui = { path = "../r2r-gpui" }
-r2r-nsh = { path = "../r2r-nsh" }
-r2r-ratatui = { path = "../r2r-ratatui" }
+r2r-glsl = { path = "../r2r-glsl", optional = true }
+r2r-fframes = { path = "../r2r-fframes", optional = true }
+r2r-gpui = { path = "../r2r-gpui", optional = true }
+r2r-nsh = { path = "../r2r-nsh", optional = true }
+r2r-ratatui = { path = "../r2r-ratatui", optional = true }
 r2r-rmcp = { path = "../r2r-rmcp" }
 r2r-hyper = { path = "../r2r-hyper" }
 r2r-tower = { path = "../r2r-tower" }
@@ -30,10 +47,10 @@ r2r-jobs = { path = "../r2r-jobs" }
 r2r-axum = { path = "../r2r-axum" }
 r2r-ir = { path = "../r2r-ir" }
 r2r-zero-dsl = { path = "../r2r-zero-dsl" }
-r2r-midir = { path = "../r2r-midir" }
-r2r-audio = { path = "../r2r-audio" }
-r2r-dsp = { path = "../r2r-dsp" }
-r2r-slm = { path = "../r2r-slm" }
+r2r-midir = { path = "../r2r-midir", optional = true }
+r2r-audio = { path = "../r2r-audio", optional = true }
+r2r-dsp = { path = "../r2r-dsp", optional = true }
+r2r-slm = { path = "../r2r-slm", optional = true }
 r2r-compose = { path = "../r2r-compose" }
 clap.workspace = true
 serde.workspace = true
@@ -41,3 +58,19 @@ serde_json.workspace = true
 
 [dev-dependencies]
 proptest = "1"
+
+[[test]]
+name = "repo_hygiene_tests"
+path = "tests/repo_hygiene_tests.rs"
+
+[[test]]
+name = "packaging_tests"
+path = "tests/packaging_tests.rs"
+
+[[test]]
+name = "anneal_cli_tests"
+path = "tests/anneal_cli_tests.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

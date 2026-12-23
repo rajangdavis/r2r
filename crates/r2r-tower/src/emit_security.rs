@@ -29,7 +29,7 @@ pub(crate) fn emit_csrf_consts(out: &mut String, layer: &TowerLayerSpec) {
         .get("cookie")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or("_trax_csrf");
+        .unwrap_or("_sokuryu_csrf");
     let header = layer
         .options
         .get("header")
@@ -307,24 +307,26 @@ pub fn init_csrf_key_from_bytes(secret: &[u8]) -> Result<(), String> {
             secret.len()
         ));
     }
-    let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"trax:csrf:v1");
+    let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"sokuryu:csrf:v1");
     let prk = salt.extract(secret);
     let info: [&[u8]; 1] = [b"cookie-hmac"];
     let okm = prk
         .expand(&info, CsrfHkdfLen)
         .map_err(|_| "failed to expand CSRF HKDF key".to_string())?;
-    let mut derived = [0u8; 32];
-    okm.fill(&mut derived)
+    let mut derived = zeroize::Zeroizing::new([0u8; 32]);
+    okm.fill(&mut *derived)
         .map_err(|_| "failed to fill CSRF HKDF key".to_string())?;
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &derived);
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &*derived);
     let _ = CSRF_KEY.set(key);
     Ok(())
 }
 
 /// Initialize the CSRF HMAC-SHA256 signing key from `CSRF_SECRET_ENV` (fails closed if missing or < 32 bytes).
 pub fn init_csrf_key() -> Result<(), String> {
-    let secret = std::env::var(CSRF_SECRET_ENV)
-        .map_err(|_| format!("missing required CSRF secret env var {CSRF_SECRET_ENV}"))?;
+    let secret = zeroize::Zeroizing::new(
+        std::env::var(CSRF_SECRET_ENV)
+            .map_err(|_| format!("missing required CSRF secret env var {CSRF_SECRET_ENV}"))?,
+    );
     init_csrf_key_from_bytes(secret.as_bytes())
 }
 
@@ -407,23 +409,17 @@ fn sign_csrf_token(token_b64: &str) -> Option<String> {
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
+    use subtle::ConstantTimeEq as _;
+    a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 fn generate_csrf_token() -> Option<String> {
     let rng = ring::rand::SystemRandom::new();
-    let mut raw = [0u8; 32];
-    ring::rand::SecureRandom::fill(&rng, &mut raw).ok()?;
+    let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+    ring::rand::SecureRandom::fill(&rng, &mut *raw).ok()?;
     Some(base64::Engine::encode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        raw,
+        &*raw,
     ))
 }
 

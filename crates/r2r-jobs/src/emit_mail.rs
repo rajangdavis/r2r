@@ -5,6 +5,14 @@ use std::fmt::Write as _;
 
 const MAIL_CORE_RUNTIME: &str = r#"#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(dead_code)]
+pub struct MailAttachment {
+    pub filename: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)]
 pub struct MailMessage {
     pub id: u64,
     pub mailer: String,
@@ -15,6 +23,8 @@ pub struct MailMessage {
     pub html_body: String,
     pub payload_json: String,
     pub sent_at_unix: i64,
+    #[serde(default)]
+    pub attachments: Vec<MailAttachment>,
 }
 
 #[allow(dead_code)]
@@ -108,7 +118,7 @@ impl SharedMailInbox {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct SmtpConfig {
     pub host: String,
@@ -116,6 +126,26 @@ pub struct SmtpConfig {
     pub user: Option<String>,
     pub pass: Option<String>,
     pub helo: String,
+}
+
+impl std::fmt::Debug for SmtpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("pass", &self.pass.as_ref().map(|_| "[REDACTED]"))
+            .field("helo", &self.helo)
+            .finish()
+    }
+}
+
+impl Drop for SmtpConfig {
+    fn drop(&mut self) {
+        if let Some(ref mut p) = self.pass {
+            zeroize::Zeroize::zeroize(p);
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -200,6 +230,26 @@ async fn smtp_read_response<R: ::tokio::io::AsyncBufRead + Unpin>(reader: &mut R
 }
 
 #[allow(dead_code)]
+fn smtp_host_is_loopback(host: &str) -> bool {
+    let trimmed = host.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if inner.eq_ignore_ascii_case("localhost") || inner == "127.0.0.1" || inner == "::1" {
+        return true;
+    }
+    inner.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+#[allow(dead_code)]
+fn smtp_allow_insecure_auth() -> bool {
+    std::env::var("SMTP_ALLOW_INSECURE_AUTH")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+#[allow(dead_code)]
 pub async fn smtp_send_async(cfg: &SmtpConfig, msg: &MailMessage) -> Result<(), String> {
     use ::tokio::io::AsyncWriteExt as _;
     let to = msg.to_address().ok_or_else(|| "missing `to` recipient in mail payload".to_string())?;
@@ -207,6 +257,17 @@ pub async fn smtp_send_async(cfg: &SmtpConfig, msg: &MailMessage) -> Result<(), 
     validate_smtp_header_value("from", &msg.from)?;
     validate_smtp_header_value("to", &to)?;
     validate_smtp_header_value("subject", &msg.subject)?;
+
+    if cfg.user.is_some()
+        && cfg.pass.is_some()
+        && !smtp_host_is_loopback(&cfg.host)
+        && !smtp_allow_insecure_auth()
+    {
+        return Err(format!(
+            "refusing SMTP AUTH PLAIN over unencrypted TCP to non-loopback host `{}` (use TLS transport or set SMTP_ALLOW_INSECURE_AUTH=1 for dev)",
+            cfg.host
+        ));
+    }
 
     let stream = ::tokio::net::TcpStream::connect((cfg.host.as_str(), cfg.port))
         .await
@@ -222,13 +283,14 @@ pub async fn smtp_send_async(cfg: &SmtpConfig, msg: &MailMessage) -> Result<(), 
     if code != 250 { return Err(format!("smtp EHLO error ({code}): {resp}")); }
 
     if let (Some(user), Some(pass)) = (&cfg.user, &cfg.pass) {
-        let mut auth_buf = Vec::with_capacity(user.len() + pass.len() + 2);
+        let mut auth_buf = zeroize::Zeroizing::new(Vec::with_capacity(user.len() + pass.len() + 2));
         auth_buf.push(0);
         auth_buf.extend_from_slice(user.as_bytes());
         auth_buf.push(0);
         auth_buf.extend_from_slice(pass.as_bytes());
-        let b64 = r2r_base64_encode(&auth_buf);
-        wr.write_all(format!("AUTH PLAIN {b64}\r\n").as_bytes()).await.map_err(|e| format!("smtp auth: {e}"))?;
+        let b64 = zeroize::Zeroizing::new(r2r_base64_encode(auth_buf.as_slice()));
+        let cmd = zeroize::Zeroizing::new(format!("AUTH PLAIN {}\r\n", &*b64));
+        wr.write_all(cmd.as_bytes()).await.map_err(|e| format!("smtp auth: {e}"))?;
         let (code, resp) = smtp_read_response(&mut reader).await?;
         if code != 235 { return Err(format!("smtp AUTH PLAIN failed ({code}): {resp}")); }
     }
@@ -245,18 +307,9 @@ pub async fn smtp_send_async(cfg: &SmtpConfig, msg: &MailMessage) -> Result<(), 
     let (code, resp) = smtp_read_response(&mut reader).await?;
     if code != 354 { return Err(format!("smtp DATA error ({code}): {resp}")); }
 
-    let (content_type, raw_body) = if !msg.html_body.is_empty() {
-        ("text/html; charset=utf-8", msg.html_body.as_str())
-    } else if !msg.text_body.is_empty() {
-        ("text/plain; charset=utf-8", msg.text_body.as_str())
-    } else {
-        ("application/json; charset=utf-8", msg.payload_json.as_str())
-    };
-    let stuffed = dot_stuff_smtp_body(raw_body);
-    let data = format!(
-        "From: {}\r\nTo: {to}\r\nSubject: {}\r\nMIME-Version: 1.0\r\nContent-Type: {content_type}\r\n\r\n{stuffed}\r\n.\r\n",
-        msg.from, msg.subject
-    );
+    let raw_mime = build_raw_mime(msg)?;
+    let stuffed = dot_stuff_smtp_body(&raw_mime);
+    let data = format!("{stuffed}\r\n.\r\n");
     wr.write_all(data.as_bytes()).await.map_err(|e| format!("smtp body: {e}"))?;
     let (code, resp) = smtp_read_response(&mut reader).await?;
     if code != 250 { return Err(format!("smtp DATA commit error ({code}): {resp}")); }
@@ -308,6 +361,7 @@ pub fn lettre_send(cfg: &SmtpConfig, msg: &MailMessage) -> Result<(), String> {
 /// `smtp_send_async`, optional `lettre_send` shim, and typed mailer builders/deliverers.
 pub(crate) fn emit_mail_runtime(ir: &JobsIr, out: &mut String) {
     out.push_str(MAIL_CORE_RUNTIME);
+    crate::emit_mail_mime::emit_mail_mime_runtime(ir, out);
     if ir.mail_transport == MailTransport::Lettre {
         out.push_str(LETTRE_SHIM_RUNTIME);
     }
@@ -351,7 +405,17 @@ pub(crate) fn emit_mail_runtime(ir: &JobsIr, out: &mut String) {
             let _ = writeln!(out, "#[allow(dead_code)]");
             let _ = writeln!(out, "pub fn r2r_mail_build_{mailer_snake}_{}(args: &{struct_name}) -> Result<MailMessage, String> {{", mail.name);
             let _ = writeln!(out, "    let payload_json = serde_json::to_string(args).map_err(|e| e.to_string())?;");
-            if mail.body.is_empty() {
+            if let Some(ref html_tmpl) = mail.html_body {
+                let bind_t = if mail.args.is_empty() { "let text_body" } else { "let mut text_body" };
+                let _ = writeln!(out, "    {bind_t} = {}.to_string();", rust_str_lit(&mail.body));
+                let bind_h = if mail.args.is_empty() { "let html_body" } else { "let mut html_body" };
+                let _ = writeln!(out, "    {bind_h} = {}.to_string();", rust_str_lit(html_tmpl));
+                for a in &mail.args {
+                    let placeholder = format!("{{{}}}", a.name);
+                    let _ = writeln!(out, "    text_body = text_body.replace({}, &args.{}.to_string());", rust_str_lit(&placeholder), a.name);
+                    let _ = writeln!(out, "    html_body = html_body.replace({}, &args.{}.to_string());", rust_str_lit(&placeholder), a.name);
+                }
+            } else if mail.body.is_empty() {
                 let _ = writeln!(out, "    let text_body = String::new();");
                 let _ = writeln!(out, "    let html_body = String::new();");
             } else {
@@ -370,7 +434,7 @@ pub(crate) fn emit_mail_runtime(ir: &JobsIr, out: &mut String) {
             let _ = writeln!(out, "    Ok(MailMessage {{");
             let _ = writeln!(out, "        id: 0, mailer: {}.to_string(), mail: {}.to_string(),", rust_str_lit(&mailer.name), rust_str_lit(&mail.name));
             let _ = writeln!(out, "        from: {}.to_string(), subject: {}.to_string(),", rust_str_lit(&mailer.from), rust_str_lit(&mail.subject));
-            let _ = writeln!(out, "        text_body, html_body, payload_json, sent_at_unix: now_unix_secs(),");
+            let _ = writeln!(out, "        text_body, html_body, payload_json, sent_at_unix: now_unix_secs(), attachments: Vec::new(),");
             let _ = writeln!(out, "    }})");
             let _ = writeln!(out, "}}");
             let _ = writeln!(out, "#[allow(dead_code)]");

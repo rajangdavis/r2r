@@ -48,12 +48,18 @@ pub struct SanctumToken {
 }
 
 fn hex_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
+    let lt = |x: u8, bound: u8| -> u8 { ((u16::from(x).wrapping_sub(u16::from(bound))) >> 15) as u8 };
+    let m_dec = (lt(byte, b'9' + 1) & (1 ^ lt(byte, b'0'))).wrapping_neg();
+    let m_low = (lt(byte, b'f' + 1) & (1 ^ lt(byte, b'a'))).wrapping_neg();
+    let m_upp = (lt(byte, b'F' + 1) & (1 ^ lt(byte, b'A'))).wrapping_neg();
+    if (m_dec | m_low | m_upp) == 0 {
+        return None;
     }
+    Some(
+        (m_dec & byte.wrapping_sub(b'0'))
+            | (m_low & byte.wrapping_sub(b'a').wrapping_add(10))
+            | (m_upp & byte.wrapping_sub(b'A').wrapping_add(10)),
+    )
 }
 
 fn hex_decode(input: &str) -> Option<Vec<u8>> {
@@ -72,12 +78,17 @@ fn hex_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn hex_nib_char(nib: u8) -> char {
+    let lo = nib & 0x0f;
+    let alpha = (9u8.wrapping_sub(lo)) >> 7;
+    (b'0' + lo + alpha * 39) as char
+}
+
 fn hex_lower(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
-        out.push(TABLE[(byte >> 4) as usize] as char);
-        out.push(TABLE[(byte & 0x0f) as usize] as char);
+        out.push(hex_nib_char(byte >> 4));
+        out.push(hex_nib_char(byte));
     }
     out
 }
@@ -106,7 +117,7 @@ fn derive_key(
     digest: &str,
     iterations: u32,
     len: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
     let algorithm = if digest == "sha1" {
         ring::pbkdf2::PBKDF2_HMAC_SHA1
     } else {
@@ -114,7 +125,7 @@ fn derive_key(
     };
     let iterations = std::num::NonZeroU32::new(iterations)
         .ok_or_else(|| "PBKDF2 iterations must be non-zero".to_string())?;
-    let mut key = vec![0u8; len];
+    let mut key = zeroize::Zeroizing::new(vec![0u8; len]);
     ring::pbkdf2::derive(algorithm, iterations, salt, secret, &mut key);
     Ok(key)
 }
@@ -255,14 +266,14 @@ fn unwrap_rails_envelope(value: Value) -> Result<Value, String> {
     Ok(message)
 }
 
-fn env_secret() -> Option<Vec<u8>> {
+fn env_secret() -> Option<zeroize::Zeroizing<Vec<u8>>> {
     let name = if SECRET_ENV.is_empty() {
         "SECRET_KEY_BASE"
     } else {
         SECRET_ENV
     };
     match std::env::var(name) {
-        Ok(value) if !value.is_empty() => Some(value.into_bytes()),
+        Ok(value) if !value.is_empty() => Some(zeroize::Zeroizing::new(value.into_bytes())),
         _ => None,
     }
 }
@@ -307,9 +318,11 @@ pub fn verify_rails8_cookie(cookie_val: &str, secret: &[u8]) -> Result<Value, St
     let hmac_key = ring::hmac::Key::new(hmac_algorithm(), &key);
     ring::hmac::verify(&hmac_key, data_b64.as_bytes(), &signature)
         .map_err(|_| "legacy session signature verification failed".to_string())?;
-    let payload = base64::engine::general_purpose::STANDARD
-        .decode(data_b64)
-        .map_err(|_| "invalid base64 payload".to_string())?;
+    let payload = zeroize::Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(data_b64)
+            .map_err(|_| "invalid base64 payload".to_string())?,
+    );
     let value: Value =
         serde_json::from_slice(&payload).map_err(|_| "invalid JSON payload".to_string())?;
     unwrap_rails_envelope(value)
@@ -344,7 +357,7 @@ pub fn decrypt_rails_cookie(cookie_val: &str, secret: &[u8]) -> Result<Value, St
     let mut nonce_bytes = [0u8; 12];
     nonce_bytes.copy_from_slice(&iv);
     let nonce = ring::aead::Nonce::assume_unique_for_key(nonce_bytes);
-    let mut buffer = ciphertext;
+    let mut buffer = zeroize::Zeroizing::new(ciphertext);
     buffer.extend_from_slice(&tag);
     let plaintext = key
         .open_in_place(nonce, ring::aead::Aad::empty(), &mut buffer)
@@ -375,7 +388,8 @@ pub fn parse_sanctum_bearer(header_val: &str) -> Option<SanctumToken> {
     if id < 1 {
         return None;
     }
-    let digest = ring::digest::digest(&ring::digest::SHA256, plaintext.as_bytes());
+    let plaintext_bytes = zeroize::Zeroizing::new(plaintext.as_bytes().to_vec());
+    let digest = ring::digest::digest(&ring::digest::SHA256, &plaintext_bytes);
     Some(SanctumToken {
         id,
         token_hash: hex_lower(digest.as_ref()),

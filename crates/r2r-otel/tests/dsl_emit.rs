@@ -102,7 +102,7 @@ fn emit_otel_collector_rs_invariants() {
     assert!(OTEL_SPANS_SQLITE_DDL.contains("idx_otel_spans_trace_id"));
 
     let prod_guarded = emit_otel_collector_rs(&CollectorEmitOpts {
-        mount_prefix: "/trax/traces".to_string(),
+        mount_prefix: "/sokuryu/traces".to_string(),
         fail_closed_in_prod: true,
     });
     assert!(prod_guarded.contains("otel_spans"));
@@ -110,7 +110,7 @@ fn emit_otel_collector_rs_invariants() {
     assert!(prod_guarded.contains("CACHE_CONTROL"));
     assert!(prod_guarded.contains(r##""no-store""##));
     assert!(prod_guarded.contains("COLLECTOR_FAIL_CLOSED_IN_PROD: bool = true;"));
-    assert!(prod_guarded.contains("TRAX_TRACES_ALLOW_PROD"));
+    assert!(prod_guarded.contains("SOKURYU_TRACES_ALLOW_PROD"));
     assert!(prod_guarded.contains("pub fn ingest_otlp_protobuf("));
     assert!(prod_guarded.contains("pub fn ingest_r2r1_spool("));
     assert!(prod_guarded.contains("application/x-protobuf"));

@@ -6,6 +6,7 @@ members = [
   "crates/r2r-core",
   "crates/r2r-clap",
   "crates/r2r-jiff",
+  "crates/r2r-i18n",
   "crates/r2r-glsl",
   "crates/r2r-fframes",
   "crates/r2r-gpui",
@@ -13,6 +14,7 @@ members = [
   "crates/r2r-rmcp",
   "crates/r2r-hyper",
   "crates/r2r-tower",
+  "crates/r2r-record",
   "crates/r2r-sql",
   "crates/r2r-html",
   "crates/r2r-jobs",
@@ -30,12 +32,25 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-license = "AGPL-3.0-only"
+license-file = "LICENSE"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 ruby-prism = "2.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.fast-release]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 256

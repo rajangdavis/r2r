@@ -271,22 +271,53 @@ mod kani_proofs {
         if rsc < u32::MAX {
             assert!(rel > rsl || (rel == rsl && rec > rsc));
         }
+        kani::cover!(el < sl, "inverted lines normalized");
+        kani::cover!(el == sl && ec <= sc, "inverted or empty single-line range normalized");
+        kani::cover!(el > sl, "valid multi-line range preserved");
     }
 
     #[kani::proof]
     fn kani_lifecycle_exit_code_iff_shutdown() {
-        let phase_tag: u8 = kani::any();
-        kani::assume(phase_tag < 3);
-        let phase = match phase_tag {
-            0 => LspPhase::Uninitialized,
-            1 => LspPhase::Initialized,
-            _ => LspPhase::ShuttingDown,
-        };
+        let start_init: bool = kani::any();
+        let do_shutdown: bool = kani::any();
         let has_id: bool = kani::any();
-        let (next, action) = transition(phase, "exit", has_id);
-        let expected_code = if phase == LspPhase::ShuttingDown { 0 } else { 1 };
-        assert_eq!(next, LspPhase::Exited(expected_code));
-        assert_eq!(action, LifecycleAction::Exit(expected_code));
+
+        let (p0, a0) = if start_init {
+            transition(LspPhase::Uninitialized, "initialize", true)
+        } else {
+            (LspPhase::Uninitialized, LifecycleAction::Allow)
+        };
+        if start_init {
+            assert_eq!(p0, LspPhase::Initialized);
+            assert_eq!(a0, LifecycleAction::Allow);
+        }
+
+        let (p1, a1) = if do_shutdown {
+            transition(p0, "shutdown", true)
+        } else {
+            (p0, LifecycleAction::Allow)
+        };
+        if do_shutdown && !start_init {
+            assert_eq!(p1, LspPhase::Uninitialized);
+            assert_eq!(a1, LifecycleAction::RejectNotInitialized);
+        }
+        if do_shutdown && start_init {
+            assert_eq!(p1, LspPhase::ShuttingDown);
+            assert_eq!(a1, LifecycleAction::Allow);
+        }
+
+        let (p2, a2) = transition(p1, "exit", has_id);
+        let graceful = start_init && do_shutdown;
+        assert_eq!(p2 == LspPhase::Exited(0), graceful);
+        assert_eq!(a2 == LifecycleAction::Exit(0), graceful);
+        if !graceful {
+            assert_eq!(p2, LspPhase::Exited(1));
+            assert_eq!(a2, LifecycleAction::Exit(1));
+        }
+        let (p3, _) = transition(p2, "textDocument/hover", has_id);
+        assert_eq!(p3, p2);
+        kani::cover!(p2 == LspPhase::Exited(0), "graceful shutdown reaches Exited(0)");
+        kani::cover!(p2 == LspPhase::Exited(1), "abrupt exit reaches Exited(1)");
     }
 
     #[kani::proof]
@@ -302,6 +333,7 @@ mod kani_proofs {
         let (next, action) = transition(LspPhase::Uninitialized, method, true);
         assert_eq!(next, LspPhase::Uninitialized);
         assert_eq!(action, LifecycleAction::RejectNotInitialized);
+        kani::cover!(action == LifecycleAction::RejectNotInitialized, "pre-init request rejected");
     }
 
     #[kani::proof]
@@ -323,16 +355,44 @@ mod kani_proofs {
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0], t1);
         assert_eq!(decoded[1], t2);
+        kani::cover!(l1 == l2, "same-line delta roundtrips");
+        kani::cover!(l1 < l2, "cross-line delta roundtrips");
     }
 
     #[kani::proof]
     fn kani_utf16_width_bounds() {
-        let cp: u32 = kani::any();
-        let Some(ch) = char::from_u32(cp) else { return; };
-        let mut buf = [0u8; 4];
-        let s = ch.encode_utf8(&mut buf);
-        let w = utf8_col_to_utf16(s, 1);
-        assert!(w == 1 || w == 2);
-        assert_eq!(utf16_col_to_utf8(s, w), 1);
+        let c0_choice: u8 = kani::any();
+        let c1_choice: u8 = kani::any();
+        let c2_choice: u8 = kani::any();
+        kani::assume(c0_choice < 4 && c1_choice < 4 && c2_choice < 4);
+        let pick = |tag: u8| -> char {
+            match tag {
+                0 => 'a',        // 1-byte UTF-8, 1 UTF-16 unit
+                1 => '\u{00E9}', // 2-byte UTF-8 BMP, 1 UTF-16 unit
+                2 => '\u{2603}', // 3-byte UTF-8 BMP, 1 UTF-16 unit
+                _ => '\u{1F600}',// 4-byte UTF-8 astral, 2 UTF-16 units (surrogate pair)
+            }
+        };
+        let c0 = pick(c0_choice);
+        let c1 = pick(c1_choice);
+        let c2 = pick(c2_choice);
+        let mut buf = [0u8; 12];
+        let mut used = 0usize;
+        for ch in [c0, c1, c2] {
+            used += ch.encode_utf8(&mut buf[used..]).len();
+        }
+        let s = std::str::from_utf8(&buf[..used]).unwrap();
+        let col: usize = kani::any();
+        kani::assume(col <= 5);
+        let u16_off = utf8_col_to_utf16(s, col);
+        let clamped_col = col.min(3);
+        assert!(u16_off >= clamped_col as u32);
+        assert!(u16_off <= (clamped_col as u32) * 2);
+        assert_eq!(utf16_col_to_utf8(s, u16_off), clamped_col);
+        if c0.len_utf16() == 2 {
+            assert_eq!(utf16_col_to_utf8(s, 1), 0);
+        }
+        kani::cover!(c0.len_utf16() == 2 && c1.len_utf16() == 1 && col == 2, "surrogate+BMP multi-char roundtrips");
+        kani::cover!(col > 3, "out-of-bounds col clamps");
     }
 }

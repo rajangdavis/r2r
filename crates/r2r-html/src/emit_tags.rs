@@ -1,5 +1,5 @@
 use crate::emit_helpers::{as_str_ref, html_escape_static, rust_byte_slice_lit, scan_loop_meta_usage, LoopMetaUsage};
-use crate::ir::{AttrSegment, BlockTagAttr, BlockTagKind, HtmlIr, SignedHelperKind, TemplateNode};
+use crate::ir::{AttrSegment, BlockTagAttr, BlockTagKind, FormContext, HtmlIr, SignedHelperKind, TemplateNode};
 use crate::template::unquote_literal;
 use crate::template_block_tags::signed_helper_var;
 
@@ -9,6 +9,19 @@ pub(crate) fn resolve_secret_setting(ir: &HtmlIr, secret: &str) -> (String, Opti
         return (env_name.clone(), def.clone());
     }
     (secret.to_ascii_uppercase(), None)
+}
+
+pub(crate) fn push_lit_pub(target: &str, pad: &str, is_bytes: bool, s: &str, out: &mut Vec<String>) {
+    push_lit(target, pad, is_bytes, s, out);
+}
+
+pub(crate) fn push_esc_pub(target: &str, pad: &str, is_bytes: bool, arg: &str, out: &mut Vec<String>) {
+    push_esc(target, pad, is_bytes, arg, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_attr_list_pub<F>(ir: &HtmlIr, attrs: &[BlockTagAttr], target: &str, pad: &str, is_bytes: bool, static_buf: &mut String, out: &mut Vec<String>, resolve: &mut F) where F: FnMut(&str, bool) -> (String, bool) {
+    emit_attr_list(ir, attrs, target, pad, is_bytes, static_buf, out, resolve);
 }
 
 fn push_lit(target: &str, pad: &str, is_bytes: bool, s: &str, out: &mut Vec<String>) {
@@ -113,7 +126,7 @@ fn emit_segments<F>(
                         emit_signed_helper(ir, kind, target, pad, is_bytes, out, &mut *resolve);
                     }
                     TemplateNode::AssetPath { logical, .. } => {
-                        push_esc(target, pad, is_bytes, &format!("&asset_path({logical:?})"), out);
+                        push_esc(target, pad, is_bytes, &format!("&*asset_path_cow({logical:?})"), out);
                     }
                     _ => {}
                 }
@@ -166,6 +179,8 @@ pub(crate) fn emit_block_tag_open<F>(
     method: Option<&str>,
     multipart: bool,
     accept_charset: Option<&str>,
+    form_ctx: Option<&FormContext>,
+    csrf_expr: Option<&str>,
     target: &str,
     pad: &str,
     is_bytes: bool,
@@ -221,12 +236,35 @@ pub(crate) fn emit_block_tag_open<F>(
             }
             if let Some(m) = method {
                 if !has_attr("method") {
+                    let html_m = if matches!(m, "patch" | "put" | "delete") { "post" } else { m };
                     buf.push_str(" method=\"");
-                    buf.push_str(&html_escape_static(m));
+                    buf.push_str(&html_escape_static(html_m));
                     buf.push('"');
                 }
+            } else if form_ctx.is_some() && !has_attr("method") {
+                buf.push_str(" method=\"post\"");
             }
             buf.push('>');
+            if let Some(m @ ("patch" | "put" | "delete")) = method {
+                buf.push_str("<input type=\"hidden\" name=\"_method\" value=\"");
+                buf.push_str(m);
+                buf.push_str("\">");
+            }
+            push_lit(target, pad, is_bytes, &buf, out);
+            buf.clear();
+            if form_ctx.is_some() && !matches!(method, Some("get" | "dialog")) {
+                if let Some(csrf) = csrf_expr {
+                    let inner_pad = format!("{pad}    ");
+                    out.push(format!("{pad}{{"));
+                    out.push(format!("{inner_pad}let __form_csrf = {csrf};"));
+                    out.push(format!("{inner_pad}if !__form_csrf.is_empty() {{"));
+                    push_lit(target, &format!("{inner_pad}    "), is_bytes, "<input type=\"hidden\" name=\"authenticity_token\" value=\"", out);
+                    push_esc(target, &format!("{inner_pad}    "), is_bytes, "__form_csrf", out);
+                    push_lit(target, &format!("{inner_pad}    "), is_bytes, "\">", out);
+                    out.push(format!("{inner_pad}}}"));
+                    out.push(format!("{pad}}}"));
+                }
+            }
         }
     }
     push_lit(target, pad, is_bytes, &buf, out);
@@ -285,7 +323,22 @@ fn scan_tag_loop_meta(nodes: &[TemplateNode], usage: &mut LoopMetaUsage) {
                 scan_tag_loop_meta(then_branch, usage);
                 scan_tag_loop_meta(else_branch, usage);
             }
-            TemplateNode::ContentFor { body, .. } => scan_tag_loop_meta(body, usage),
+            TemplateNode::ContentFor { body, .. } | TemplateNode::CacheBlock { body, .. } => {
+                crate::template_actionview::visit_actionview_vars(node, |v, _| record_loop_meta(usage, v));
+                let nested = scan_loop_meta_usage(body);
+                usage.uses_idx |= nested.uses_idx; usage.uses_len |= nested.uses_len;
+                scan_tag_loop_meta(body, usage);
+            }
+            TemplateNode::TurboFrameTag { attrs, body, .. } => {
+                crate::template_actionview::visit_actionview_vars(node, |v, _| record_loop_meta(usage, v));
+                for attr in attrs { if let BlockTagAttr::Static { segments, .. } = attr { for seg in segments { if let AttrSegment::Expr(n) = seg { scan_tag_loop_meta(std::slice::from_ref(n), usage); } } } }
+                let nested = scan_loop_meta_usage(body);
+                usage.uses_idx |= nested.uses_idx; usage.uses_len |= nested.uses_len;
+                scan_tag_loop_meta(body, usage);
+            }
+            TemplateNode::FormField { .. } | TemplateNode::ViewHelper { .. } | TemplateNode::Localize { .. } | TemplateNode::TurboStreamFrom { .. } => {
+                crate::template_actionview::visit_actionview_vars(node, |v, _| record_loop_meta(usage, v));
+            }
             _ => {}
         }
     }

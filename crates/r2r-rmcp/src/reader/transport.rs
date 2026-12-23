@@ -248,7 +248,7 @@ pub fn validate_transport_settings(
                 format!("`transport :http` references undeclared `auth_setting: :{auth}`"),
                 auth, settings.keys().map(String::as_str)));
         };
-        if spec.ty != Type::string() || spec.optional {
+        if (spec.ty != Type::string() && spec.ty != Type::secret_string()) || spec.optional {
             return Err(bad_loc(path, source, loc, "E-RMCP-INVALID-SETTING",
                 format!("`transport :http` `auth_setting: :{auth}` must be a required `:string` setting")));
         }

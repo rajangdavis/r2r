@@ -2,8 +2,12 @@
 
 pub mod emit;
 pub mod ir;
+pub mod ir_assets;
+pub mod lint;
 pub mod ir_port;
 pub mod ir_controllers;
+pub mod ir_cp5c;
+pub mod ir_routing;
 pub mod ir_auth;
 pub mod ir_cable;
 pub mod ir_packs;
@@ -14,6 +18,7 @@ pub mod lockfile;
 pub mod lower_ir;
 mod lower_ir_expr;
 pub mod propshaft;
+mod propshaft_emit;
 pub mod reader;
 pub mod reflect;
 
@@ -21,7 +26,8 @@ pub use emit::files as emit_files;
 pub use lower_ir::{lower_axum_ir, lower_to_ir, match_route, AxumLoweredIr, LoweredRouteMeta};
 pub use ir::{
     AxumIr, CmdFnSpec, CookieFormat, EmbeddedFileSpec, HttpMethod, ParamFieldSpec, ParamSource,
-    ParamsSpec, RouteSpec, RustCrateSpec, RustFileSpec, ServeFileSpec, StaticAssetEntry, StaticSpec,
+    ParamsSpec, RouteSpec, RustCrateSpec, RustFileSpec, ServeFileSpec,
+    StaticAssetEntry, StaticSpec,
 };
 pub use ir_cable::{
     action_cable_channel_name, ir_needs_cable_broadcasts, ir_uses_bcrypt, ir_uses_cable,
@@ -117,6 +123,9 @@ impl Domain for AxumDomain {
     fn emit(&self, path: &str, source: &str) -> Result<BTreeMap<String, String>, CompileError> {
         domain_emit(path, source)
     }
+    fn lint(&self, path: &str, source: &str) -> Vec<r2r_core::diagnostic::Diagnostic> {
+        lint::lint_application(path, source)
+    }
     fn compile_check(
         &self,
         path: &str,
@@ -156,6 +165,9 @@ impl Domain for AxumServerDomain {
     }
     fn emit(&self, path: &str, source: &str) -> Result<BTreeMap<String, String>, CompileError> {
         domain_emit(path, source)
+    }
+    fn lint(&self, path: &str, source: &str) -> Vec<r2r_core::diagnostic::Diagnostic> {
+        lint::lint_application(path, source)
     }
     fn compile_check(
         &self,

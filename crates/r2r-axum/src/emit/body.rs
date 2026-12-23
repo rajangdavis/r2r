@@ -55,9 +55,12 @@ fn route_needs_typed_params_lowerer(ir: &AxumIr, route: &RouteSpec) -> bool {
 
 fn route_uses_sql(ir: &AxumIr, route: &RouteSpec) -> bool {
     ir.has_sql()
-        && (route.body_source.contains("db.")
+        && (!ir.cp5c.currents.is_empty()
+            || route.body_source.contains("db.")
             || route.body_source.contains("transaction")
-            || ir.sql.models.iter().any(|m| route.body_source.contains(&m.name))
+            || ir.sql.queries.iter().any(|q| route.body_source.contains(&q.name))
+            || ir.sql.executes.iter().any(|e| route.body_source.contains(&e.name))
+            || ir.sql.models.iter().any(|m| route.body_source.contains(&m.name) || route.body_source.contains(&m.sti_type_name()) || m.methods.iter().any(|mm| route.body_source.contains(&mm.name)))
             || ir.sql.serializers.iter().any(|s| route.body_source.contains(&s.name)))
 }
 
@@ -82,9 +85,15 @@ fn emit_handler_inner(ir: &AxumIr, hname: &str, route: &RouteSpec) -> String {
             return sql_handler;
         }
     }
+    let prefer_unified = route.body_source.contains("from:") || route.body_source.contains("html(") || (route.body_source.contains("text(") && route.body_source.contains("status:")) || crate::emit::body_bindings::route_uses_bindings(ir, route);
+    if prefer_unified {
+        if let Some(sql_handler) = crate::emit::body_sql::try_emit_handler(ir, hname, route) {
+            return sql_handler;
+        }
+    }
     if !route_uses_sql(ir, route) && crate::emit::body_web::should_use_web_lowerer(ir, route) {
         if let Some(web_handler) = crate::emit::body_web::try_emit_handler(ir, hname, route) {
-            return web_handler;
+            return crate::emit::cp5c_body::inject_method_extractor_if_needed(web_handler);
         }
     }
     let mut out = String::new();
@@ -126,7 +135,7 @@ fn emit_handler_inner(ir: &AxumIr, hname: &str, route: &RouteSpec) -> String {
     } else if let Some(sql_handler) = crate::emit::body_sql::try_emit_handler(ir, hname, route) {
         return sql_handler;
     } else if let Some(web_handler) = crate::emit::body_web::try_emit_handler(ir, hname, route) {
-        return web_handler;
+        return crate::emit::cp5c_body::inject_method_extractor_if_needed(web_handler);
     } else {
         let label = format!("{} {}", route.method.as_upper(), route.path);
         let _ = writeln!(out, "pub async fn {hname}() -> axum::response::Response {{");
@@ -230,7 +239,8 @@ fn lower_response_expr(
     match name {
         "render" => lower_render_call(ctx, &pos, &kw, env, used_vars, indent),
         "redirect_to" => lower_redirect_call(ctx, &pos, &kw, env, used_vars, indent),
-        "text" => lower_text_call(ctx, &pos, &kw, env, used_vars, indent),
+        "text" => lower_text_call(ctx, &pos, &kw, env, used_vars, indent, "text/plain; charset=utf-8"),
+        "html" => lower_text_call(ctx, &pos, &kw, env, used_vars, indent, "text/html; charset=utf-8"),
         _ => None,
     }
 }
@@ -395,7 +405,7 @@ fn lower_redirect_call(
     };
     let pad = " ".repeat(indent);
     Some(format!(
-        "{pad}(\n{pad}    axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::FOUND),\n{pad}    [(axum::http::header::LOCATION, {url_expr})],\n{pad})\n{pad}    .into_response()"
+        "{pad}(\n{pad}    axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::FOUND),\n{pad}    [(axum::http::header::LOCATION, {url_expr})],\n{pad}    [(axum::http::header::CONTENT_TYPE, \"text/html; charset=utf-8\")],\n{pad}    (),\n{pad})\n{pad}    .into_response()"
     ))
 }
 
@@ -406,19 +416,14 @@ fn lower_text_call(
     env: &BTreeMap<String, String>,
     used_vars: &mut BTreeSet<String>,
     indent: usize,
+    default_ct: &str,
 ) -> Option<String> {
-    if pos.len() != 1 {
-        return None;
-    }
+    if pos.len() != 1 { return None; }
     let body_expr = lower_str_expr(ctx, &pos[0], env, used_vars, true)?;
-    let ct_expr = match kw.get("content_type") {
-        Some(n) => lower_str_expr(ctx, n, env, used_vars, false)?,
-        None => rust_str("text/plain; charset=utf-8"),
-    };
+    let status = match kw.get("status") { Some(n) => parse_status_code(n)?, None => 200 };
+    let ct_expr = match kw.get("content_type") { Some(n) => lower_str_expr(ctx, n, env, used_vars, false)?, None => rust_str(default_ct) };
     let pad = " ".repeat(indent);
-    Some(format!(
-        "{pad}(\n{pad}    axum::http::StatusCode::OK,\n{pad}    [(axum::http::header::CONTENT_TYPE, {ct_expr})],\n{pad}    {body_expr},\n{pad})\n{pad}    .into_response()"
-    ))
+    Some(format!("{pad}(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::OK), [(axum::http::header::CONTENT_TYPE, {ct_expr})], {body_expr}).into_response()"))
 }
 
 pub(crate) fn split_call_args<'a>(

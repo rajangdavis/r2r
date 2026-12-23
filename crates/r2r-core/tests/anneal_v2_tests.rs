@@ -27,6 +27,7 @@ fn pure_policy() -> CompilePolicy {
         forbid_impure_laws: true,
         fips_strict: false,
         pqc_strict: false,
+        release: false,
     }
 }
 
@@ -231,7 +232,17 @@ fn build_manifest_legacy_json_defaults_pcc_ledger_to_none() {
 #[test]
 fn pcc_ledger_round_trips_and_renders_receipt_v3_fields() {
     let bundle = sample_bundle();
-    let ledger = ledger_for(&bundle, &verified_run());
+    let mut ledger = ledger_for(&bundle, &verified_run());
+    assert!(
+        !ledger.is_anneal_verified(),
+        "raw AnnealLedger::from_bundle_and_run must stay fail-closed without universal_proof + emitted_source_sha256"
+    );
+    assert!(ledger.has_unverified_anneal_failure());
+    {
+        let a = ledger.anneal.as_mut().expect("verified ledger carries anneal");
+        a.universal_proof = true;
+        a.emitted_source_sha256 = Some("33".repeat(32));
+    }
     assert!(ledger.is_anneal_verified());
     assert!(!ledger.has_unverified_anneal_failure());
     let anneal = ledger.anneal.as_ref().expect("verified ledger carries anneal");
@@ -255,7 +266,7 @@ fn pcc_ledger_round_trips_and_renders_receipt_v3_fields() {
     assert!(text.starts_with("=== r2r Verifiable Capability Receipt ==="));
     assert!(text.contains("=== Proof-Carrying Code Ledger ==="));
     assert!(text.contains("Tier-0 Laws: total=2 property=1 cases=65 non_vacuous=true"));
-    assert!(text.contains("Kani Harnesses: count=1 status=emitted"));
+    assert!(text.contains("Kani Harnesses: count=1 status=emitted_unproved"));
     assert!(text.contains("Names: frame_header_valid_bounded"));
     assert!(text.contains("Anneal Receipt v3: verdict=VERIFIED"));
     assert!(text.contains("profile=v2_memory"));
@@ -300,7 +311,8 @@ fn pcc_ledger_html_escapes_xss_payloads() {
             harness_count: 1,
             harness_names: vec![payload.to_string()],
             harness_sha256: "ab".repeat(32),
-            status: "emitted".to_string(),
+            status: "emitted_unproved".to_string(),
+            assumptions: vec![payload.to_string()],
         }),
         anneal: Some(AnnealLedger {
             schema_version: 3,
@@ -314,6 +326,8 @@ fn pcc_ledger_html_escapes_xss_payloads() {
             spec_closure_sha256: Some("cd".repeat(32)),
             bundle_sha256: "ef".repeat(32),
             tool_version: Some(payload.to_string()),
+            universal_proof: true,
+            emitted_source_sha256: Some("01".repeat(32)),
         }),
     };
     let html = compiled_manifest().with_pcc_ledger(ledger).format_receipt_html();
@@ -377,8 +391,39 @@ fn pcc_ledger_failed_or_tainted_anneal_downgrades_receipt_badge() {
 }
 
 #[test]
+fn build_manifest_self_digest_seals_detects_tamper_and_rejects_example_only_vacuity() {
+    let m = compiled_manifest();
+    assert!(m.manifest_sha256.is_some());
+    m.verify_self_digest().expect("fresh manifest self-digest valid");
+
+    let with_ledger = m.clone().with_pcc_ledger(ledger_for(&sample_bundle(), &verified_run()));
+    assert_ne!(with_ledger.manifest_sha256, m.manifest_sha256);
+    with_ledger.verify_self_digest().expect("with_pcc_ledger re-seals self-digest");
+
+    let mut tampered = with_ledger.clone();
+    tampered.unit_name = "tampered_unit".to_string();
+    assert!(tampered.verify_self_digest().is_err());
+
+    let mut missing = with_ledger;
+    missing.manifest_sha256 = None;
+    assert!(missing.verify_self_digest().is_err());
+
+    let mut ex_unit = sample_unit();
+    ex_unit.reflection.laws.retain(|l| !l.is_property);
+    let ex_manifest = BuildManifest::from_unit(&ex_unit, &CompilePolicy::default(), &[]);
+    assert_eq!(ex_manifest.laws_witness.total_laws, 1);
+    assert_eq!(ex_manifest.laws_witness.property_laws, 0);
+    assert!(!ex_manifest.laws_witness.non_vacuous, "example-only laws must be vacuous");
+}
+
+#[test]
 fn deserialized_tampered_v2_manifest_without_assumption_downgrades_badge() {
-    let manifest = compiled_manifest().with_pcc_ledger(ledger_for(&sample_bundle(), &verified_run()));
+    let mut base_ledger = ledger_for(&sample_bundle(), &verified_run());
+    if let Some(a) = base_ledger.anneal.as_mut() {
+        a.universal_proof = true;
+        a.emitted_source_sha256 = Some("33".repeat(32));
+    }
+    let manifest = compiled_manifest().with_pcc_ledger(base_ledger);
     let mut val: serde_json::Value =
         serde_json::from_str(&manifest.to_json_pretty().unwrap()).unwrap();
     val["pcc_ledger"]["anneal"]["assumptions"] = serde_json::json!([]);

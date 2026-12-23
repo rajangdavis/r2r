@@ -17,7 +17,7 @@ const KNOWN_JOBS_DECLS: &[&str] = &[
     "set", "job", "cron", "mailer", "enum", "newtype", "budget", "resource_budget",
 ];
 
-fn diag_loc(path: &str, src: &str, idx: &LineIndex, loc: &ruby_prism::Location<'_>, code: &str, msg: impl Into<String>) -> CompileError {
+pub(crate) fn diag_loc(path: &str, src: &str, idx: &LineIndex, loc: &ruby_prism::Location<'_>, code: &str, msg: impl Into<String>) -> CompileError {
     CompileError::from_diagnostic(Diagnostic::at(path, prism_util::node_token_span(idx, src, loc), code, msg))
 }
 
@@ -31,13 +31,13 @@ fn is_camel_ident(s: &str) -> bool {
     cs.next().is_some_and(|c| c.is_ascii_uppercase()) && cs.all(|c| c.is_ascii_alphanumeric())
 }
 
-fn is_snake_ident(s: &str) -> bool {
+pub(crate) fn is_snake_ident(s: &str) -> bool {
     let mut cs = s.chars();
     cs.next().is_some_and(|c| c.is_ascii_lowercase())
         && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-fn is_queue_ident(s: &str) -> bool {
+pub(crate) fn is_queue_ident(s: &str) -> bool {
     if s.is_empty() || s.len() > 128 {
         return false;
     }
@@ -46,11 +46,11 @@ fn is_queue_ident(s: &str) -> bool {
         && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
-fn has_control_char(s: &str) -> bool {
+pub(crate) fn has_control_char(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
-fn parse_allowed_arg_type(ty_name: &str) -> Option<ScalarType> {
+pub(crate) fn parse_allowed_arg_type(ty_name: &str) -> Option<ScalarType> {
     match ty_name {
         "string" => Some(ScalarType::String),
         "i64" => Some(ScalarType::I64),
@@ -60,7 +60,16 @@ fn parse_allowed_arg_type(ty_name: &str) -> Option<ScalarType> {
     }
 }
 
-fn parse_arg_list(
+pub(crate) fn parse_arg_type_diag(
+    path: &str, source: &str, index: &LineIndex, loc: &ruby_prism::Location<'_>, ty_name: &str, ctx: &str,
+) -> Result<ScalarType, CompileError> {
+    if matches!(ty_name.strip_suffix('?').unwrap_or(ty_name), "secret_string" | "secret_bytes" | "SecretString" | "SecretBytes") {
+        return Err(diag_loc(path, source, index, loc, "E-SECRET-LEAK", format!("secret type `{ty_name}` cannot be passed as a serialized `payload_json` job argument in {ctx}")));
+    }
+    parse_allowed_arg_type(ty_name).ok_or_else(|| diag_loc(path, source, index, loc, "E-JOBS-ARG-TYPE", format!("unsupported arg type `{ty_name}` in {ctx} (allowed: :string, :i64, :f64, :bool)")))
+}
+
+pub(crate) fn parse_arg_list(
     path: &str,
     source: &str,
     owner_label: &str,
@@ -94,12 +103,7 @@ fn parse_arg_list(
         let ty_name = child.pos.get(1).and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
             diag_loc(path, source, index, &child.loc, "E-JOBS-ARG-TYPE", "`arg` requires a type symbol (:string, :i64, :f64, :bool)")
         })?;
-        let ty = parse_allowed_arg_type(&ty_name).ok_or_else(|| {
-            diag_loc(
-                path, source, index, &child.loc, "E-JOBS-ARG-TYPE",
-                format!("unsupported arg type `{ty_name}` in {owner_label} (allowed: :string, :i64, :f64, :bool)"),
-            )
-        })?;
+        let ty = parse_arg_type_diag(path, source, index, &child.loc, &ty_name, owner_label)?;
         let line = prism_util::node_token_span(index, source, &child.loc).line;
         args.push(JobArgSpec { name, ty, line });
     }
@@ -123,7 +127,7 @@ pub fn parse_job_call(
         ));
     }
     for (k, kloc, _) in &call.kw {
-        if !matches!(k.as_str(), "queue" | "retries" | "backoff" | "effects") {
+        if !matches!(k.as_str(), "queue" | "retries" | "backoff" | "priority" | "effects" | "args") {
             return Err(diag_loc(
                 path, source, index, kloc, "E-SYNTAX",
                 format!("unknown keyword `{k}` on `job :{name}`"),
@@ -175,24 +179,58 @@ pub fn parse_job_call(
             raw as u64
         }
     };
+    let kw_priority = match call.kw_get("priority") {
+        None => 0i32,
+        Some(n) => {
+            let raw = prism_util::as_i64(n).ok_or_else(|| {
+                diag_loc(path, source, index, &n.location(), "E-JOBS-PRIORITY", "`priority:` must be an integer")
+            })?;
+            i32::try_from(raw).map_err(|_| {
+                diag_loc(path, source, index, &n.location(), "E-JOBS-PRIORITY", format!("invalid `priority: {raw}` on job `{name}`"))
+            })?
+        }
+    };
     let declared_effects = match call.kw_get("effects") {
         None => None,
         Some(n) => Some(parse_effects_value(path, source, n)?),
     };
-    let args = match call.block {
-        None => Vec::new(),
-        Some(ref blk) => {
-            let children = prism_util::block_children(blk, index, path, source)?;
-            parse_arg_list(path, source, &format!("job `{name}`"), &children, index)?
-        }
-    };
+    let owner = format!("job `{name}`");
+    let has_clauses = call.block.as_ref().is_some_and(crate::reader_clauses::block_has_job_clauses);
     let line = prism_util::node_token_span(index, source, &call.loc).line;
+    if has_clauses {
+        let parsed = crate::reader_clauses::parse_job_clauses_and_body(path, source, &owner, call, index)?;
+        return Ok(JobSpec {
+            name,
+            queue: parsed.queue_as.unwrap_or(queue),
+            retries,
+            backoff_secs,
+            priority: parsed.priority.unwrap_or(kw_priority),
+            retry_on: parsed.retry_on,
+            discard_on: parsed.discard_on,
+            concurrency: parsed.concurrency,
+            steps: parsed.steps,
+            args: parsed.args,
+            body_source: parsed.body_source,
+            body_params: parsed.body_params,
+            effects: vec![Effect::Io],
+            declared_effects,
+            line,
+        });
+    }
+    let body = crate::reader_body::parse_job_body(path, source, &owner, call, index)?;
     Ok(JobSpec {
         name,
         queue,
         retries,
         backoff_secs,
-        args,
+        priority: kw_priority,
+        retry_on: Vec::new(),
+        discard_on: Vec::new(),
+        concurrency: None,
+        steps: Vec::new(),
+        args: body.args,
+        body_source: body.body_source,
+        body_params: body.body_params,
         effects: vec![Effect::Io],
         declared_effects,
         line,
@@ -235,12 +273,17 @@ pub fn parse_mailer_call(
     };
     let children = prism_util::block_children(blk, index, path, source)?;
     let mut mails = Vec::with_capacity(children.len());
+    let mut previews = Vec::new();
     let mut seen_mails = BTreeSet::new();
     for child in &children {
+        if child.name == "preview" {
+            previews.push(crate::reader_clauses::parse_mailer_preview(path, source, &name, child, index)?);
+            continue;
+        }
         if child.name != "mail" {
             return Err(diag_loc(
                 path, source, index, &child.loc, "E-SYNTAX",
-                format!("unexpected `{}` inside `mailer :{name}` (expected `mail`)", child.name),
+                format!("unexpected `{}` inside `mailer :{name}` (expected `mail` or `preview`)", child.name),
             ));
         }
         let mname = child.pos.first().and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
@@ -271,37 +314,57 @@ pub fn parse_mailer_call(
             ));
         }
         for (k, kloc, _) in &child.kw {
-            if !matches!(k.as_str(), "subject" | "body" | "effects") {
+            if !matches!(k.as_str(), "subject" | "body" | "text" | "html" | "effects") {
                 return Err(diag_loc(
                     path, source, index, kloc, "E-SYNTAX",
                     format!("unknown keyword `{k}` on `mail :{mname}` in mailer `{name}`"),
                 ));
             }
         }
-        let body = match child.kw_get("body") {
+        if child.kw_get("body").is_some() && child.kw_get("text").is_some() {
+            return Err(diag_loc(
+                path, source, index, &child.loc, "E-MAILER-BODY",
+                format!("cannot specify both `body:` and `text:` on mail `{name}::{mname}`"),
+            ));
+        }
+        let body = match child.kw_get("body").or_else(|| child.kw_get("text")) {
             None => String::new(),
             Some(n) => {
                 let text = prism_util::as_string(n).ok_or_else(|| {
-                    diag_loc(path, source, index, &n.location(), "E-MAILER-BODY", "`body:` must be a string")
+                    diag_loc(path, source, index, &n.location(), "E-MAILER-BODY", "`body:`/`text:` must be a string")
                 })?;
                 if text.as_bytes().contains(&0) {
                     return Err(diag_loc(
                         path, source, index, &n.location(), "E-MAILER-BODY",
-                        format!("invalid NUL byte in `body:` on mail `{name}::{mname}`"),
+                        format!("invalid NUL byte in body on mail `{name}::{mname}`"),
                     ));
                 }
                 text
+            }
+        };
+        let html_body = match child.kw_get("html") {
+            None => None,
+            Some(n) => {
+                let html = prism_util::as_string(n).ok_or_else(|| {
+                    diag_loc(path, source, index, &n.location(), "E-MAILER-BODY", "`html:` must be a string")
+                })?;
+                if html.as_bytes().contains(&0) {
+                    return Err(diag_loc(
+                        path, source, index, &n.location(), "E-MAILER-BODY",
+                        format!("invalid NUL byte in `html:` on mail `{name}::{mname}`"),
+                    ));
+                }
+                Some(html)
             }
         };
         let declared_effects = match child.kw_get("effects") {
             None => None,
             Some(n) => Some(parse_effects_value(path, source, n)?),
         };
-        let args = match child.block {
-            None => Vec::new(),
+        let (args, attachments) = match child.block {
+            None => (Vec::new(), Vec::new()),
             Some(ref mblk) => {
-                let mchildren = prism_util::block_children(mblk, index, path, source)?;
-                parse_arg_list(path, source, &format!("mail `{name}::{mname}`"), &mchildren, index)?
+                crate::reader_clauses::parse_mail_block(path, source, &format!("mail `{name}::{mname}`"), mblk, index)?
             }
         };
         let mline = prism_util::node_token_span(index, source, &child.loc).line;
@@ -309,14 +372,26 @@ pub fn parse_mailer_call(
             name: mname,
             subject,
             body,
+            html_body,
+            attachments,
             args,
             effects: vec![Effect::Io],
             declared_effects,
             line: mline,
         });
     }
+    for prev in &previews {
+        if !seen_mails.contains(&prev.mail) {
+            return Err(CompileError::from_diagnostic(diag_line(
+                path,
+                prev.line,
+                "E-MAIL-PREVIEW",
+                format!("preview references unknown mail `{}` in mailer `{name}`", prev.mail),
+            )));
+        }
+    }
     let line = prism_util::node_token_span(index, source, &call.loc).line;
-    Ok(MailerSpec { name, from, mails, line })
+    Ok(MailerSpec { name, from, mails, previews, line })
 }
 
 pub use crate::emit_cron::validate_cron_schedule;

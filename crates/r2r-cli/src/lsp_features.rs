@@ -11,7 +11,7 @@ use super::lsp_workspace::{
     classify_source, domain_for_root, is_rbst, path_to_uri, symbol_at, symbols_in_source,
     uri_to_path, FileKind, Symbol, Workspace,
 };
-use r2r_core::{DomainRegistry, ReflectionTable};
+use r2r_core::{Diagnostic, DomainRegistry, ReflectionTable};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,8 @@ pub fn capabilities() -> Value {
         "completionProvider": { "triggerCharacters": [".", ":", "\"", "'"] },
         "documentSymbolProvider": true,
         "workspaceSymbolProvider": true,
+        "codeActionProvider": true,
+        "documentFormattingProvider": true,
         "semanticTokensProvider": {
             "legend": { "tokenTypes": SEMANTIC_TOKEN_TYPES, "tokenModifiers": [] },
             "full": true
@@ -33,21 +35,13 @@ pub fn capabilities() -> Value {
 }
 
 fn lsp_range_json(r: (u32, u32, u32, u32)) -> Value {
-    json!({
-        "start": { "line": r.0, "character": r.1 },
-        "end": { "line": r.2, "character": r.3 }
-    })
+    json!({ "start": { "line": r.0, "character": r.1 }, "end": { "line": r.2, "character": r.3 } })
 }
 
-fn zero_range() -> Value {
-    json!({ "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } })
-}
+fn zero_range() -> Value { lsp_range_json((0, 0, 0, 0)) }
 
 fn location(path: &Path, range: Option<(u32, u32, u32, u32)>) -> Value {
-    json!({
-        "uri": path_to_uri(&path.to_string_lossy()),
-        "range": range.map(lsp_range_json).unwrap_or_else(zero_range)
-    })
+    json!({ "uri": path_to_uri(&path.to_string_lossy()), "range": range.map(lsp_range_json).unwrap_or_else(zero_range) })
 }
 
 fn kind_label(kind: u32) -> &'static str {
@@ -66,9 +60,7 @@ fn kind_label(kind: u32) -> &'static str {
 }
 
 fn line_at(text: &str, line_one_based: u32) -> Option<&str> {
-    text.split('\n')
-        .nth(line_one_based.saturating_sub(1) as usize)
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+    text.split('\n').nth(line_one_based.saturating_sub(1) as usize).map(|l| l.strip_suffix('\r').unwrap_or(l))
 }
 
 /// Convert LSP 0-based (line, UTF-16 character) to 1-based (line, UTF-8 char column).
@@ -191,10 +183,7 @@ fn quoted_at(line: &str, ch: u32) -> Option<String> {
 }
 
 fn card(symbol: &Symbol) -> Value {
-    let value = format!(
-        "### {}\n\n{} declared in {} (line {}).\n\n    {}\n",
-        symbol.detail, kind_label(symbol.kind), symbol.path.display(), symbol.range.line, symbol.detail
-    );
+    let value = format!("### {}\n\n{} declared in {} (line {}).\n\n    {}\n", symbol.detail, kind_label(symbol.kind), symbol.path.display(), symbol.range.line, symbol.detail);
     json!({ "contents": { "kind": "markdown", "value": value } })
 }
 
@@ -568,4 +557,37 @@ pub fn semantic_tokens_full(path: &Path, source: &str) -> Value {
         }
     }
     json!({ "data": encode_semantic_tokens(&tokens) })
+}
+
+
+/// textDocument/codeAction: expose structured `Diagnostic::fixes` as LSP quickfixes.
+pub fn code_actions(uri: &str, src: &str, diags: &[Diagnostic], params: &Value) -> Value {
+    let req_range = params.get("range").map(|r| {
+        let p = |k, f| r.get(k).and_then(|v| v.get(f)).and_then(Value::as_u64).unwrap_or(0) as u32;
+        (p("start", "line"), p("start", "character"), p("end", "line"), p("end", "character"))
+    });
+    let mut actions = Vec::new();
+    for d in diags {
+        let d_range = d.span.as_ref().map(|s| span_to_lsp_range(src, s));
+        for fix in &d.fixes {
+            let f_range = span_to_lsp_range(src, &fix.span);
+            let ov = |a: (u32,u32,u32,u32), b: (u32,u32,u32,u32)| (a.0, a.1) <= (b.2, b.3) && (b.0, b.1) <= (a.2, a.3);
+            let matches = req_range.is_none_or(|rr| ov(f_range, rr) || d_range.is_some_and(|dr| ov(dr, rr)));
+            if !matches { continue; }
+            actions.push(json!({ "title": fix.label, "kind": "quickfix", "edit": { "changes": { uri: [{ "range": lsp_range_json(f_range), "newText": fix.replacement }] } } }));
+        }
+    }
+    Value::Array(actions)
+}
+
+/// textDocument/formatting: format `.rbst` source via `r2r_core::format_rbst`.
+pub fn format_document(path: &Path, src: &str) -> Value {
+    if !is_rbst(path) { return json!([]); }
+    let Ok(formatted) = r2r_core::format_rbst(&path.display().to_string(), src) else { return json!([]); };
+    if formatted == src { return json!([]); }
+    let lines: Vec<&str> = src.split('\n').collect();
+    let end_line = u32::try_from(lines.len().saturating_sub(1)).unwrap_or(u32::MAX);
+    let last = lines.last().copied().unwrap_or("").strip_suffix('\r').unwrap_or(lines.last().copied().unwrap_or(""));
+    let end_col = utf8_col_to_utf16(last, last.chars().count());
+    json!([{ "range": lsp_range_json((0, 0, end_line, end_col)), "newText": formatted }])
 }

@@ -95,7 +95,14 @@ pub async fn r2r_send_file(
     cache_control: Option<&str>,
     etag: Option<&str>,
 ) -> axum::response::Response {
-    match tokio::fs::read(path).await {
+    let read_res = match tokio::fs::read(path).await {
+        Ok(b) => Ok(b),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !std::path::Path::new(path).is_absolute() => {
+            tokio::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).await
+        }
+        Err(err) => Err(err),
+    };
+    match read_res {
         Ok(bytes) => {
             let mut response = axum::response::Response::new(axum::body::Body::from(bytes));
             *response.status_mut() = axum::http::StatusCode::OK;
@@ -103,12 +110,24 @@ pub async fn r2r_send_file(
                 response.headers_mut().insert(axum::http::header::CONTENT_TYPE, ct);
             }
             if disposition.is_some() || filename.is_some() {
-                let header = r2r_content_disposition(disposition.unwrap_or("attachment"), filename);
-                if let Ok(val) = axum::http::HeaderValue::from_str(&header) {
-                    response
-                        .headers_mut()
-                        .insert(axum::http::header::CONTENT_DISPOSITION, val);
+                let kind = match disposition.unwrap_or("attachment") { "inline" => "inline", _ => "attachment" };
+                let fname = filename.map(str::to_string).or_else(|| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+                let (mut plain, mut star) = (String::new(), String::new());
+                for c in fname.chars() {
+                    if c.is_ascii_alphanumeric() || " !#$+.^_`|~-".contains(c) { plain.push(c); }
+                    else if !c.is_ascii() { plain.push('?'); }
+                    else { plain.push_str(&format!("%{:02X}", c as u32)); }
+                    let mut buf = [0u8; 4];
+                    for b in c.encode_utf8(&mut buf).bytes() {
+                        if b.is_ascii_alphanumeric() || b"!#$&+.^_`|~-".contains(&b) { star.push(b as char); }
+                        else { star.push_str(&format!("%{:02X}", b)); }
+                    }
                 }
+                let header = if fname.is_empty() { kind.to_string() } else { format!("{kind}; filename=\"{plain}\"; filename*=UTF-8''{star}") };
+                if let Ok(val) = axum::http::HeaderValue::from_str(&header) {
+                    response.headers_mut().insert(axum::http::header::CONTENT_DISPOSITION, val);
+                }
+                response.headers_mut().insert(axum::http::header::HeaderName::from_static("content-transfer-encoding"), axum::http::HeaderValue::from_static("binary"));
             }
             if let Some(cc) = cache_control {
                 if let Ok(val) = axum::http::HeaderValue::from_str(cc) {

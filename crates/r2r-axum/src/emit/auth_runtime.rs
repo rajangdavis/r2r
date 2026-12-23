@@ -31,12 +31,15 @@ pub fn inject_route_auth_guard(ir: &AxumIr, route: &RouteSpec, handler_code: Str
         None => "None".to_string(),
     };
     let action = format!("{} {}", route.method.as_upper(), route.path);
-    let Some(open_paren) = handler_code.find('(') else {
+    let fn_pos = handler_code.find("async fn ").unwrap_or(0);
+    let Some(rel_open) = handler_code[fn_pos..].find('(') else {
         return handler_code;
     };
-    let Some(sig_end) = handler_code.find(") -> axum::response::Response {\n") else {
+    let open_paren = fn_pos + rel_open;
+    let Some(rel_sig_end) = handler_code[open_paren..].find(") -> axum::response::Response {\n") else {
         return handler_code;
     };
+    let sig_end = open_paren + rel_sig_end;
     let existing_args = handler_code[open_paren + 1..sig_end].trim();
     let new_args = if existing_args.is_empty() {
         "__req_headers: axum::http::HeaderMap".to_string()
@@ -63,7 +66,7 @@ pub fn inject_route_auth_guard(ir: &AxumIr, route: &RouteSpec, handler_code: Str
     out
 }
 
-/// Emit `src/auth.rs` implementing unified `trax1` tokens, key epochs, revocation,
+/// Emit `src/auth.rs` implementing unified `sokuryu1` tokens, key epochs, revocation,
 /// token-bucket rate limiting, pre-DB HTTP guards, JSONL audit, and OAuth 2.1 + PKCE.
 pub fn emit_auth_rs(ir: &AxumIr) -> String {
     let Some(ref auth) = ir.auth else {
@@ -168,8 +171,8 @@ fn emit_http_guard(out: &mut String, ir: &AxumIr, auth: &AuthSpec) {
     out.push_str(HTTP_GUARD_RUNTIME);
 }
 
-const CORE_TOKEN_RUNTIME: &str = r#"#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TraxTokenClaims {
+const CORE_TOKEN_RUNTIME: &str = r#"#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SokuryuTokenClaims {
     pub sub: String,
     pub role: String,
     pub scopes: u64,
@@ -178,6 +181,20 @@ pub struct TraxTokenClaims {
     pub jti: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack: Option<String>,
+}
+
+impl std::fmt::Debug for SokuryuTokenClaims {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SokuryuTokenClaims")
+            .field("sub", &self.sub)
+            .field("role", &self.role)
+            .field("scopes", &self.scopes)
+            .field("epoch", &self.epoch)
+            .field("exp", &self.exp)
+            .field("jti", &"[REDACTED]")
+            .field("pack", &self.pack)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,7 +241,7 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-static SECRET_OVERRIDE: OnceLock<RwLock<Option<Vec<u8>>>> = OnceLock::new();
+static SECRET_OVERRIDE: OnceLock<RwLock<Option<zeroize::Zeroizing<Vec<u8>>>>> = OnceLock::new();
 
 /// Install an in-process secret override (for tests or programmatic bootstrap).
 pub fn init_auth_from_bytes(secret: &[u8]) -> Result<(), String> {
@@ -233,12 +250,12 @@ pub fn init_auth_from_bytes(secret: &[u8]) -> Result<(), String> {
     }
     let lock = SECRET_OVERRIDE.get_or_init(|| RwLock::new(None));
     if let Ok(mut g) = lock.write() {
-        *g = Some(secret.to_vec());
+        *g = Some(zeroize::Zeroizing::new(secret.to_vec()));
     }
     Ok(())
 }
 
-fn load_secret() -> Result<Vec<u8>, AuthError> {
+fn load_secret() -> Result<zeroize::Zeroizing<Vec<u8>>, AuthError> {
     if let Some(lock) = SECRET_OVERRIDE.get() {
         if let Ok(g) = lock.read() {
             if let Some(ref bytes) = *g {
@@ -247,7 +264,7 @@ fn load_secret() -> Result<Vec<u8>, AuthError> {
         }
     }
     let raw = std::env::var(SECRET_ENV).map_err(|_| AuthError::MissingSecret)?;
-    let bytes = raw.into_bytes();
+    let bytes = zeroize::Zeroizing::new(raw.into_bytes());
     if bytes.len() < 32 {
         return Err(AuthError::MissingSecret);
     }
@@ -262,25 +279,25 @@ pub fn init_auth() -> Result<(), String> {
 }
 
 fn derive_epoch_key(secret: &[u8], epoch: u32) -> hmac::Key {
-    let salt = Salt::new(HKDF_SHA256, b"trax-auth-v1");
+    let salt = Salt::new(HKDF_SHA256, b"sokuryu-auth-v1");
     let prk = salt.extract(secret);
-    let info = format!("trax:token:epoch:{epoch}");
+    let info = format!("sokuryu:token:epoch:{epoch}");
     let slices = [info.as_bytes()];
     let okm = prk.expand(&slices, HmacKeyLen).expect("hkdf expand");
-    let mut key_bytes = [0u8; 32];
-    okm.fill(&mut key_bytes).expect("hkdf fill");
-    hmac::Key::new(hmac::HMAC_SHA256, &key_bytes)
+    let mut key_bytes = zeroize::Zeroizing::new([0u8; 32]);
+    okm.fill(&mut *key_bytes).expect("hkdf fill");
+    hmac::Key::new(hmac::HMAC_SHA256, &*key_bytes)
 }
 
-/// Mint a signed `trax1.<payload_b64url>.<sig_b64url>` token matching `r2r-rmcp` byte-for-byte.
-pub fn mint_trax_token(claims: &TraxTokenClaims) -> Result<String, &'static str> {
+/// Mint a signed `sokuryu1.<payload_b64url>.<sig_b64url>` token matching `r2r-rmcp` byte-for-byte.
+pub fn mint_sokuryu_token(claims: &SokuryuTokenClaims) -> Result<String, &'static str> {
     if claims.epoch == 0 {
         return Err("invalid key epoch");
     }
     let secret = load_secret().map_err(|_| "auth secret missing or shorter than 32 bytes")?;
     let payload_json = serde_json::to_vec(claims).map_err(|_| "failed to serialize claims")?;
     let payload_b64 = URL_SAFE_NO_PAD.encode(payload_json);
-    let signing_input = format!("trax1.{payload_b64}");
+    let signing_input = format!("sokuryu1.{payload_b64}");
     let key = derive_epoch_key(&secret, claims.epoch);
     let tag = hmac::sign(&key, signing_input.as_bytes());
     let sig_b64 = URL_SAFE_NO_PAD.encode(tag.as_ref());
@@ -344,18 +361,18 @@ pub fn reset_rate_limits() {
     }
 }
 
-/// Verify a `trax1` token: format -> key epoch -> constant-time HMAC -> exp -> JTI -> rate limit.
-pub fn verify_trax_token(token: &str) -> Result<TraxTokenClaims, AuthError> {
+/// Verify a `sokuryu1` token: format -> key epoch -> constant-time HMAC -> exp -> JTI -> rate limit.
+pub fn verify_sokuryu_token(token: &str) -> Result<SokuryuTokenClaims, AuthError> {
     let mut parts = token.split('.');
     let prefix = parts.next().ok_or(AuthError::MalformedToken)?;
     let payload_b64 = parts.next().ok_or(AuthError::MalformedToken)?;
     let sig_b64 = parts.next().ok_or(AuthError::MalformedToken)?;
-    if prefix != "trax1" || payload_b64.is_empty() || sig_b64.is_empty() || parts.next().is_some() {
+    if prefix != "sokuryu1" || payload_b64.is_empty() || sig_b64.is_empty() || parts.next().is_some() {
         return Err(AuthError::MalformedToken);
     }
     let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).map_err(|_| AuthError::MalformedToken)?;
     let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).map_err(|_| AuthError::MalformedToken)?;
-    let claims: TraxTokenClaims = serde_json::from_slice(&payload_bytes).map_err(|_| AuthError::MalformedToken)?;
+    let claims: SokuryuTokenClaims = serde_json::from_slice(&payload_bytes).map_err(|_| AuthError::MalformedToken)?;
     let epoch_ok = claims.epoch == CURRENT_KEY_EPOCH
         || (ACCEPT_PREVIOUS_EPOCH && CURRENT_KEY_EPOCH > 1 && claims.epoch == CURRENT_KEY_EPOCH - 1);
     if !epoch_ok {
@@ -363,7 +380,7 @@ pub fn verify_trax_token(token: &str) -> Result<TraxTokenClaims, AuthError> {
     }
     let secret = load_secret()?;
     let key = derive_epoch_key(&secret, claims.epoch);
-    let signing_input = format!("trax1.{payload_b64}");
+    let signing_input = format!("sokuryu1.{payload_b64}");
     hmac::verify(&key, signing_input.as_bytes(), &sig_bytes).map_err(|_| AuthError::InvalidSignature)?;
     if claims.exp <= unix_now() {
         return Err(AuthError::Expired);
@@ -378,7 +395,7 @@ pub fn verify_trax_token(token: &str) -> Result<TraxTokenClaims, AuthError> {
 }
 
 pub fn format_audit_record(
-    claims: Option<&TraxTokenClaims>,
+    claims: Option<&SokuryuTokenClaims>,
     required_scope: &str,
     required_pack: Option<&str>,
     action: &str,
@@ -402,7 +419,7 @@ pub fn format_audit_record(
 }
 
 pub fn emit_audit_record(
-    claims: Option<&TraxTokenClaims>,
+    claims: Option<&SokuryuTokenClaims>,
     required_scope: &str,
     required_pack: Option<&str>,
     action: &str,
@@ -442,12 +459,12 @@ pub fn authorize_http_request(
     required_scope_names: &'static str,
     required_roles: &'static [&'static str],
     required_pack: Option<&'static str>,
-) -> Result<TraxTokenClaims, axum::response::Response> {
+) -> Result<SokuryuTokenClaims, axum::response::Response> {
     let Some(token) = extract_http_token(headers) else {
         emit_audit_record(None, required_scope_names, required_pack, action, "deny", "missing_token");
         return Err(unauthorized_response());
     };
-    let claims = match verify_trax_token(&token) {
+    let claims = match verify_sokuryu_token(&token) {
         Ok(c) => c,
         Err(AuthError::RateLimited) => {
             emit_audit_record(None, required_scope_names, required_pack, action, "deny", "rate_limited");

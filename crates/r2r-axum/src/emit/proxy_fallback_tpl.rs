@@ -346,6 +346,7 @@ fn forward(
 fn tls_exchange(host: &str, tcp: TcpStream, wire: &[u8]) -> Result<Vec<u8>, Fail> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
     let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

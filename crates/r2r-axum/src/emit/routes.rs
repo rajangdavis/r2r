@@ -1,10 +1,12 @@
+#[path = "params.rs"]
+mod params;
+
 use crate::emit::body::{self, embedded_file_const};
-use crate::ir::{AxumIr, ParamFieldSpec, ParamSource, ParamsSpec};
+use crate::ir::AxumIr;
 use r2r_core::type_defs::{emit_newtype_rust, emit_tagged_enum_rust};
-use r2r_core::types::ScalarType;
 use std::fmt::Write as _;
 
-fn rust_str(s: &str) -> String {
+pub(super) fn rust_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
@@ -49,124 +51,97 @@ fn emit_t7c_auth_guard(ir: &AxumIr, guard: &crate::ir_auth::RouteAuthGuard, acti
     )
 }
 
-fn emit_field_check(out: &mut String, f: &ParamFieldSpec) {
-    if f.is_upload {
-        return;
+fn emit_redirect_handler(idx: usize, r: &crate::ir::RouteSpec, redir: &crate::ir_routing::RedirectRouteSpec) -> String {
+    let hname = r.handler_name(idx);
+    let path_params = extract_route_path_params(&r.path);
+    let mut fmt = String::new();
+    let mut fmt_args = Vec::new();
+    let mut used = std::collections::BTreeSet::new();
+    let mut rest = redir.target.as_str();
+    while let Some(i) = rest.find("%{") {
+        for ch in rest[..i].chars() { match ch { '{' => fmt.push_str("{{"), '}' => fmt.push_str("}}"), c => fmt.push(c) } }
+        if let Some(end) = rest[i + 2..].find('}') {
+            let pname = &rest[i + 2..i + 2 + end];
+            fmt.push_str("{}");
+            fmt_args.push(format!("path_{pname}"));
+            used.insert(pname.to_string());
+            rest = &rest[i + 2 + end + 1..];
+        } else { fmt.push_str("%{"); rest = &rest[i + 2..]; }
     }
-    let name = &f.name;
-    let check_inner = |out: &mut String, binding: &str, indent: &str| {
-        if f.ty == ScalarType::String {
-            if let Some(min_len) = f.min_length {
-                let _ = writeln!(out, "{indent}if {binding}.chars().count() < {min_len} {{");
-                let _ = writeln!(out, "{indent}    errors.push(({}.to_string(), format!(\"{name} must be at least {min_len} characters\")));", rust_str(name));
-                let _ = writeln!(out, "{indent}}}");
-            }
-            if let Some(max_len) = f.max_length {
-                let _ = writeln!(out, "{indent}if {binding}.chars().count() > {max_len} {{");
-                let _ = writeln!(out, "{indent}    errors.push(({}.to_string(), format!(\"{name} must be at most {max_len} characters\")));", rust_str(name));
-                let _ = writeln!(out, "{indent}}}");
-            }
-        }
-        if matches!(f.ty, ScalarType::I32 | ScalarType::I64 | ScalarType::F64) {
-            if let Some(ref min) = f.min {
-                let _ = writeln!(out, "{indent}if *{binding} < {min} {{");
-                let _ = writeln!(out, "{indent}    errors.push(({}.to_string(), \"{name} must be >= {min}\".to_string()));", rust_str(name));
-                let _ = writeln!(out, "{indent}}}");
-            }
-            if let Some(ref max) = f.max {
-                let _ = writeln!(out, "{indent}if *{binding} > {max} {{");
-                let _ = writeln!(out, "{indent}    errors.push(({}.to_string(), \"{name} must be <= {max}\".to_string()));", rust_str(name));
-                let _ = writeln!(out, "{indent}}}");
-            }
-        }
-    };
-
-    if f.min_length.is_none() && f.max_length.is_none() && f.min.is_none() && f.max.is_none() {
-        return;
-    }
-    if f.optional {
-        let _ = writeln!(out, "        if let Some(ref val) = self.{name} {{");
-        check_inner(out, "val", "            ");
-        let _ = writeln!(out, "        }}");
+    for ch in rest.chars() { match ch { '{' => fmt.push_str("{{"), '}' => fmt.push_str("}}"), c => fmt.push(c) } }
+    let sig = if used.is_empty() || path_params.is_empty() { String::new() } else if path_params.len() == 1 {
+        format!("axum::extract::Path(path_{}): axum::extract::Path<String>", path_params[0])
     } else {
-        let _ = writeln!(out, "        let val = &self.{name};");
-        check_inner(out, "val", "        ");
-    }
+        let names: Vec<String> = path_params.iter().map(|p| if used.contains(p) { format!("path_{p}") } else { format!("_path_{p}") }).collect();
+        let tys = vec!["String"; path_params.len()].join(", ");
+        format!("axum::extract::Path(({})): axum::extract::Path<({tys})>", names.join(", "))
+    };
+    let target_expr = if fmt_args.is_empty() { rust_str(&redir.target) } else { format!("format!({}, {})", rust_str(&fmt), fmt_args.join(", ")) };
+    format!("pub async fn {hname}({sig}) -> axum::response::Response {{\n    (axum::http::StatusCode::from_u16({}).unwrap_or(axum::http::StatusCode::MOVED_PERMANENTLY), [(axum::http::header::LOCATION, {target_expr})]).into_response()\n}}\n", redir.status)
 }
 
-fn emit_params_struct(out: &mut String, p: &ParamsSpec) {
-    let has_upload = p.fields.iter().any(|f| f.is_upload);
-    let derive = if has_upload {
-        if p.contains_f64() { "#[derive(Debug, Clone, PartialEq)]" } else { "#[derive(Debug, Clone, PartialEq, Eq)]" }
-    } else if p.contains_f64() {
-        "#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]"
-    } else {
-        "#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]"
-    };
-    let _ = writeln!(out, "{derive}");
-    let _ = writeln!(out, "pub struct {} {{", p.name);
-    for f in &p.fields {
-        if f.optional && !has_upload {
-            let _ = writeln!(out, "    #[serde(default)]");
-        }
-        let _ = writeln!(out, "    pub {}: {},", f.name, f.rust_type());
+fn emit_constraint_guard_fn(idx: usize, r: &crate::ir::RouteSpec, spec: &crate::ir_routing::RouteConstraintSpec, has_fmt_ext: bool) -> String {
+    let mut out = format!("async fn constraint_guard_{idx}(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {{\n");
+    if spec.host.is_some() || spec.subdomain.is_some() {
+        out.push_str("    let __rh = req.headers().get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).or_else(|| req.uri().host()).unwrap_or(\"\");\n");
+        out.push_str("    let __host = if __rh.starts_with('[') { __rh.split_once(']').map(|(h, _)| &__rh[..=h.len()]).unwrap_or(__rh) } else { __rh.split(':').next().unwrap_or(__rh) };\n");
     }
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "impl {} {{", p.name);
-    let _ = writeln!(out, "    pub fn check(&self) -> Vec<(String, String)> {{");
-    let has_checks = p.fields.iter().any(|f| {
-        f.min.is_some() || f.max.is_some() || f.min_length.is_some() || f.max_length.is_some()
-    });
-    let mut_kw = if has_checks { "mut " } else { "" };
-    let _ = writeln!(out, "        let {mut_kw}errors = Vec::new();");
-    for f in &p.fields {
-        emit_field_check(out, f);
-    }
-    let _ = writeln!(out, "        errors");
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
-}
-
-fn emit_split_params_structs(out: &mut String, p: &ParamsSpec) {
-    if !crate::emit::body_sql_web::params_have_split(p) {
-        return;
-    }
-    for source in [ParamSource::Query, ParamSource::Form, ParamSource::Json] {
-        let fields = crate::emit::body_sql_web::split_params_fields(p, source);
-        if fields.is_empty() {
-            continue;
-        }
-        let Some(name) = crate::emit::body_sql_web::split_params_type(&p.name, source) else {
-            continue;
-        };
-        let derive = if p.contains_f64() {
-            "#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]"
+    if let Some(ref hspec) = spec.host {
+        if crate::ir_routing::RouteConstraintSpec::is_regex_spec(hspec) {
+            let pat = &hspec[1..hspec.len() - 1];
+            let _ = writeln!(out, "    static RE_HOST_{idx}: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();");
+            let _ = writeln!(out, "    if !RE_HOST_{idx}.get_or_init(|| regex::Regex::new({}).expect(\"host regex\")).is_match(__host) {{ return axum::http::StatusCode::NOT_FOUND.into_response(); }}", rust_str(pat));
         } else {
-            "#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]"
-        };
-        let _ = writeln!(out, "{derive}");
-        let _ = writeln!(out, "pub struct {name} {{");
-        for f in fields {
-            if f.optional {
-                let _ = writeln!(out, "    #[serde(default)]");
-            }
-            let _ = writeln!(out, "    pub {}: {},", f.name, f.rust_type());
+            let _ = writeln!(out, "    if !__host.eq_ignore_ascii_case({}) {{ return axum::http::StatusCode::NOT_FOUND.into_response(); }}", rust_str(hspec));
         }
-        let _ = writeln!(out, "}}");
-        let _ = writeln!(out);
     }
+    if let Some(ref sspec) = spec.subdomain {
+        out.push_str("    let __sub = if __host.is_empty() || __host.starts_with('[') || __host.split('.').all(|p| p.parse::<u8>().is_ok()) { String::new() } else { let ps: Vec<&str> = __host.split('.').collect(); if ps.len() >= 2 && ps.last().is_some_and(|l| l.eq_ignore_ascii_case(\"localhost\")) { ps[..ps.len() - 1].join(\".\") } else if ps.len() >= 3 { ps[..ps.len() - 2].join(\".\") } else { String::new() } };\n");
+        if crate::ir_routing::RouteConstraintSpec::is_regex_spec(sspec) {
+            let pat = &sspec[1..sspec.len() - 1];
+            let _ = writeln!(out, "    static RE_SUB_{idx}: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();");
+            let _ = writeln!(out, "    if !RE_SUB_{idx}.get_or_init(|| regex::Regex::new({}).expect(\"subdomain regex\")).is_match(&__sub) {{ return axum::http::StatusCode::NOT_FOUND.into_response(); }}", rust_str(pat));
+        } else {
+            let _ = writeln!(out, "    if !__sub.eq_ignore_ascii_case({}) {{ return axum::http::StatusCode::NOT_FOUND.into_response(); }}", rust_str(sspec));
+        }
+    }
+    for (hi, (hn, hv)) in spec.headers.iter().enumerate() {
+        let _ = writeln!(out, "    let Some(__hv_{hi}) = req.headers().get({}).and_then(|v| v.to_str().ok()) else {{ return axum::http::StatusCode::NOT_FOUND.into_response(); }};", rust_str(hn));
+        if crate::ir_routing::RouteConstraintSpec::is_regex_spec(hv) {
+            let pat = &hv[1..hv.len() - 1];
+            let _ = writeln!(out, "    static RE_HDR_{idx}_{hi}: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();");
+            let _ = writeln!(out, "    if !RE_HDR_{idx}_{hi}.get_or_init(|| regex::Regex::new({}).expect(\"header regex\")).is_match(__hv_{hi}) {{ return axum::http::StatusCode::NOT_FOUND.into_response(); }}", rust_str(pat));
+        } else {
+            let _ = writeln!(out, "    if __hv_{hi} != {} {{ return axum::http::StatusCode::NOT_FOUND.into_response(); }}", rust_str(hv));
+        }
+    }
+    if !spec.segments.is_empty() {
+        out.push_str("    let __segs: Vec<&str> = req.uri().path().trim_start_matches('/').split('/').collect();\n");
+        let rsegs: Vec<&str> = r.path.trim_start_matches('/').split('/').collect();
+        for (si, seg) in rsegs.iter().enumerate() {
+            let (pre, pname_opt) = if let Some(p) = seg.strip_prefix(':').or_else(|| seg.strip_prefix('{').and_then(|s| s.strip_suffix('}'))) { ("", Some(p)) } else if let Some((pr, p)) = split_prefix_param(seg) { (pr, Some(p)) } else { ("", None) };
+            let Some(pname) = pname_opt else { continue; };
+            let Some(pat) = spec.segments.get(pname) else { continue; };
+            let _ = writeln!(out, "    let mut __sv_{si} = __segs.get({si}).copied().unwrap_or(\"\");");
+            if !pre.is_empty() { let _ = writeln!(out, "    __sv_{si} = __sv_{si}.strip_prefix({}).unwrap_or(__sv_{si});", rust_str(pre)); }
+            if has_fmt_ext && si + 1 == rsegs.len() {
+                let _ = writeln!(out, "    for __ext in [\".json\", \".html\", \".txt\", \".xml\"] {{ if let Some(s) = __sv_{si}.strip_suffix(__ext) {{ __sv_{si} = s; break; }} }}");
+            }
+            let anchored = format!("\\A(?:{pat})\\z");
+            let _ = writeln!(out, "    static RE_SEG_{idx}_{si}: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();");
+            let _ = writeln!(out, "    if !RE_SEG_{idx}_{si}.get_or_init(|| regex::Regex::new({}).expect(\"segment regex\")).is_match(__sv_{si}) {{ return axum::http::StatusCode::NOT_FOUND.into_response(); }}", rust_str(&anchored));
+        }
+    }
+    out.push_str("    next.run(req).await\n}\n");
+    out
 }
 
 /// Emit `src/routes.rs` with typed params, Lang-2 types, static/file descriptors, and `router()`.
 pub fn emit_routes_rs(ir: &AxumIr) -> String {
+    let mut header = String::new();
+    let _ = writeln!(header, "// Generated by r2r-axum for `{}`.", ir.name);
+    header.push_str("#![allow(dead_code)]\n\n");
     let mut out = String::new();
-    let _ = writeln!(out, "// Generated by r2r-axum for `{}`.", ir.name);
-    out.push_str("#![allow(dead_code)]\n\n");
-    if !ir.routes.is_empty() || !ir.serve_files.is_empty() || !ir.statics.is_empty() || ir.not_found.is_some() || ir.has_channels() || ir.has_inbound_webhooks() {
-        out.push_str("use axum::response::IntoResponse;\n");
-    }
     let has_oauth = ir.auth.as_ref().and_then(|a| a.oauth2.as_ref()).is_some();
     if !ir.routes.is_empty() || !ir.serve_files.is_empty() || !ir.statics.is_empty() || has_oauth || ir.has_channels() || ir.has_inbound_webhooks() {
         out.push_str("use axum::routing;\n");
@@ -186,11 +161,11 @@ pub fn emit_routes_rs(ir: &AxumIr) -> String {
              \x20   }\n\
              \x20   #[inline]\n\
              \x20   fn push_byte(&mut self, byte: u8) {\n\
-             \x20       self.extend_from_slice(&[byte]);\n\
+             \x20       bytes::BufMut::put_u8(self, byte);\n\
              \x20   }\n\
              }\n\n",
         );
-        if ir.has_views() {
+        if ir.has_views() && !ir.cp5c.routing.api_only {
             out.push_str(
                 "impl crate::views::HtmlByteSink for bytes::BytesMut {\n\
                  \x20   #[inline]\n\
@@ -199,18 +174,32 @@ pub fn emit_routes_rs(ir: &AxumIr) -> String {
                  \x20   }\n\
                  \x20   #[inline]\n\
                  \x20   fn push_byte(&mut self, byte: u8) {\n\
-                 \x20       self.extend_from_slice(&[byte]);\n\
+                 \x20       bytes::BufMut::put_u8(self, byte);\n\
                  \x20   }\n\
                  }\n\n\
+                 const DEC_DIGITS_LUT: &[u8; 200] = b\"\
+                 0001020304050607080910111213141516171819\
+                 2021222324252627282930313233343536373839\
+                 4041424344454647484950515253545556575859\
+                 6061626364656667686970717273747576777879\
+                 8081828384858687888990919293949596979899\";\n\
                  #[inline]\n\
                  fn fmt_i64_stack(v: i64, buf: &mut [u8; 24]) -> &str {\n\
                  \x20   let mut n = v.unsigned_abs();\n\
                  \x20   let mut pos = buf.len();\n\
-                 \x20   loop {\n\
+                 \x20   while n >= 100 {\n\
+                 \x20       let d = ((n % 100) * 2) as usize;\n\
+                 \x20       n /= 100;\n\
+                 \x20       pos -= 2;\n\
+                 \x20       buf[pos..pos + 2].copy_from_slice(&DEC_DIGITS_LUT[d..d + 2]);\n\
+                 \x20   }\n\
+                 \x20   if n < 10 {\n\
                  \x20       pos -= 1;\n\
-                 \x20       buf[pos] = b'0' + (n % 10) as u8;\n\
-                 \x20       n /= 10;\n\
-                 \x20       if n == 0 { break; }\n\
+                 \x20       buf[pos] = b'0' + n as u8;\n\
+                 \x20   } else {\n\
+                 \x20       let d = (n * 2) as usize;\n\
+                 \x20       pos -= 2;\n\
+                 \x20       buf[pos..pos + 2].copy_from_slice(&DEC_DIGITS_LUT[d..d + 2]);\n\
                  \x20   }\n\
                  \x20   if v < 0 { pos -= 1; buf[pos] = b'-'; }\n\
                  \x20   std::str::from_utf8(&buf[pos..]).unwrap_or(\"\")\n\
@@ -247,46 +236,20 @@ pub fn emit_routes_rs(ir: &AxumIr) -> String {
         out.push('\n');
     }
     for p in &ir.params {
-        emit_params_struct(&mut out, p);
-        emit_split_params_structs(&mut out, p);
+        params::emit_params_struct(&mut out, p);
+        params::emit_split_params_structs(&mut out, p);
     }
 
-    out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
-    out.push_str("pub struct RouteDescriptor {\n");
-    out.push_str("    pub method: &'static str,\n");
-    out.push_str("    pub path: &'static str,\n");
-    out.push_str("    pub params: Option<&'static str>,\n");
-    out.push_str("    pub description: &'static str,\n");
-    out.push_str("}\n\n");
-    out.push_str("pub const ROUTE_TABLE: &[RouteDescriptor] = &[\n");
+    out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\npub struct RouteDescriptor { pub method: &'static str, pub path: &'static str, pub params: Option<&'static str>, pub description: &'static str }\n\npub const ROUTE_TABLE: &[RouteDescriptor] = &[\n");
     for r in &ir.routes {
-        let params_lit = match &r.params {
-            Some(p) => format!("Some({})", rust_str(p)),
-            None => "None".to_string(),
-        };
-        let desc = r.description.as_deref().unwrap_or("");
-        let _ = writeln!(
-            out,
-            "    RouteDescriptor {{ method: {}, path: {}, params: {params_lit}, description: {} }},",
-            rust_str(r.method.as_upper()),
-            rust_str(&r.path),
-            rust_str(desc),
-        );
+        let params_lit = r.params.as_deref().map(|p| format!("Some({})", rust_str(p))).unwrap_or_else(|| "None".to_string());
+        let _ = writeln!(out, "    RouteDescriptor {{ method: {}, path: {}, params: {params_lit}, description: {} }},", rust_str(r.method.as_upper()), rust_str(&r.path), rust_str(r.description.as_deref().unwrap_or("")));
     }
     out.push_str("];\n\n");
 
     if !ir.statics.is_empty() {
         out.push_str("pub const STATIC_MOUNTS: &[(&str, &str, bool, u64)] = &[\n");
-        for s in &ir.statics {
-            let _ = writeln!(
-                out,
-                "    ({}, {}, {}, {}),",
-                rust_str(&s.mount),
-                rust_str(&s.dir),
-                s.digest,
-                s.max_age.unwrap_or(0),
-            );
-        }
+        for s in &ir.statics { let _ = writeln!(out, "    ({}, {}, {}, {}),", rust_str(&s.mount), rust_str(&s.dir), s.digest, s.max_age.unwrap_or(0)); }
         out.push_str("];\n\n");
     }
 
@@ -309,7 +272,8 @@ pub fn emit_routes_rs(ir: &AxumIr) -> String {
     if !ir.embedded_files.is_empty() {
         for ef in &ir.embedded_files {
             let cname = embedded_file_const(&ef.as_name);
-            let _ = writeln!(out, "#[allow(dead_code)]\npub const {cname}_PATH: &str = {};", rust_str(&ef.path));
+            let resolved_disk = ef.path.as_str();
+            let _ = writeln!(out, "#[allow(dead_code)]\npub const {cname}_PATH: &str = {};", rust_str(resolved_disk));
             if !ef.binary {
                 let body = ef.content.as_deref().unwrap_or("");
                 let _ = writeln!(out, "#[allow(dead_code)]\npub const {cname}: &str = {};", rust_str(body));
@@ -329,9 +293,12 @@ pub fn emit_routes_rs(ir: &AxumIr) -> String {
     }
 
     for (idx, r) in ir.routes.iter().enumerate() {
-        let h = crate::emit::auth_runtime::inject_route_auth_guard(ir, r, body::emit_route_handler(ir, idx, r));
+        let rkey = crate::ir_cp5c::Cp5cConfig::route_key(r.method, &r.path);
+        let raw_h = if let Some(redir) = ir.cp5c.routing.redirects.get(&rkey) { emit_redirect_handler(idx, r, redir) } else { body::emit_route_handler(ir, idx, r) };
+        let h = crate::emit::auth_runtime::inject_route_auth_guard(ir, r, raw_h);
         out.push_str(&h);
         out.push('\n');
+        if let Some(c) = ir.cp5c.routing.route_constraints.get(&rkey) { out.push_str(&emit_constraint_guard_fn(idx, r, c, ir.route_uses_format_ext(r))); out.push('\n'); }
     }
 
     if let Some(ref nf) = ir.not_found {
@@ -342,29 +309,17 @@ pub fn emit_routes_rs(ir: &AxumIr) -> String {
     crate::propshaft::emit_static_handlers(ir, &mut out);
 
     for (idx, sf) in ir.serve_files.iter().enumerate() {
-        let embedded_match = ir
-            .embedded_files
-            .iter()
-            .find(|ef| ef.path == sf.from && !ef.binary && ef.content.is_some());
+        let embedded_match = ir.embedded_files.iter().find(|ef| ef.path == sf.from && !ef.binary && ef.content.is_some());
         let _ = writeln!(out, "pub async fn serve_file_{idx}() -> axum::response::Response {{");
+        let sf_ct = if sf.from.ends_with(".html") { "text/html" } else { "text/plain; charset=utf-8" };
+        let lm_line = format!("    let lm = static_format_http_date(std::fs::metadata({}).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH));", rust_str(&sf.from));
+        let cc = format!("max-age={}, public", sf.max_age.unwrap_or(2_592_000));
+        let hdrs = format!("[(axum::http::header::CONTENT_TYPE, {}), (axum::http::header::CACHE_CONTROL, {}), (axum::http::header::LAST_MODIFIED, lm.as_str())]", rust_str(sf_ct), rust_str(&cc));
         if let Some(ef) = embedded_match {
             let cname = embedded_file_const(&ef.as_name);
-            out.push_str("    (\n");
-            out.push_str("        axum::http::StatusCode::OK,\n");
-            out.push_str("        [(axum::http::header::CONTENT_TYPE, \"text/plain; charset=utf-8\")],\n");
-            let _ = writeln!(out, "        {cname},");
-            out.push_str("    )\n");
-            out.push_str("        .into_response()\n");
+            let _ = writeln!(out, "{lm_line}\n    (axum::http::StatusCode::OK, {hdrs}, {cname}).into_response()");
         } else {
-            let _ = writeln!(out, "    match std::fs::read({}) {{", rust_str(&sf.from));
-            out.push_str("        Ok(bytes) => (\n");
-            out.push_str("            axum::http::StatusCode::OK,\n");
-            out.push_str("            [(axum::http::header::CONTENT_TYPE, \"text/plain; charset=utf-8\")],\n");
-            out.push_str("            bytes,\n");
-            out.push_str("        )\n");
-            out.push_str("            .into_response(),\n");
-            out.push_str("        Err(_) => axum::http::StatusCode::NOT_FOUND.into_response(),\n");
-            out.push_str("    }\n");
+            let _ = writeln!(out, "    match std::fs::read({}) {{\n        Ok(bytes) => {{\n        {lm_line}\n            (axum::http::StatusCode::OK, {hdrs}, bytes).into_response()\n        }}\n        Err(_) => axum::http::StatusCode::NOT_FOUND.into_response(),\n    }}", rust_str(&sf.from));
         }
         out.push_str("}\n\n");
     }
@@ -457,32 +412,16 @@ pub fn emit_routes_rs(ir: &AxumIr) -> String {
     for (idx, r) in ir.routes.iter().enumerate() {
         let hname = r.handler_name(idx);
         let axum_path = axum_route_path(&r.path);
-        let _ = writeln!(
-            out,
-            "        .route({}, routing::{}({hname}))",
-            rust_str(&axum_path),
-            r.method.as_axum_fn(),
-        );
+        let rkey = crate::ir_cp5c::Cp5cConfig::route_key(r.method, &r.path);
+        let mrouter = if ir.cp5c.routing.route_constraints.contains_key(&rkey) {
+            format!("routing::{}({hname}).route_layer(axum::middleware::from_fn(constraint_guard_{idx}))", r.method.as_axum_fn())
+        } else { format!("routing::{}({hname})", r.method.as_axum_fn()) };
+        let _ = writeln!(out, "        .route({}, {mrouter})", rust_str(&axum_path));
         let last_seg = r.path.rsplit('/').next().unwrap_or("");
-        if ir.route_uses_format_ext(r)
-            && r.path != "/"
-            && !last_seg.is_empty()
-            && !last_seg.starts_with(':')
-            && !last_seg.starts_with('*')
-            && !last_seg.starts_with('{')
-            && !last_seg.contains(':')
-            && !last_seg.contains('.')
-        {
-            for ext in [".json", ".html", ".txt"] {
+        if ir.route_uses_format_ext(r) && r.path != "/" && !last_seg.is_empty() && !last_seg.starts_with(':') && !last_seg.starts_with('*') && !last_seg.starts_with('{') && !last_seg.contains(':') && !last_seg.contains('.') {
+            for ext in [".json", ".html", ".txt", ".xml"] {
                 let alias = format!("{axum_path}{ext}");
-                if registered.insert((r.method, alias.clone())) {
-                    let _ = writeln!(
-                        out,
-                        "        .route({}, routing::{}({hname}))",
-                        rust_str(&alias),
-                        r.method.as_axum_fn(),
-                    );
-                }
+                if registered.insert((r.method, alias.clone())) { let _ = writeln!(out, "        .route({}, {mrouter})", rust_str(&alias)); }
             }
         }
     }
@@ -524,7 +463,14 @@ pub fn emit_routes_rs(ir: &AxumIr) -> String {
     } else {
         out.push_str("    ;\n");
     }
+    crate::emit::cp5c_runtime::emit_router_middleware(ir, &mut out);
     out.push_str("    app\n");
     out.push_str("}\n");
-    out
+    if out.contains(".into_response()")
+        || out.replace("axum::response::IntoResponse::", "").contains("IntoResponse::")
+    {
+        header.push_str("use axum::response::IntoResponse;\n");
+    }
+    header.push_str(&out);
+    header
 }

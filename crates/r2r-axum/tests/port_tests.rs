@@ -1,7 +1,7 @@
 use r2r_axum::{compile, emit_files};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-mod common;
+use crate::common;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -373,5 +373,86 @@ fn live_loopback_proxy_forwards_and_refuses_under_dwarnings() {
         "Emitted proxy crate failed RUSTFLAGS=-Dwarnings cargo test --locked:\nSTDOUT:\n{}\nSTDERR:\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn emitted_main_uses_cgroup_aware_tokio_runtime_oracle() {
+    let ir = compile("runtime.rbst", &app_with(HEALTH)).unwrap();
+    let files = emit_files(&ir);
+    let main_rs = &files["src/main.rs"];
+    assert!(
+        main_rs.contains("tokio::runtime::Builder::new_multi_thread()"),
+        "expected Builder::new_multi_thread() in src/main.rs:\n{main_rs}"
+    );
+    assert!(
+        !main_rs.contains("#[tokio::main]"),
+        "must not emit #[tokio::main] in src/main.rs:\n{main_rs}"
+    );
+    assert!(
+        main_rs.contains("pub async fn run() -> std::process::ExitCode"),
+        "expected composed pub async fn run() in src/main.rs:\n{main_rs}"
+    );
+    let start = main_rs
+        .find("#[allow(dead_code)]\nfn parse_cgroup_v2_cpu_max")
+        .expect("missing emitted parse_cgroup_v2_cpu_max");
+    let end = main_rs
+        .find("async fn run_inner() -> Result<(), Box<dyn std::error::Error>> {")
+        .expect("missing async fn run_inner");
+    let helpers_slice = &main_rs[start..end];
+    let harness = format!(
+        "{helpers_slice}\n\
+fn main() {{\n\
+    assert_eq!(parse_cgroup_v2_cpu_max(\"max 100000\"), None);\n\
+    assert_eq!(parse_cgroup_v2_cpu_max(\"50000 100000\"), Some(1));\n\
+    assert_eq!(parse_cgroup_v2_cpu_max(\"100000 100000\"), Some(1));\n\
+    assert_eq!(parse_cgroup_v2_cpu_max(\"150000 100000\"), Some(2));\n\
+    assert_eq!(parse_cgroup_v2_cpu_max(\"200000 100000\"), Some(2));\n\
+    assert_eq!(parse_cgroup_v2_cpu_max(\"0 100000\"), None);\n\
+    assert_eq!(parse_cgroup_v2_cpu_max(\"100000 0\"), None);\n\
+    assert_eq!(parse_cgroup_v2_cpu_max(\"bad\"), None);\n\
+    assert_eq!(parse_cgroup_v1_quota(\"-1\", \"100000\"), None);\n\
+    assert_eq!(parse_cgroup_v1_quota(\"50000\", \"100000\"), Some(1));\n\
+    assert_eq!(parse_cgroup_v1_quota(\"250000\", \"100000\"), Some(3));\n\
+    assert_eq!(parse_cgroup_v1_quota(\"100000\", \"0\"), None);\n\
+    assert_eq!(resolve_tokio_worker_threads_from(Some(\"4\"), Some(1), 2), 4);\n\
+    assert_eq!(resolve_tokio_worker_threads_from(Some(\"0\"), Some(2), 8), 2);\n\
+    assert_eq!(resolve_tokio_worker_threads_from(Some(\"abc\"), Some(2), 8), 2);\n\
+    assert_eq!(resolve_tokio_worker_threads_from(None, Some(16), 4), 4);\n\
+    assert_eq!(resolve_tokio_worker_threads_from(None, None, 6), 6);\n\
+    assert_eq!(resolve_tokio_worker_threads_from(None, Some(4), 0), 1);\n\
+    assert_eq!(resolve_tokio_worker_threads_from(None, None, 0), 1);\n\
+    assert!(resolve_tokio_worker_threads() >= 1);\n\
+}}\n"
+    );
+    let dir = make_temp_dir("tokio_oracle");
+    let src_path = dir.join("oracle.rs");
+    let bin_path = dir.join("oracle_bin");
+    std::fs::write(&src_path, harness).unwrap();
+    let compile_out = std::process::Command::new("rustc")
+        .arg("-D")
+        .arg("warnings")
+        .arg("--edition")
+        .arg("2021")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("rustc should execute");
+    assert!(
+        compile_out.status.success(),
+        "rustc -Dwarnings failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        String::from_utf8_lossy(&compile_out.stdout),
+        String::from_utf8_lossy(&compile_out.stderr),
+    );
+    let run_out = std::process::Command::new(&bin_path)
+        .output()
+        .expect("oracle binary should execute");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        run_out.status.success(),
+        "oracle binary failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr),
     );
 }

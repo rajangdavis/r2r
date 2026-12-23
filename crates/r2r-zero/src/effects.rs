@@ -1,8 +1,8 @@
-//! Compact 11-bit static effect lattice and zero-allocation fixed-point
+//! Compact 13-bit static effect lattice and zero-allocation fixed-point
 //! call-graph effect propagation.
 
 /// Number of non-pure effect bits represented in [`EffectMask`].
-pub const EFFECT_COUNT: usize = 11;
+pub const EFFECT_COUNT: usize = 13;
 
 /// Compact bitmask of static entrypoint effects.
 ///
@@ -23,6 +23,8 @@ impl EffectMask {
     pub const ELICIT: Self = Self(1 << 8);
     pub const CRYPTO: Self = Self(1 << 9);
     pub const PROC: Self = Self(1 << 10);
+    pub const SECRET: Self = Self(1 << 11);
+    pub const CONSTANT_TIME: Self = Self(1 << 12);
     pub const ALL_VALID: Self = Self((1 << EFFECT_COUNT) - 1);
 
     const SIDE_EFFECT_BITS: u16 = Self::IO.0
@@ -43,7 +45,7 @@ impl EffectMask {
         Self(bits & Self::ALL_VALID.0)
     }
 
-    /// Returns the raw underlying 11-bit mask value.
+    /// Returns the raw underlying 13-bit mask value.
     pub const fn bits(self) -> u16 {
         self.0
     }

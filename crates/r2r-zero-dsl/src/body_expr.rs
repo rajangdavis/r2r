@@ -3,9 +3,10 @@ use crate::body::{
 };
 use crate::body_ext::{format_cast_code, BITFLAGS_BINARY_METHODS, CAST_METHODS};
 use crate::ir::{to_pascal_case, ZeroType};
+use crate::secret_check::{check_secret_binary_op, check_secret_cond, check_secret_method, secret_leak_err, type_bytes_info, BodyEnv};
 use r2r_core::prism_util::as_bool;
+use r2r_core::r2r_zero::EffectMask;
 use r2r_core::CompileError;
-use std::collections::BTreeMap;
 
 const BINARY_ARITH_INT_METHODS: &[&str] = &[
     "saturating_add",
@@ -40,19 +41,21 @@ pub(crate) struct ExprOut {
     pub(crate) state_ty: Option<String>,
     pub(crate) is_option: bool,
     pub(crate) atomic: bool,
+    pub(crate) is_secret: bool,
+    pub(crate) bytes_len: Option<usize>,
 }
 
 impl ExprOut {
     pub(crate) fn plain(code: String, atomic: bool) -> Self {
-        Self { code, state_ty: None, is_option: false, atomic }
+        Self { code, state_ty: None, is_option: false, atomic, is_secret: false, bytes_len: None }
     }
 
     pub(crate) fn state(code: String, state_name: String, atomic: bool) -> Self {
-        Self { code, state_ty: Some(state_name), is_option: false, atomic }
+        Self { code, state_ty: Some(state_name), is_option: false, atomic, is_secret: false, bytes_len: None }
     }
 
-    pub(crate) fn option(code: String) -> Self {
-        Self { code, state_ty: None, is_option: true, atomic: true }
+    pub(crate) fn secret(code: String, bytes_len: Option<usize>) -> Self {
+        Self { code, state_ty: None, is_option: false, atomic: true, is_secret: true, bytes_len }
     }
 
     pub(crate) fn wrap(&self) -> String {
@@ -64,7 +67,7 @@ impl<'a> Lowerer<'a> {
     pub(crate) fn lower_expr(
         &mut self,
         node: &ruby_prism::Node<'_>,
-        env: &BTreeMap<String, Option<String>>,
+        env: &BodyEnv,
     ) -> Result<ExprOut, CompileError> {
         if let Some(n) = parse_i128_node(node) {
             let code = if n < 0 { format!("({n})") } else { n.to_string() };
@@ -117,11 +120,13 @@ impl<'a> Lowerer<'a> {
                 ));
             }
             let mut lowered = Vec::with_capacity(elems.len());
+            let mut any_secret = false;
             for e in &elems {
                 let out = self.lower_expr(e, env)?;
+                any_secret |= out.is_secret;
                 lowered.push(strip_outer_parens(&out.code).to_string());
             }
-            return Ok(ExprOut::plain(format!("[{}]", lowered.join(", ")), true));
+            return Ok(ExprOut { code: format!("[{}]", lowered.join(", ")), state_ty: None, is_option: false, atomic: true, is_secret: any_secret, bytes_len: Some(elems.len()) });
         }
         if node.as_string_node().is_some() || node.as_interpolated_string_node().is_some() {
             return Err(self.err(&node.location(), "string literals are forbidden in Zero-Core bodies"));
@@ -132,8 +137,9 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(cr) = node.as_constant_read_node() {
             let name = String::from_utf8_lossy(cr.name().as_slice()).into_owned();
-            if self.ctx.ir.consts.iter().any(|c| c.name == name) {
-                return Ok(ExprOut::plain(name, true));
+            if let Some(c) = self.ctx.ir.consts.iter().find(|c| c.name == name) {
+                let (is_secret, bytes_len) = type_bytes_info(&c.ty);
+                return Ok(ExprOut { code: name, state_ty: None, is_option: false, atomic: true, is_secret, bytes_len });
             }
             return Err(self.err(&cr.location(), format!("unknown constant `{name}`")));
         }
@@ -154,16 +160,22 @@ impl<'a> Lowerer<'a> {
                 state_ty: inner.state_ty,
                 is_option: inner.is_option,
                 atomic: true,
+                is_secret: inner.is_secret,
+                bytes_len: inner.bytes_len,
             });
         }
         if let Some(and_node) = node.as_and_node() {
             let l = self.lower_expr(&and_node.left(), env)?;
+            check_secret_cond(self.ctx, &and_node.left().location(), l.is_secret, "&&")?;
             let r = self.lower_expr(&and_node.right(), env)?;
+            check_secret_cond(self.ctx, &and_node.right().location(), r.is_secret, "&&")?;
             return Ok(ExprOut::plain(format!("({} && {})", l.wrap(), r.wrap()), true));
         }
         if let Some(or_node) = node.as_or_node() {
             let l = self.lower_expr(&or_node.left(), env)?;
+            check_secret_cond(self.ctx, &or_node.left().location(), l.is_secret, "||")?;
             let r = self.lower_expr(&or_node.right(), env)?;
+            check_secret_cond(self.ctx, &or_node.right().location(), r.is_secret, "||")?;
             return Ok(ExprOut::plain(format!("({} || {})", l.wrap(), r.wrap()), true));
         }
         if let Some(if_node) = node.as_if_node() {
@@ -185,19 +197,21 @@ impl<'a> Lowerer<'a> {
         &self,
         loc: &ruby_prism::Location<'_>,
         name: &str,
-        env: &BTreeMap<String, Option<String>>,
+        env: &BodyEnv,
     ) -> Result<ExprOut, CompileError> {
         if let Some((ref self_name, ref state_name, _)) = self.ctx.state_self {
             if name == self_name {
                 return Ok(ExprOut::state("self".to_string(), state_name.clone(), true));
             }
         }
-        if let Some(state_opt) = env.get(name) {
+        if let Some(info) = env.get(name) {
             return Ok(ExprOut {
                 code: name.to_string(),
-                state_ty: state_opt.clone(),
+                state_ty: info.state_ty.clone(),
                 is_option: false,
                 atomic: true,
+                is_secret: info.is_secret,
+                bytes_len: info.bytes_len,
             });
         }
         Err(self.err(loc, format!("unknown variable `{name}`")))
@@ -245,43 +259,45 @@ impl<'a> Lowerer<'a> {
     fn lower_if_expr(
         &mut self,
         node: &ruby_prism::IfNode<'_>,
-        env: &BTreeMap<String, Option<String>>,
+        env: &BodyEnv,
     ) -> Result<ExprOut, CompileError> {
         let pred = self.lower_expr(&node.predicate(), env)?;
+        check_secret_cond(self.ctx, &node.predicate().location(), pred.is_secret, "if")?;
         let Some(then_stmts) = node.statements() else {
             return Err(self.err(&node.location(), "empty `if` branch"));
         };
         let saved_locals = self.declared_locals.clone();
         let mut then_env = env.clone();
-        let then_code = self.lower_stmts_value(&then_stmts, &mut then_env)?;
+        let (then_code, then_sec, then_len) = self.lower_stmts_value_meta(&then_stmts, &mut then_env)?;
         self.declared_locals = saved_locals.clone();
         let Some(sub) = node.subsequent() else {
             return Err(self.err(&node.location(), "`if` expression requires an `else` branch"));
         };
-        let else_part = if let Some(elsif) = sub.as_if_node() {
-            let code = self.lower_if_expr(&elsif, env)?.code;
+        let (else_part, else_sec, else_len) = if let Some(elsif) = sub.as_if_node() {
+            let out = self.lower_if_expr(&elsif, env)?;
             self.declared_locals = saved_locals;
-            code
+            (out.code, out.is_secret, out.bytes_len)
         } else if let Some(else_node) = sub.as_else_node() {
             let Some(else_stmts) = else_node.statements() else {
                 return Err(self.err(&else_node.location(), "empty `else` branch"));
             };
             let mut else_env = env.clone();
-            let else_code = self.lower_stmts_value(&else_stmts, &mut else_env)?;
+            let (else_code, es, el) = self.lower_stmts_value_meta(&else_stmts, &mut else_env)?;
             self.declared_locals = saved_locals;
-            format!("{{ {else_code} }}")
+            (format!("{{ {else_code} }}"), es, el)
         } else {
             return Err(self.err(&sub.location(), "unsupported `if` subsequent branch"));
         };
-        Ok(ExprOut::plain(format!("if {} {{ {then_code} }} else {else_part}", strip_outer_parens(&pred.code)), false))
+        Ok(ExprOut { code: format!("if {} {{ {then_code} }} else {else_part}", strip_outer_parens(&pred.code)), state_ty: None, is_option: false, atomic: false, is_secret: then_sec || else_sec, bytes_len: then_len.or(else_len) })
     }
 
     fn lower_unless_expr(
         &mut self,
         node: &ruby_prism::UnlessNode<'_>,
-        env: &BTreeMap<String, Option<String>>,
+        env: &BodyEnv,
     ) -> Result<ExprOut, CompileError> {
         let pred = self.lower_expr(&node.predicate(), env)?;
+        check_secret_cond(self.ctx, &node.predicate().location(), pred.is_secret, "unless")?;
         let Some(then_stmts) = node.statements() else {
             return Err(self.err(&node.location(), "empty `unless` branch"));
         };
@@ -293,18 +309,18 @@ impl<'a> Lowerer<'a> {
         };
         let saved_locals = self.declared_locals.clone();
         let mut t_env = env.clone();
-        let then_code = self.lower_stmts_value(&then_stmts, &mut t_env)?;
+        let (then_code, then_sec, then_len) = self.lower_stmts_value_meta(&then_stmts, &mut t_env)?;
         self.declared_locals = saved_locals.clone();
         let mut e_env = env.clone();
-        let else_code = self.lower_stmts_value(&else_stmts, &mut e_env)?;
+        let (else_code, else_sec, else_len) = self.lower_stmts_value_meta(&else_stmts, &mut e_env)?;
         self.declared_locals = saved_locals;
-        Ok(ExprOut::plain(format!("if !({}) {{ {then_code} }} else {{ {else_code} }}", strip_outer_parens(&pred.code)), false))
+        Ok(ExprOut { code: format!("if !({}) {{ {then_code} }} else {{ {else_code} }}", strip_outer_parens(&pred.code)), state_ty: None, is_option: false, atomic: false, is_secret: then_sec || else_sec, bytes_len: then_len.or(else_len) })
     }
 
     fn lower_call(
         &mut self,
         call: &ruby_prism::CallNode<'_>,
-        env: &BTreeMap<String, Option<String>>,
+        env: &BodyEnv,
     ) -> Result<ExprOut, CompileError> {
         let name = String::from_utf8_lossy(call.name().as_slice()).into_owned();
         if call.block().is_some() {
@@ -328,6 +344,9 @@ impl<'a> Lowerer<'a> {
             if cname == "Crypto" {
                 return self.lower_crypto_call(call, &name, &args, env);
             }
+            if cname == "SecretBytes" {
+                return self.lower_secret_bytes_call(call, &name, &args, env);
+            }
             if name == "from_bits" && args.len() == 1 && self.ctx.ir.bitflags.iter().any(|b| b.name == cname) {
                 let bits = self.lower_expr(&args[0], env)?;
                 return Ok(ExprOut::plain(format!("{cname}::from_bits({})", strip_outer_parens(&bits.code)), true));
@@ -341,10 +360,19 @@ impl<'a> Lowerer<'a> {
 
         if args.is_empty() {
             match name.as_str() {
-                "!" | "~" => return Ok(ExprOut::plain(format!("(!{})", recv.wrap()), true)),
-                "-@" => return Ok(ExprOut::plain(format!("(-{})", recv.wrap()), true)),
+                "!" | "~" => {
+                    check_secret_cond(self.ctx, &call.location(), recv.is_secret, &name)?;
+                    return Ok(ExprOut::plain(format!("(!{})", recv.wrap()), true));
+                }
+                "-@" => return Ok(ExprOut { code: format!("(-{})", recv.wrap()), state_ty: None, is_option: false, atomic: true, is_secret: recv.is_secret, bytes_len: None }),
                 "+@" => return Ok(recv),
+                "to_s" | "inspect" if recv.is_secret => {
+                    check_secret_method(self.ctx, &call.location(), &name, true)?;
+                }
                 "len" => return Ok(ExprOut::plain(format!("{}.len()", recv.wrap()), true)),
+                "is_empty" | "empty?" if recv.is_secret => {
+                    return Ok(ExprOut::plain(format!("{}.is_empty()", recv.wrap()), true));
+                }
                 "bits" => return Ok(ExprOut::plain(format!("{}.bits()", recv.wrap()), true)),
                 _ => {}
             }
@@ -359,7 +387,7 @@ impl<'a> Lowerer<'a> {
                         format!("floating-point cast `.{name}` requires `set :float, :allow`"),
                     ));
                 }
-                return Ok(ExprOut::plain(format_cast_code(&recv, target), false));
+                return Ok(ExprOut { code: format_cast_code(&recv, target), state_ty: None, is_option: false, atomic: false, is_secret: recv.is_secret, bytes_len: None });
             }
             if matches!(name.as_str(), "sin" | "cos" | "sqrt") {
                 if !self.ctx.ir.allow_float {
@@ -385,10 +413,21 @@ impl<'a> Lowerer<'a> {
         }
         if name == "[]" && args.len() == 1 {
             let idx = self.lower_expr(&args[0], env)?;
-            return Ok(ExprOut::plain(
-                format!("{}[{}]", recv.wrap(), format_cast_code(&idx, "usize")),
-                true,
-            ));
+            if idx.is_secret {
+                return Err(secret_leak_err(
+                    self.ctx,
+                    &args[0].location(),
+                    "cannot index array or slice with a secret value",
+                ));
+            }
+            return Ok(ExprOut {
+                code: format!("{}[{}]", recv.wrap(), format_cast_code(&idx, "usize")),
+                state_ty: None,
+                is_option: false,
+                atomic: true,
+                is_secret: recv.is_secret,
+                bytes_len: None,
+            });
         }
         if name == "atan2" && args.len() == 1 {
             if !self.ctx.ir.allow_float {
@@ -414,18 +453,26 @@ impl<'a> Lowerer<'a> {
         }
         if args.len() == 1 && BINARY_OPS.contains(&name.as_str()) {
             let rhs = self.lower_expr(&args[0], env)?;
-            return Ok(ExprOut::plain(format!("({} {name} {})", recv.wrap(), rhs.wrap()), true));
+            check_secret_binary_op(self.ctx, &call.location(), &name, recv.is_secret, rhs.is_secret)?;
+            return Ok(ExprOut {
+                code: format!("({} {name} {})", recv.wrap(), rhs.wrap()),
+                state_ty: None,
+                is_option: false,
+                atomic: true,
+                is_secret: recv.is_secret || rhs.is_secret,
+                bytes_len: None,
+            });
         }
         if let Some(ref state_name) = recv.state_ty {
             return self.lower_state_member(call, &recv, state_name, &name, &args, env);
         }
         if recv.is_option && name == "unwrap_or" && args.len() == 1 {
             let fallback = self.lower_expr(&args[0], env)?;
-            return Ok(ExprOut::plain(format!("{}.unwrap_or({})", recv.wrap(), fallback.code), true));
+            return Ok(ExprOut { code: format!("{}.unwrap_or({})", recv.wrap(), fallback.code), state_ty: None, is_option: false, atomic: true, is_secret: recv.is_secret || fallback.is_secret, bytes_len: None });
         }
         if args.len() == 1 && BINARY_ARITH_INT_METHODS.contains(&name.as_str()) {
             let rhs = self.lower_expr(&args[0], env)?;
-            return Ok(ExprOut::plain(format!("{}.{name}({})", recv.wrap(), rhs.code), true));
+            return Ok(ExprOut { code: format!("{}.{name}({})", recv.wrap(), rhs.code), state_ty: None, is_option: false, atomic: true, is_secret: recv.is_secret || rhs.is_secret, bytes_len: None });
         }
         if args.len() == 1 && BITFLAGS_BINARY_METHODS.contains(&name.as_str()) {
             let rhs = self.lower_expr(&args[0], env)?;
@@ -433,10 +480,10 @@ impl<'a> Lowerer<'a> {
         }
         if args.len() == 1 && CHECKED_INT_METHODS.contains(&name.as_str()) {
             let rhs = self.lower_expr(&args[0], env)?;
-            return Ok(ExprOut::option(format!("{}.{name}({})", recv.wrap(), rhs.code)));
+            return Ok(ExprOut { code: format!("{}.{name}({})", recv.wrap(), rhs.code), state_ty: None, is_option: true, atomic: true, is_secret: recv.is_secret || rhs.is_secret, bytes_len: None });
         }
         if args.is_empty() && UNARY_INT_METHODS.contains(&name.as_str()) {
-            return Ok(ExprOut::plain(format!("{}.{name}()", recv.wrap()), true));
+            return Ok(ExprOut { code: format!("{}.{name}()", recv.wrap()), state_ty: None, is_option: false, atomic: true, is_secret: recv.is_secret, bytes_len: None });
         }
         Err(self.err(&call.location(), format!("unsupported method call `{name}` in Zero-Core body")))
     }
@@ -446,7 +493,7 @@ impl<'a> Lowerer<'a> {
         call: &ruby_prism::CallNode<'_>,
         name: &str,
         args: &[ruby_prism::Node<'_>],
-        env: &BTreeMap<String, Option<String>>,
+        env: &BodyEnv,
     ) -> Result<ExprOut, CompileError> {
         if args.is_empty() && env.contains_key(name) {
             return self.resolve_var(&call.location(), name, env);
@@ -462,15 +509,19 @@ impl<'a> Lowerer<'a> {
             for a in args {
                 lowered.push(self.lower_expr(a, env)?.code);
             }
+            self.callees.push(name.to_string());
             let state_ty = match &func.returns {
                 Some(ZeroType::Named(n)) if self.ctx.ir.states.iter().any(|s| s.name == *n) => Some(n.clone()),
                 _ => None,
             };
+            let (is_secret, bytes_len) = func.returns.as_ref().map(type_bytes_info).unwrap_or((false, None));
             return Ok(ExprOut {
                 code: format!("{name}({})", lowered.join(", ")),
                 state_ty,
                 is_option: false,
                 atomic: true,
+                is_secret,
+                bytes_len,
             });
         }
         Err(self.err(&call.location(), format!("unknown variable or function `{name}` in Zero-Core body")))
@@ -483,7 +534,7 @@ impl<'a> Lowerer<'a> {
         state_name: &str,
         name: &str,
         args: &[ruby_prism::Node<'_>],
-        env: &BTreeMap<String, Option<String>>,
+        env: &BodyEnv,
     ) -> Result<ExprOut, CompileError> {
         if args.is_empty() {
             if let Some(st) = self.ctx.ir.states.iter().find(|s| s.name == state_name) {
@@ -492,11 +543,19 @@ impl<'a> Lowerer<'a> {
                         ZeroType::Named(n) if self.ctx.ir.states.iter().any(|s| s.name == *n) => Some(n.clone()),
                         _ => None,
                     };
+                    let (is_secret, bytes_len) = type_bytes_info(&f.ty);
+                    if is_secret {
+                        self.uses_secret = true;
+                        self.uses_crypto = true;
+                        self.effect_mask |= EffectMask::SECRET.bits();
+                    }
                     return Ok(ExprOut {
                         code: format!("{}.{name}", recv.code),
                         state_ty: f_state,
                         is_option: false,
                         atomic: true,
+                        is_secret,
+                        bytes_len,
                     });
                 }
             }
@@ -515,15 +574,19 @@ impl<'a> Lowerer<'a> {
             for a in args {
                 lowered.push(self.lower_expr(a, env)?.code);
             }
+            self.callees.push(format!("{state_name}::{name}"));
             let ret_state = match &step.returns {
                 Some(ZeroType::Named(n)) if self.ctx.ir.states.iter().any(|s| s.name == *n) => Some(n.clone()),
                 _ => None,
             };
+            let (is_secret, bytes_len) = step.returns.as_ref().map(type_bytes_info).unwrap_or((false, None));
             return Ok(ExprOut {
                 code: format!("{}.{name}({})", recv.code, lowered.join(", ")),
                 state_ty: ret_state,
                 is_option: false,
                 atomic: true,
+                is_secret,
+                bytes_len,
             });
         }
         Err(self.err(&call.location(), format!("unknown field or step `{name}` on state `{state_name}`")))

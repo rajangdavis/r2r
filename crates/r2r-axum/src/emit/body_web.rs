@@ -1,3 +1,8 @@
+#[path = "body_format.rs"]
+pub(crate) mod body_format;
+#[path = "body_fresh.rs"]
+pub(crate) mod body_fresh;
+
 use crate::emit::body::{embedded_file_const, parse_status_code, rust_str, safe_local_ident, split_call_args};
 use crate::emit::body_http;
 use crate::emit::body_web_rails;
@@ -8,11 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WType { Str, OptStr, Upload, TraxUpload, Int, OptInt, Bool, Map }
+pub(crate) enum WType { Str, OptStr, SecretStr, SecretBytes, Upload, SokuryuUpload, Int, OptInt, Bool, Map }
 
 #[derive(Default)]
 pub(crate) struct WebFlags {
-    pub(crate) headers: bool, pub(crate) uri: bool, pub(crate) csrf: bool, pub(crate) bag: bool,
+    pub(crate) headers: bool, pub(crate) method: bool, pub(crate) uri: bool, pub(crate) csrf: bool, pub(crate) bag: bool, pub(crate) in_chain: bool,
     pub(crate) session: bool, pub(crate) mut_session: bool, pub(crate) flash: bool, pub(crate) format: bool,
     pub(crate) multipart: bool, pub(crate) form: bool, pub(crate) raw_body: bool, pub(crate) locale: bool,
 }
@@ -23,15 +28,15 @@ pub(crate) struct WebCtx<'a> {
     path_params: Vec<String>,
     used_path_params: BTreeSet<String>,
     pub(crate) f: WebFlags,
-    vars: BTreeMap<String, WType>,
+    pub(crate) vars: BTreeMap<String, WType>,
 }
 
 /// Returns `true` when this route should be lowered through the full-stack web lowerer.
 pub fn should_use_web_lowerer(ir: &AxumIr, route: &RouteSpec) -> bool {
     let b = &route.body_source;
     if b.trim().is_empty() { return false; }
-    if crate::ir::body_uses_web_runtime(b) || b.contains("head(") || b.contains("head :") || b.contains("return ") || b.contains("unless ") || b.contains("if ") || b.contains("render json:") || b.contains("legacy_session") || b.contains("current_principal") || b.contains("credentials.") || b.contains("password_hash") || b.contains("password_verify")
-        || b.contains("send_file(") || b.contains("send_data(") || b.contains("render_to_string(") || b.contains("turbo_stream") || b.contains("turbo_frame_request?") || b.contains("crc32(") || b.contains("qr_code_svg(") || b.contains("urlsafe_decode64(") || b.contains("request_ip") || b.contains("user_agent") || b.contains("request_base_url") || b.contains("headers:") || b.contains("partial:") || b.contains(".replace(") || b.contains(".gsub(") || b.contains("action_text_html(") || b.contains("plain_text(") || b.contains("sanitize_html(") || body_web_rails::body_uses_rails_or_cable(b) {
+    if ir.cp5c.route_filters.contains_key(&crate::ir_cp5c::Cp5cConfig::route_key(route.method, &route.path)) || crate::ir::body_uses_web_runtime(b) || b.contains("head(") || b.contains("head :") || b.contains("return ") || b.contains("unless ") || b.contains("if ") || b.contains("render json:") || b.contains("render xml:") || b.contains("render(xml:") || b.contains("fresh_when") || b.contains("stale?") || b.contains("set_header(") || b.contains("set_header ") || b.contains("response_header(") || b.contains("response_header ") || b.contains("legacy_session") || b.contains("current_principal") || b.contains("credentials.") || b.contains("password_hash") || b.contains("password_verify")
+        || b.contains("send_file(") || b.contains("send_data(") || b.contains("render_to_string(") || b.contains("turbo_stream") || b.contains("turbo_frame_request?") || b.contains("crc32(") || b.contains("qr_code_svg(") || b.contains("urlsafe_decode64(") || b.contains("request_ip") || b.contains("user_agent") || b.contains("request_base_url") || b.contains("browser_name") || b.contains("browser_os") || b.contains("browser_modern?") || b.contains("browser_ios?") || b.contains("browser_android?") || b.contains("headers:") || b.contains("partial:") || b.contains(".replace(") || b.contains(".gsub(") || b.contains("action_text_html(") || b.contains("plain_text(") || b.contains("sanitize_html(") || body_web_rails::body_uses_rails_or_cable(b) || crate::emit::secret_rt::body_uses_secret_api(ir, b) {
         return true;
     }
     let renders_view = route.renders_view.is_some() || b.contains("render :") || b.contains("render(:");
@@ -55,7 +60,12 @@ pub fn try_emit_handler(ir: &AxumIr, hname: &str, route: &RouteSpec) -> Option<S
         ir, route, path_params: crate::emit::routes::extract_route_path_params(&route.path), used_path_params: BTreeSet::new(),
         f: WebFlags::default(), vars: BTreeMap::new(),
     };
-    let body_code = lower_block(&mut ctx, &stmts, 4, true)?;
+    let chain = ir.cp5c.route_filters.get(&crate::ir_cp5c::Cp5cConfig::route_key(route.method, &route.path));
+    let body_code = if let Some(ch) = chain {
+        body_format::lower_web_filter_chain(&mut ctx, ch)?
+    } else {
+        lower_block(&mut ctx, &stmts, 4, true)?
+    };
 
     let mut sig_args = Vec::new();
     if !ctx.path_params.is_empty() && !ctx.used_path_params.is_empty() {
@@ -67,6 +77,7 @@ pub fn try_emit_handler(ir: &AxumIr, hname: &str, route: &RouteSpec) -> Option<S
             sig_args.push(format!("axum::extract::Path(({})): axum::extract::Path<({tys})>", names.join(", ")));
         }
     }
+    if ctx.f.method { sig_args.push("method: axum::http::Method".to_string()); }
     if ctx.f.uri { sig_args.push("uri: axum::http::Uri".to_string()); }
     if ctx.f.headers { sig_args.push("headers: axum::http::HeaderMap".to_string()); }
     if ctx.f.csrf { sig_args.push("csrf_ext: Option<axum::Extension<crate::layers::CsrfToken>>".to_string()); }
@@ -108,8 +119,8 @@ pub fn try_emit_handler(ir: &AxumIr, hname: &str, route: &RouteSpec) -> Option<S
     Some(out)
 }
 
-fn finish_expr(ctx: &WebCtx<'_>, resp_expr: &str) -> String {
-    if !ctx.f.bag { return resp_expr.to_string(); }
+pub(crate) fn finish_expr(ctx: &WebCtx<'_>, resp_expr: &str) -> String {
+    if !ctx.f.bag || ctx.f.in_chain { return resp_expr.to_string(); }
     let mut s = format!("{{ let __res = {resp_expr}; ");
     if ctx.f.mut_session { s.push_str("__session.commit(&mut __web_bag); "); }
     if ctx.f.flash { s.push_str("__flash.commit(&mut __web_bag); "); }
@@ -117,7 +128,7 @@ fn finish_expr(ctx: &WebCtx<'_>, resp_expr: &str) -> String {
     s
 }
 
-fn lower_block(ctx: &mut WebCtx<'_>, stmts: &[ruby_prism::Node<'_>], indent: usize, tail_resp: bool) -> Option<String> {
+pub(crate) fn lower_block(ctx: &mut WebCtx<'_>, stmts: &[ruby_prism::Node<'_>], indent: usize, tail_resp: bool) -> Option<String> {
     let mut out = String::new();
     for (i, stmt) in stmts.iter().enumerate() {
         let piece = if i + 1 == stmts.len() && tail_resp { lower_tail_stmt(ctx, stmt, indent)? } else { lower_stmt(ctx, stmt, indent)? };
@@ -138,7 +149,7 @@ fn lower_tail_stmt(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>, indent: us
     if let Some(un_n) = node.as_unless_node() { return lower_unless(ctx, &un_n, indent, true); }
     if let Some(case_n) = node.as_case_node() { return lower_case(ctx, &case_n, indent, true); }
     if let Some(call) = node.as_call_node() {
-        if call.receiver().is_none() && call.name().as_slice() == b"respond_to" { return lower_respond_to(ctx, &call, indent); }
+        if call.receiver().is_none() && call.name().as_slice() == b"respond_to" { return body_format::lower_respond_to_web(ctx, &call, indent); }
     }
     let r = lower_response(ctx, node)?;
     Some(format!("{pad}{}", finish_expr(ctx, &r)))
@@ -150,7 +161,8 @@ fn lower_stmt(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>, indent: usize) 
         let name = std::str::from_utf8(lvar.name().as_slice()).ok()?.to_string();
         let (expr, ty) = lower_value_expr(ctx, &lvar.value())?;
         ctx.vars.insert(name.clone(), ty);
-        return Some(format!("{pad}let {} = {expr};", safe_local_ident(&name)));
+        let rhs = crate::emit::body_sql_expr::strip_outer_parens(&expr);
+        return Some(format!("{pad}let {} = {rhs};", safe_local_ident(&name)));
     }
     if let Some(ret) = node.as_return_node() {
         let arg = ret.arguments()?.arguments().iter().next()?;
@@ -195,6 +207,12 @@ fn lower_stmt(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>, indent: usize) 
                 ctx.f.headers = true; ctx.f.bag = true; ctx.f.session = true; ctx.f.mut_session = true;
                 return Some(format!("{pad}__session.reset();"));
             }
+            "fresh_when" => return body_fresh::lower_fresh_when_web(ctx, &pos, &kw, indent),
+            "set_header" | "response_header" if pos.len() == 2 && kw.is_empty() => {
+                let (k, v) = (lower_string_expr(ctx, &pos[0])?, lower_string_expr(ctx, &pos[1])?);
+                ctx.f.bag = true;
+                return Some(format!("{pad}__web_bag.set_header({k}, {v});"));
+            }
             _ => {
                 if let Some(code) = body_web_rails::lower_rails_stmt(ctx, cname, &pos, &kw, indent) {
                     return Some(code);
@@ -218,6 +236,8 @@ fn lower_if(ctx: &mut WebCtx<'_>, if_n: &ruby_prism::IfNode<'_>, indent: usize, 
         } else if let Some(elsif_n) = sub.as_if_node() {
             let _ = write!(out, " else {}", lower_if(ctx, &elsif_n, indent, tail_resp)?.trim_start());
         } else { return None; }
+    } else if tail_resp && body_fresh::is_stale_call(&if_n.predicate()) {
+        let _ = write!(out, " else {{\n{pad}    {}\n{pad}}}", finish_expr(ctx, "crate::web_runtime::r2r_not_modified_response()"));
     }
     Some(out)
 }
@@ -255,27 +275,6 @@ fn lower_case(ctx: &mut WebCtx<'_>, case_n: &ruby_prism::CaseNode<'_>, indent: u
     Some(out)
 }
 
-fn lower_respond_to(ctx: &mut WebCtx<'_>, call: &ruby_prism::CallNode<'_>, indent: usize) -> Option<String> {
-    let stmts = call.block()?.as_block_node()?.body()?.as_statements_node()?;
-    ctx.f.uri = true; ctx.f.headers = true; ctx.f.format = true;
-    let mut arms: BTreeMap<&'static str, String> = BTreeMap::new();
-    for stmt in stmts.body().iter() {
-        let fc = stmt.as_call_node()?;
-        let fmt_key = match std::str::from_utf8(fc.name().as_slice()).ok()? { "turbo_stream" => "turbo_stream", "html" => "html", "json" => "json", "text" | "txt" | "plain" => "text", _ => return None };
-        let fstmts: Vec<_> = fc.block()?.as_block_node()?.body()?.as_statements_node()?.body().iter().collect();
-        arms.insert(fmt_key, lower_block(ctx, &fstmts, indent + 8, true)?);
-    }
-    let (pad, arm_pad) = (" ".repeat(indent), " ".repeat(indent + 4));
-    let mut out = format!("{pad}match __req_format {{\n");
-    if let Some(c) = arms.get("turbo_stream") { let _ = writeln!(out, "{arm_pad}\"turbo_stream\" => {{\n{c}{arm_pad}}}"); }
-    if let Some(c) = arms.get("json") { let _ = writeln!(out, "{arm_pad}\"json\" => {{\n{c}{arm_pad}}}"); }
-    if let Some(c) = arms.get("text") { let _ = writeln!(out, "{arm_pad}\"text\" => {{\n{c}{arm_pad}}}"); }
-    if let Some(c) = arms.get("html") { let _ = writeln!(out, "{arm_pad}_ => {{\n{c}{arm_pad}}}"); }
-    else { let _ = writeln!(out, "{arm_pad}_ => axum::http::StatusCode::NOT_ACCEPTABLE.into_response(),"); }
-    let _ = write!(out, "{pad}}}");
-    Some(out)
-}
-
 fn lower_response(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>) -> Option<String> {
     let call = node.as_call_node()?;
     if call.receiver().is_some() || call.block().is_some() { return None; }
@@ -296,14 +295,15 @@ fn lower_response(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>) -> Option<S
                     let _ = write!(pre, "__flash.set_next({}, {fv}); ", rust_str(fkey));
                 }
             }
-            format!("{{ {pre}(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::FOUND), [(axum::http::header::LOCATION, {url})]).into_response() }}")
+            let core = format!("(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::FOUND), [(axum::http::header::LOCATION, {url})], [(axum::http::header::CONTENT_TYPE, \"text/html; charset=utf-8\")], ()).into_response()");
+            if pre.is_empty() { core } else { format!("{{ {pre}{core} }}") }
         }
         "text" if pos.len() == 1 => {
             let body = lower_string_expr(ctx, &pos[0])?;
             let ct = match kw.get("content_type") { Some(n) => lower_string_expr(ctx, n)?, None => format!("{}.to_string()", rust_str("text/plain; charset=utf-8")) };
             format!("(axum::http::StatusCode::OK, [(axum::http::header::CONTENT_TYPE, {ct})], {body}).into_response()")
         }
-        "render" => lower_render(ctx, &pos, &kw)?,
+        "render" => body_format::lower_render_web(ctx, &pos, &kw)?,
         _ => return None,
     };
     if let Some(hnode) = kw.get("headers") {
@@ -312,56 +312,7 @@ fn lower_response(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>) -> Option<S
     Some(resp)
 }
 
-fn lower_render(ctx: &mut WebCtx<'_>, pos: &[ruby_prism::Node<'_>], kw: &BTreeMap<String, ruby_prism::Node<'_>>) -> Option<String> {
-    let status = kw.get("status").and_then(parse_status_code).unwrap_or(200);
-    if let Some(plain_n) = kw.get("plain") {
-        let body = lower_string_expr(ctx, plain_n)?;
-        return Some(format!("(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::OK), [(axum::http::header::CONTENT_TYPE, \"text/plain; charset=utf-8\")], {body}).into_response()"));
-    }
-    if let Some(json_n) = kw.get("json") {
-        let jexpr = lower_json_expr(ctx, json_n)?;
-        return Some(format!("(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::OK), axum::Json({jexpr})).into_response()"));
-    }
-    if let Some(ts_n) = kw.get("turbo_stream") {
-        return Some(body_http::lower_turbo_stream_render(status, &lower_string_expr(ctx, ts_n)?));
-    }
-    let is_partial = kw.contains_key("partial");
-    let view_node = kw.get("partial").or_else(|| kw.get("html")).or_else(|| pos.first())?;
-    if !ctx.ir.has_views() { return None; }
-    let view_name = prism_util::as_symbol_or_string(view_node)?;
-    let layout_opt = if is_partial { "None".to_string() } else { body_web_rails::lower_render_layout_opt(ctx, kw)? };
-    let mut inserts = Vec::new();
-    if let Some(lnode) = kw.get("locals") {
-        let elems: Vec<_> = if let Some(h) = lnode.as_hash_node() { h.elements().iter().collect() } else if let Some(kh) = lnode.as_keyword_hash_node() { kh.elements().iter().collect() } else { return None; };
-        for e in elems {
-            let a = e.as_assoc_node()?;
-            inserts.push(format!("locals.insert({}, {});", rust_str(&prism_util::as_symbol_or_string(&a.key())?), lower_string_expr(ctx, &a.value())?));
-        }
-    }
-    if ctx.ir.html.has_locales() {
-        ctx.f.uri = true; ctx.f.headers = true; ctx.f.locale = true;
-        inserts.push("locals.insert(\"__locale\", __req_locale.as_str().to_string());".to_string());
-    }
-    if ctx.ir.html.uses_csrf_token() && axum_layers_has_csrf(&ctx.ir.layers) {
-        ctx.f.csrf = true;
-        inserts.push("if let Some(axum::Extension(ref tok)) = csrf_ext { locals.insert(\"__csrf_token\", tok.0.clone()); }".to_string());
-    }
-    let mut_kw = if inserts.is_empty() { "" } else { "mut " };
-    let ident = r2r_html::sanitize_ident(&view_name);
-    let call_html = match (is_partial, ctx.ir.html.find_partial(&view_name).is_some(), ctx.ir.html.find_view(&view_name).is_some()) {
-        (true, true, _) => format!("crate::views::render_partial_map_{ident}(&locals)"),
-        (true, false, _) => format!("crate::views::render_partial({}, &locals).unwrap_or_default()", rust_str(&view_name)),
-        (false, _, true) => format!("crate::views::render_view_{ident}({layout_opt}, &locals)"),
-        (false, _, false) => format!("crate::views::render_view({}, {layout_opt}, &locals).unwrap_or_default()", rust_str(&view_name)),
-    };
-    let resp_tail = match kw.get("content_type") {
-        Some(ct_n) => format!("(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::OK), [(axum::http::header::CONTENT_TYPE, {})], html).into_response()", lower_string_expr(ctx, ct_n)?),
-        None => format!("(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::OK), axum::response::Html(html)).into_response()"),
-    };
-    Some(format!("{{ let {mut_kw}locals: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new(); {} let html = {call_html}; {resp_tail} }}", inserts.join(" ")))
-}
-
-fn lower_cond_expr(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>) -> Option<String> {
+pub(crate) fn lower_cond_expr(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>) -> Option<String> {
     if let Some(p) = node.as_parentheses_node() {
         if let Some(inner) = p.body().and_then(|b| b.as_statements_node()).and_then(|s| s.body().iter().next()) { return Some(format!("({})", lower_cond_expr(ctx, &inner)?)); }
     }
@@ -369,6 +320,10 @@ fn lower_cond_expr(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>) -> Option<
     if let Some(or_n) = node.as_or_node() { return Some(format!("({}) || ({})", lower_cond_expr(ctx, &or_n.left())?, lower_cond_expr(ctx, &or_n.right())?)); }
     if let Some(call) = node.as_call_node() {
         let cname = std::str::from_utf8(call.name().as_slice()).ok()?;
+        if let Some((expr, nh)) = body_http::lower_http_builtin_bool(&call, &mut |n| lower_string_expr(ctx, n)) {
+            ctx.f.headers |= nh;
+            return Some(expr);
+        }
         if call.receiver().is_none() && call.arguments().is_none() {
             if let Some((expr, nh, nf)) = body_http::lower_http_cond_builtin(cname) {
                 ctx.f.headers |= nh; if nf { ctx.f.uri = true; ctx.f.format = true; }
@@ -382,8 +337,8 @@ fn lower_cond_expr(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>) -> Option<
         if matches!(cname, "nil?" | "present?" | "empty?") {
             let (rexpr, rty) = lower_value_expr(ctx, &call.receiver()?)?;
             return Some(match (cname, rty) {
-                ("nil?", WType::OptStr | WType::OptInt | WType::Upload | WType::TraxUpload) => format!("({rexpr}).is_none()"),
-                ("present?", WType::OptStr | WType::OptInt | WType::Upload | WType::TraxUpload) => format!("({rexpr}).is_some()"),
+                ("nil?", WType::OptStr | WType::OptInt | WType::Upload | WType::SokuryuUpload) => format!("({rexpr}).is_none()"),
+                ("present?", WType::OptStr | WType::OptInt | WType::Upload | WType::SokuryuUpload) => format!("({rexpr}).is_some()"),
                 ("empty?", WType::OptStr) => format!("({rexpr}).as_deref().unwrap_or(\"\").is_empty()"),
                 ("nil?", WType::Str | WType::Int) => "false".to_string(),
                 ("empty?", WType::Str) => format!("({rexpr}).is_empty()"),
@@ -394,9 +349,10 @@ fn lower_cond_expr(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>) -> Option<
     }
     let (expr, ty) = lower_value_expr(ctx, node)?;
     Some(match ty {
-        WType::Bool => expr, WType::OptStr | WType::OptInt | WType::Upload | WType::TraxUpload => format!("({expr}).is_some()"),
+        WType::Bool => expr, WType::OptStr | WType::OptInt | WType::Upload | WType::SokuryuUpload => format!("({expr}).is_some()"),
         WType::Str | WType::Map => format!("!({expr}).is_empty()"),
         WType::Int => format!("({expr}) != 0"),
+        WType::SecretStr | WType::SecretBytes => return None,
     })
 }
 
@@ -406,8 +362,9 @@ pub(crate) fn lower_string_expr(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_
         WType::Str => expr, WType::OptStr => format!("({expr}).unwrap_or_default()"),
         WType::Int | WType::Bool => format!("({expr}).to_string()"),
         WType::OptInt => format!("({expr}).map(|n| n.to_string()).unwrap_or_default()"),
-        WType::Upload | WType::TraxUpload => format!("({expr}).map(|u| u.filename).unwrap_or_default()"),
+        WType::Upload | WType::SokuryuUpload => format!("({expr}).map(|u| u.filename).unwrap_or_default()"),
         WType::Map => format!("serde_json::to_string(&({expr})).unwrap_or_default()"),
+        WType::SecretStr | WType::SecretBytes => return None,
     })
 }
 
@@ -429,7 +386,8 @@ pub(crate) fn lower_json_expr(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>)
     let (expr, ty) = lower_value_expr(ctx, node)?;
     Some(match ty {
         WType::Upload => format!("({expr}).as_ref().map(|u| serde_json::json!({{ \"filename\": u.filename, \"content_type\": u.content_type, \"byte_size\": u.byte_size() }})).unwrap_or(serde_json::Value::Null)"),
-        WType::TraxUpload => format!("({expr}).as_ref().map(|u| serde_json::json!({{ \"filename\": u.filename, \"content_type\": u.content_type, \"metadata\": u.metadata, \"size\": u.size, \"checksum\": u.checksum }})).unwrap_or(serde_json::Value::Null)"),
+        WType::SokuryuUpload => format!("({expr}).as_ref().map(|u| serde_json::json!({{ \"filename\": u.filename, \"content_type\": u.content_type, \"metadata\": u.metadata, \"size\": u.size, \"checksum\": u.checksum }})).unwrap_or(serde_json::Value::Null)"),
+        WType::SecretStr | WType::SecretBytes => return None,
         _ => if expr.trim_start().starts_with('{') { format!("serde_json::Value::from({expr})") } else { format!("serde_json::json!({expr})") },
     })
 }
@@ -454,6 +412,17 @@ pub(crate) fn lower_value_expr(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>
         }
         return Some((format!("format!({}, {})", rust_str(&fmt), args.join(", ")), WType::Str));
     }
+    if let Some(if_n) = node.as_if_node() {
+        let cond = lower_cond_expr(ctx, &if_n.predicate())?;
+        let mut ti = if_n.statements()?.body().iter();
+        let tn = ti.next()?; if ti.next().is_some() { return None; }
+        let mut ei = if_n.subsequent()?.as_else_node()?.statements()?.body().iter();
+        let en = ei.next()?; if ei.next().is_some() { return None; }
+        let (te, tt) = lower_value_expr(ctx, &tn)?;
+        let (ee, et) = lower_value_expr(ctx, &en)?;
+        if tt != et { return None; }
+        return Some((format!("(if {cond} {{ {te} }} else {{ {ee} }})"), tt));
+    }
     if let Some(or_n) = node.as_or_node() {
         let (le, lt) = lower_value_expr(ctx, &or_n.left())?;
         if lt == WType::OptStr { return Some((format!("({le}).unwrap_or_else(|| {})", lower_string_expr(ctx, &or_n.right())?), WType::Str)); }
@@ -474,6 +443,9 @@ pub(crate) fn lower_value_expr(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>
 fn lower_call_value(ctx: &mut WebCtx<'_>, call: &ruby_prism::CallNode<'_>) -> Option<(String, WType)> {
     let cname = std::str::from_utf8(call.name().as_slice()).ok()?;
     let (pos, kw) = split_call_args(call)?;
+    if let Some(sec) = crate::emit::secret_rt::lower_web_secret_call(ctx, call, cname, &pos) {
+        return Some(sec);
+    }
     if let Some(recv) = call.receiver() {
         if let Some(rcall) = recv.as_call_node() {
             if rcall.receiver().is_none() && rcall.arguments().is_none() && cname == "[]" && pos.len() == 1 {
@@ -519,7 +491,7 @@ fn lower_call_value(ctx: &mut WebCtx<'_>, call: &ruby_prism::CallNode<'_>) -> Op
                     _ => None,
                 };
             }
-            if vty == WType::TraxUpload { return body_web_rails::lower_trax_upload_call(ctx, &ident, cname, &pos); }
+            if vty == WType::SokuryuUpload { return body_web_rails::lower_sokuryu_upload_call(ctx, &ident, cname, &pos); }
             if vty == WType::Map && cname == "[]" && pos.len() == 1 {
                 return Some((format!("{ident}.get({}).cloned()", rust_str(&prism_util::as_symbol_or_string(&pos[0])?)), WType::OptStr));
             }
@@ -553,19 +525,28 @@ fn lower_call_value(ctx: &mut WebCtx<'_>, call: &ruby_prism::CallNode<'_>) -> Op
             let sym = prism_util::as_symbol_or_string(&pos[0])?;
             ctx.ir.embedded_files.iter().any(|ef| ef.as_name == sym && !ef.binary).then(|| (format!("{}.to_string()", embedded_file_const(&sym)), WType::Str))
         }
-        "password_hash" if pos.len() == 1 => Some((format!("crate::auth::hash_password_default(&{}).unwrap_or_default()", lower_string_expr(ctx, &pos[0])?), WType::Str)),
-        "password_verify" if pos.len() == 2 => Some((format!("crate::auth::verify_password({}.as_bytes(), &{})", lower_string_expr(ctx, &pos[0])?, lower_string_expr(ctx, &pos[1])?), WType::Bool)),
+        "password_hash" if pos.len() == 1 => crate::emit::secret_rt::lower_web_secret_password(ctx, cname, &pos)
+            .or_else(|| Some((format!("crate::auth::hash_password_default(&{}).unwrap_or_default()", lower_string_expr(ctx, &pos[0])?), WType::Str))),
+        "password_verify" if pos.len() == 2 => crate::emit::secret_rt::lower_web_secret_password(ctx, cname, &pos)
+            .or_else(|| Some((format!("crate::auth::verify_password({}.as_bytes(), &{})", lower_string_expr(ctx, &pos[0])?, lower_string_expr(ctx, &pos[1])?), WType::Bool))),
         "render_to_string" => Some((body_http::lower_render_to_string_call(ctx.ir, call, &mut |n| lower_string_expr(ctx, n))?, WType::Str)),
+        "stale?" => body_fresh::lower_stale_web(ctx, &pos, &kw),
         "crc32" => Some((body_http::lower_http_builtin_i64(call, &mut |n| lower_string_expr(ctx, n))?, WType::Int)),
         other => {
-            if let Some((expr, nh)) = body_http::lower_http_builtin_str(call, &mut |n| lower_string_expr(ctx, n)) {
+            if let Some((expr, nh)) = body_http::lower_http_builtin_str(call, ctx.ir.cp5c.trust_forwarded_for, &mut |n| lower_string_expr(ctx, n)) {
                 ctx.f.headers |= nh; return Some((expr, WType::Str));
+            }
+            if let Some((expr, nh)) = body_http::lower_http_builtin_bool(call, &mut |n| lower_string_expr(ctx, n)) {
+                ctx.f.headers |= nh; return Some((expr, WType::Bool));
             }
             if let Some((expr, nh, nf)) = body_http::lower_http_cond_builtin(other) {
                 ctx.f.headers |= nh; if nf { ctx.f.uri = true; ctx.f.format = true; } return Some((expr, WType::Bool));
             }
             if let Some(rc) = body_web_rails::lower_rails_call_value(ctx, other, &pos, &kw) {
                 return Some(rc);
+            }
+            if let Some(h) = crate::emit::helpers::try_lower_web_helper_call(ctx, other, &pos) {
+                return Some(h);
             }
             let helper = ctx.ir.path_helpers.iter().find(|h| h.fn_name == other)?;
             if pos.len() != helper.params.len() { return None; }

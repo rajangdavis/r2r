@@ -289,3 +289,164 @@ end
         "expected breaking changes in json: {dj}"
     );
 }
+
+fn run_r2r_with_env(args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = Command::new(r2r_bin());
+    cmd.args(args).env("R2R_NO_RUBY_FALLBACK", "1");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run r2r {:?}: {e}", args));
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn verify_kani_strict_and_non_strict_ledgers_fail_closed() {
+    let calc = fixtures_root().join("clap_dsl/examples/calc.rbst");
+    let calc_s = calc.to_str().unwrap();
+
+    let (code, out, err) = run_r2r(&["verify", calc_s, "--kani", "--format", "json"]);
+    assert_eq!(code, 0, "verify --kani json failed: stderr={err}");
+    let v: serde_json::Value = serde_json::from_str(&out).expect("valid kani verify json");
+    assert_eq!(v["verified"], false, "non-strict emitted_unproved must never claim verified=true: {v}");
+    assert_eq!(v["kani_status"].as_str(), Some("emitted_unproved"), "v={v}");
+    assert_eq!(
+        v["pcc_ledger"]["kani"]["status"].as_str(),
+        Some("emitted_unproved"),
+        "v={v}"
+    );
+    assert!(
+        v["kani_note"]
+            .as_str()
+            .is_some_and(|n| n.contains("emitted_unproved")),
+        "v={v}"
+    );
+
+    let (code, _out, err) = run_r2r_with_env(
+        &["verify", calc_s, "--kani", "--strict"],
+        &[("R2R_SIMULATE_NO_KANI", "1")],
+    );
+    assert_ne!(code, 0, "--kani --strict must fail closed when kani missing");
+    assert!(
+        err.contains("fail-closed") && err.contains("cargo-kani"),
+        "err={err}"
+    );
+
+    let (code, _out, err) = run_r2r_with_env(
+        &["verify", calc_s, "--kani", "--strict", "--format", "json"],
+        &[("R2R_SIMULATE_NO_KANI", "1")],
+    );
+    assert_ne!(code, 0, "--kani --strict --format json must fail closed");
+    let json_start = err.find('{').unwrap_or_else(|| panic!("expected JSON error in stderr: {err}"));
+    let vj: serde_json::Value =
+        serde_json::from_str(&err[json_start..]).expect("valid fail-closed JSON");
+    assert_eq!(vj["verified"], false, "vj={vj}");
+    assert_eq!(vj["kani_status"].as_str(), Some("toolchain_missing"), "vj={vj}");
+    assert_eq!(
+        vj["pcc_ledger"]["kani"]["status"].as_str(),
+        Some("toolchain_missing"),
+        "vj={vj}"
+    );
+
+    let (code, _out, err) = run_r2r(&["verify", calc_s, "--strict"]);
+    assert_ne!(code, 0, "--strict without --anneal or --kani must fail closed");
+    assert!(err.contains("--anneal") && err.contains("--kani"), "err={err}");
+
+    let dir = temp_dir("kani-empty-strict");
+    let empty_spec = dir.join("empty_laws.rbst");
+    fs::write(
+        &empty_spec,
+        r#"cli "no_laws", version: "0.1.0" do
+  command :ping, about: "Ping" do
+    run do
+      "pong"
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+    let (code, _out, err) = run_r2r(&["verify", empty_spec.to_str().unwrap(), "--kani", "--strict"]);
+    assert_ne!(code, 0, "--kani --strict with 0 harnesses must fail closed");
+    assert!(err.contains("0 #[kani::proof] harnesses emitted"), "err={err}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mock_dir = temp_dir("kani-mock-bin");
+        let fail_script = mock_dir.join("mock_kani_fail.sh");
+        fs::write(
+            &fail_script,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'kani 0.61.0'; exit 0; fi\necho 'simulated kani counterexample' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let (code, _out, err) = run_r2r_with_env(
+            &["verify", calc_s, "--kani", "--strict", "--format", "json"],
+            &[("R2R_KANI_BIN", fail_script.to_str().unwrap())],
+        );
+        assert_ne!(code, 0, "--kani --strict must fail closed on non-zero kani exit");
+        let js = err.find('{').unwrap_or_else(|| panic!("expected JSON on failed kani: {err}"));
+        let vf: serde_json::Value = serde_json::from_str(&err[js..]).expect("valid fail JSON");
+        assert_eq!(vf["verified"], false, "vf={vf}");
+        assert_eq!(vf["kani_status"].as_str(), Some("failed"), "vf={vf}");
+        assert_eq!(vf["pcc_ledger"]["kani"]["status"].as_str(), Some("failed"), "vf={vf}");
+
+        let ok_script = mock_dir.join("mock_kani_ok.sh");
+        fs::write(
+            &ok_script,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'kani 0.61.0'; exit 0; fi\necho 'Checking harness kani_ok...'\necho '1 of 1 cover properties satisfied'\necho 'VERIFICATION:- SUCCESSFUL'\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let (code, out, err) = run_r2r_with_env(
+            &["verify", calc_s, "--kani", "--strict", "--format", "json"],
+            &[("R2R_KANI_BIN", ok_script.to_str().unwrap())],
+        );
+        assert_eq!(code, 0, "--kani --strict should succeed when kani proves: stderr={err}");
+        let vp: serde_json::Value = serde_json::from_str(&out).expect("valid proved JSON");
+        assert_eq!(vp["verified"], true, "vp={vp}");
+        assert_eq!(vp["kani_status"].as_str(), Some("proved"), "vp={vp}");
+        assert_eq!(vp["pcc_ledger"]["kani"]["status"].as_str(), Some("proved"), "vp={vp}");
+
+        let vacuous_script = mock_dir.join("mock_kani_unsat.sh");
+        fs::write(
+            &vacuous_script,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'kani 0.61.0'; exit 0; fi\necho 'Status: UNSATISFIABLE'\necho '0 of 1 cover properties satisfied'\necho 'VERIFICATION:- SUCCESSFUL'\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&vacuous_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let (code, _out, err) = run_r2r_with_env(
+            &["verify", calc_s, "--kani", "--strict", "--format", "json"],
+            &[("R2R_KANI_BIN", vacuous_script.to_str().unwrap())],
+        );
+        assert_ne!(code, 0, "--kani --strict must fail closed on UNSATISFIABLE / 0 cover properties");
+        let js2 = err.find('{').unwrap_or_else(|| panic!("expected JSON on vacuous kani: {err}"));
+        let vv: serde_json::Value = serde_json::from_str(&err[js2..]).expect("valid vacuous JSON");
+        assert_eq!(vv["verified"], false, "vv={vv}");
+        assert_eq!(vv["kani_status"].as_str(), Some("failed"), "vv={vv}");
+
+        let empty_run_script = mock_dir.join("mock_kani_zero.sh");
+        fs::write(
+            &empty_run_script,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'kani 0.61.0'; exit 0; fi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&empty_run_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let (code, _out, err) = run_r2r_with_env(
+            &["verify", calc_s, "--kani", "--strict", "--format", "json"],
+            &[("R2R_KANI_BIN", empty_run_script.to_str().unwrap())],
+        );
+        assert_ne!(code, 0, "--kani --strict must fail closed when 0 harnesses executed");
+        let js3 = err.find('{').unwrap_or_else(|| panic!("expected JSON on 0-harness kani: {err}"));
+        let vz: serde_json::Value = serde_json::from_str(&err[js3..]).expect("valid zero JSON");
+        assert_eq!(vz["verified"], false, "vz={vz}");
+        assert_eq!(vz["kani_status"].as_str(), Some("failed"), "vz={vz}");
+    }
+}

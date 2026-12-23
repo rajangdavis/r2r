@@ -120,6 +120,7 @@ impl<'a> McpBodyLowerer<'a> {
             };
             let expected = scalar_type(spec.ty);
             let e = self.lower_expr(node, env, Some(&expected))?;
+            self.reject_secret_expr(&node.location(), &e.ty, "db")?;
             fields.push(format!("{}: {}", spec.name, pass_scalar(&e, spec.ty)));
         }
         if let Some(extra) = positional.get(next_pos) {
@@ -170,6 +171,20 @@ impl<'a> McpBodyLowerer<'a> {
             }
             return Ok(format!("serde_json::json!({{ {} }})", pairs.join(", ")));
         }
+        if let Some(kwh) = node.as_keyword_hash_node() {
+            let mut pairs = Vec::new();
+            for el in kwh.elements().iter() {
+                let Some(assoc) = el.as_assoc_node() else {
+                    return Err(self.bad(&el.location(), "E-BODY", "splat is not supported inside json objects"));
+                };
+                let Some(key) = prism_util::as_symbol_or_string(&assoc.key()) else {
+                    return Err(self.bad(&assoc.key().location(), "E-BODY", "json object keys must be strings or symbols"));
+                };
+                let value = self.lower_json_value(&assoc.value(), env)?;
+                pairs.push(format!("{}: {value}", rust_string_literal(&key)));
+            }
+            return Ok(format!("serde_json::json!({{ {} }})", pairs.join(", ")));
+        }
         if let Some(arr) = node.as_array_node() {
             let mut items = Vec::new();
             for el in arr.elements().iter() {
@@ -178,6 +193,7 @@ impl<'a> McpBodyLowerer<'a> {
             return Ok(format!("serde_json::json!([{}])", items.join(", ")));
         }
         let e = self.lower_expr(node, env, None)?;
+        self.reject_secret_expr(&node.location(), &e.ty, "json")?;
         if is_sql_marker(&e.ty) {
             Ok(format!(
                 "serde_json::to_value({}).unwrap_or(serde_json::Value::Null)",

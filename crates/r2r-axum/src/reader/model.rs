@@ -1,8 +1,8 @@
 use r2r_core::prism_util;
 use r2r_core::types::ScalarType;
 use r2r_sql::{
-    schema_col_to_scalar, FilterOp, ModelQueryKind, ModelQuerySpec, ModelSpec, OrderClause,
-    SqlIr, WhereFilter,
+    schema_col_to_scalar, FilterOp, IncludeNode, ModelQueryKind, ModelQuerySpec, ModelSpec,
+    OrderClause, SqlIr, WhereFilter,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,7 +37,7 @@ pub(crate) fn to_pascal(s: &str) -> String {
         .collect()
 }
 
-/// Deterministic function name for a synthesized Trax model query.
+/// Deterministic function name for a synthesized Sokuryu model query.
 pub fn model_query_fn_name(route_idx: usize, chain_idx: usize, model: &str, op: &str) -> String {
     format!("mq_r{route_idx}_{chain_idx}_{}_{op}", to_snake(model))
 }
@@ -70,7 +70,14 @@ pub struct ParsedInsertParam<'a> {
     pub value_node: ruby_prism::Node<'a>,
 }
 
-/// Fully parsed inline Trax model relation chain inside a route body.
+/// One bound argument of a `where(expr(...))` predicate.
+pub struct ParsedExprArg<'a> {
+    pub param_name: String,
+    pub ty: ScalarType,
+    pub value_node: ruby_prism::Node<'a>,
+}
+
+/// Fully parsed inline Sokuryu model relation chain inside a route body.
 pub struct ParsedModelChain<'a> {
     pub model: String,
     pub kind: ModelQueryKind,
@@ -84,6 +91,14 @@ pub struct ParsedModelChain<'a> {
     pub upsert_rows: Option<ruby_prism::Node<'a>>,
     pub col_values: Vec<ParsedColValue<'a>>,
     pub insert_params: Vec<ParsedInsertParam<'a>>,
+    pub expr_args: Vec<ParsedExprArg<'a>>,
+    pub limit_lit: Option<i64>,
+    pub offset_lit: Option<i64>,
+    pub preload_nodes: Vec<IncludeNode>,
+    pub strict_loading: bool,
+    pub batch_start: Option<ruby_prism::Node<'a>>,
+    pub batch_finish: Option<ruby_prism::Node<'a>>,
+    pub batch_size: Option<ruby_prism::Node<'a>>,
 }
 
 impl<'a> ParsedModelChain<'a> {
@@ -101,6 +116,14 @@ impl<'a> ParsedModelChain<'a> {
             upsert_rows: None,
             col_values: Vec::new(),
             insert_params: Vec::new(),
+            expr_args: Vec::new(),
+            limit_lit: None,
+            offset_lit: None,
+            preload_nodes: Vec::new(),
+            strict_loading: false,
+            batch_start: None,
+            batch_finish: None,
+            batch_size: None,
         }
     }
 
@@ -112,6 +135,8 @@ impl<'a> ParsedModelChain<'a> {
             ModelQueryKind::List { .. } => "list",
             ModelQueryKind::Paginate { .. } => "paginate",
             ModelQueryKind::Includes { .. } => "includes",
+            ModelQueryKind::Preload { .. } => "preload",
+            ModelQueryKind::FindBatch { .. } => "find_batch",
             ModelQueryKind::GroupHaving { .. } => "group",
             ModelQueryKind::UpsertAll { .. } => "upsert",
             ModelQueryKind::Exists { .. } => "exists",
@@ -122,6 +147,7 @@ impl<'a> ParsedModelChain<'a> {
             ModelQueryKind::Insert { .. } => "insert",
             ModelQueryKind::InsertFrom { .. } => "insert_from",
             ModelQueryKind::UpdateAll { .. } => "update_all",
+            ModelQueryKind::Becomes { .. } => "becomes",
             ModelQueryKind::DeleteAll { .. } => "delete_all",
             ModelQueryKind::Destroy => "destroy",
         }
@@ -136,6 +162,7 @@ impl<'a> ParsedModelChain<'a> {
                 | ModelQueryKind::InsertFrom { .. }
                 | ModelQueryKind::UpdateAll { .. }
                 | ModelQueryKind::DeleteAll { .. }
+                | ModelQueryKind::Becomes { .. }
                 | ModelQueryKind::Destroy
         )
     }
@@ -372,8 +399,12 @@ pub(crate) fn parse_where_link<'a>(
     negated: bool,
     used: &mut BTreeSet<String>,
     filters: &mut Vec<ParsedFilter<'a>>,
+    expr_args: &mut Vec<ParsedExprArg<'a>>,
 ) -> Result<(), String> {
     let mname = model_spec.name.as_str();
+    if crate::reader::model_ext::parse_where_expr(sql, model_spec, &pos, negated, filters, expr_args)? {
+        return Ok(());
+    }
     if pos.len() == 1 {
         if let Some(clause) = prism_util::as_string(&pos[0]) {
             for pred in split_sql_and(&clause) {

@@ -1,7 +1,7 @@
 use crate::ir::{
     AxumIr, BeforeActionSpec, ControllerDefSpec, ControllerSpec, CookieFormat, CookiesSpec, FlashSpec,
     HttpMethod, LayoutLocalSpec, PathHelperSpec, PendingControllerRoute, RouteSpec, SessionSpec,
-    SettingSpec,
+    SettingSpec, SkipBeforeActionSpec,
 };
 use crate::reader::decl::{self, bad_loc, bad_suggest};
 use r2r_core::diagnostic::{CompileError, Diagnostic, LineIndex, Span};
@@ -9,6 +9,8 @@ use r2r_core::prism_util::{self, DslCall};
 use r2r_core::types::ScalarType;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "controllers_inline.rs"]
+pub(crate) mod controllers_inline;
 #[path = "controllers_rails.rs"]
 mod controllers_rails;
 pub use controllers_rails::*;
@@ -22,6 +24,12 @@ pub struct ScopeCtx {
     pub module_prefix: String,
     pub as_prefix: String,
     pub parent_params: Vec<String>,
+    pub constraints: crate::ir_routing::RouteConstraintSpec,
+    pub shallow: bool,
+    pub shallow_base: String,
+    pub shallow_as: String,
+    pub in_resource: bool,
+    pub concern_stack: Vec<String>,
 }
 
 fn line_err(path: &str, line: usize, code: &str, msg: impl Into<String>) -> CompileError {
@@ -135,11 +143,13 @@ pub fn parse_session_call(path: &str, source: &str, call: &DslCall<'_>, index: &
     Ok(spec)
 }
 
-pub fn parse_flash_call(path: &str, source: &str, call: &DslCall<'_>, index: &LineIndex) -> Result<FlashSpec, CompileError> {
-    let mut cookie_name = "_trax_flash".to_string();
+pub fn parse_flash_call(path: &str, source: &str, call: &DslCall<'_>, index: &LineIndex, ir: &mut AxumIr) -> Result<FlashSpec, CompileError> {
+    let mut cookie_name = "_sokuryu_flash".to_string();
+    crate::reader::cp5c::apply_flash_maps(path, source, call, ir)?;
     for (k, kloc, v) in &call.kw {
         match k.as_str() {
             "cookie" => cookie_name = req_nonempty_sym(path, source, v, "E-AXUM-COOKIE", "flash cookie:")?,
+            "notice" | "alert" => {}
             other => return Err(bad_suggest(path, source, kloc, "E-AXUM-COOKIE", format!("unknown `flash` option `{other}:`"), other, ["cookie"])),
         }
     }
@@ -172,6 +182,14 @@ pub fn validate_web_config(path: &str, ir: &AxumIr) -> Result<(), CompileError> 
     Ok(())
 }
 
+/// Parsed `controller`, `concern`, or `application_controller` block body.
+pub struct ControllerBlock {
+    pub before_actions: Vec<BeforeActionSpec>, pub skip_before_actions: Vec<SkipBeforeActionSpec>,
+    pub auth_guards: Vec<crate::ir_auth::ControllerAuthGuard>, pub defs: Vec<ControllerDefSpec>,
+    pub action_params: BTreeMap<String, String>, pub layout_locals: Vec<LayoutLocalSpec>,
+    pub extras: crate::ir_cp5c::ControllerExtras,
+}
+
 pub fn parse_controller_call(path: &str, source: &str, call: &DslCall<'_>, index: &LineIndex, ir: &mut AxumIr) -> Result<(), CompileError> {
     let explicit = call.pos.first().and_then(prism_util::as_symbol_or_string).filter(|n| !n.trim().is_empty());
     let inferred = infer_controller_name_from_path(path);
@@ -191,24 +209,27 @@ pub fn parse_controller_call(path: &str, source: &str, call: &DslCall<'_>, index
     }
     let Some(ref block) = call.block else {
         return Err(bad_loc(path, source, &call.loc, "E-AXUM-CTRL", format!("`controller \"{raw_name}\"` requires a `do ... end` block")));
-    };
-    let line = prism_util::node_span(index, source, &call.loc).line;
+    };    let line = prism_util::node_span(index, source, &call.loc).line; let parsed = parse_controller_block(path, source, &raw_name, block, index, ir)?;
+    merge_controller_block(path, ir, &norm, &raw_name, line, parsed)
+}
+/// Parse the body of a `controller`/`concern`/`application_controller` block.
+pub fn parse_controller_block(path: &str, source: &str, raw_name: &str, block: &ruby_prism::BlockNode<'_>, index: &LineIndex, ir: &mut AxumIr) -> Result<ControllerBlock, CompileError> {
+    let mut extras = crate::ir_cp5c::ControllerExtras::default();
     let (mut before_actions, mut skip_before_actions, mut auth_guards, mut defs, mut seen_defs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), BTreeSet::new());
-    let mut action_params: BTreeMap<String, String> = BTreeMap::new();
-    let mut layout_locals: Vec<LayoutLocalSpec> = Vec::new();
-    if let Some(stmts) = block.body().and_then(|b| b.as_statements_node()) {
-        for stmt in stmts.body().iter() {
+    let (mut action_params, mut layout_locals): (BTreeMap<String, String>, Vec<LayoutLocalSpec>) = (BTreeMap::new(), Vec::new());
+    if let Some(stmts) = block.body().and_then(|b| b.as_statements_node()) { for stmt in stmts.body().iter() {
             if let Some(def_node) = stmt.as_def_node() {
                 let dname = std::str::from_utf8(def_node.name().as_slice()).unwrap_or("").to_string();
                 let dline = prism_util::node_span(index, source, &def_node.location()).line;
                 if !seen_defs.insert(dname.clone()) {
                     return Err(bad_loc(path, source, &def_node.location(), "E-AXUM-CTRL", format!("duplicate method `def {dname}` in controller `{raw_name}`")));
                 }
+                let params = controllers_inline::extract_def_params(path, source, &def_node)?;
                 let body_source = def_node.body().map(|b| {
                     let (s, e) = prism_util::loc_byte_range(source, &b.location());
                     source.get(s..e).unwrap_or("").trim().to_string()
                 }).unwrap_or_default();
-                defs.push(ControllerDefSpec { name: dname, body_source, line: dline });
+                defs.push(ControllerDefSpec { name: dname, params, body_source, line: dline });
                 continue;
             }
             let Some(raw_call) = stmt.as_call_node() else {
@@ -240,6 +261,10 @@ pub fn parse_controller_call(path: &str, source: &str, call: &DslCall<'_>, index
                     before_actions.push(BeforeActionSpec { method: mname, only, except, provides, line: prism_util::node_span(index, source, &child.loc).line });
                 }
                 "skip_before_action" => skip_before_actions.extend(controllers_rails::parse_skip_before_action(path, source, &child, index)?),
+                "after_action" => extras.after_actions.push(super::controllers_filters::parse_filter_action(path, source, &child, index, "after_action")?),
+                "around_action" => extras.around_actions.push(super::controllers_filters::parse_filter_action(path, source, &child, index, "around_action")?),
+                "skip_after_action" => extras.skip_after_actions.extend(super::controllers_filters::parse_skip_filter_action(path, source, &child, index, "skip_after_action")?),
+                "skip_around_action" => extras.skip_around_actions.extend(super::controllers_filters::parse_skip_filter_action(path, source, &child, index, "skip_around_action")?),
                 "layout_locals" => {
                     let Some(ref ll_block) = child.block else {
                         return Err(bad_loc(path, source, &child.loc, "E-AXUM-CTRL", "`layout_locals` requires a `do ... end` block"));
@@ -266,7 +291,13 @@ pub fn parse_controller_call(path: &str, source: &str, call: &DslCall<'_>, index
                         "HTTP routes cannot be declared inside `controller`; declare routes in `config/routes.rbst` using `resources`, `resource`, `scope`, `namespace`, or top-level route calls"));
                 }
                 "params" => {
-                    if child.pos.len() == 2 && child.kw.is_empty() {
+                    if child.block.is_some() {
+                        let p = decl::parse_params_call(path, source, &child, index)?;
+                        if ir.params.iter().any(|existing| existing.name == p.name) {
+                            return Err(bad_loc(path, source, &child.loc, "E-DUP-TYPE", format!("duplicate type declaration `{}`", p.name)));
+                        }
+                        ir.params.push(p);
+                    } else if child.pos.len() == 2 && child.kw.is_empty() {
                         let act = req_nonempty_sym(path, source, &child.pos[0], "E-AXUM-CTRL", "params action")?;
                         let pname = req_nonempty_sym(path, source, &child.pos[1], "E-AXUM-CTRL", "params")?;
                         action_params.insert(act, pname);
@@ -276,40 +307,49 @@ pub fn parse_controller_call(path: &str, source: &str, call: &DslCall<'_>, index
                             action_params.insert(k.clone(), pname);
                         }
                     } else {
-                        return Err(bad_loc(path, source, &child.loc, "E-AXUM-CTRL", "`params` inside `controller` expects `params :action, :ParamsStruct` or `params action: :ParamsStruct`"));
+                        return Err(bad_loc(path, source, &child.loc, "E-AXUM-CTRL", "`params` inside `controller` expects `params :Name do ... end`, `params :action, :ParamsStruct`, or `params action: :ParamsStruct`"));
                     }
                 }
                 "require_auth" | "require_scope" | "require_role" | "pack" => auth_guards.push(crate::reader::auth::parse_controller_guard_call(path, source, &child, index)?),
+                other if crate::reader::cp5c::is_controller_extra(other) => crate::reader::cp5c::apply_controller_extra(path, source, &child, index, &mut extras, ir)?,
                 other => return Err(bad_suggest(path, source, &child.loc, "E-AXUM-CTRL", format!("unknown declaration `{other}` inside `controller`"), other, ["before_action", "skip_before_action", "layout_locals", "params", "require_auth", "require_scope", "require_role", "pack", "private"])),
             }
         }
     }
-    if let Some(existing) = ir.controllers.iter_mut().find(|c| c.name == norm) {
+    Ok(ControllerBlock { before_actions, skip_before_actions, auth_guards, defs, action_params, layout_locals, extras })
+}
+
+/// Merge a parsed controller block into `ir.controllers` and stash its CP5c extras.
+pub fn merge_controller_block(path: &str, ir: &mut AxumIr, norm: &str, raw_name: &str, line: usize, parsed: ControllerBlock) -> Result<(), CompileError> {
+    let defs = parsed.defs; if let Some(existing) = ir.controllers.iter_mut().find(|c| c.name == norm) {
         for d in defs {
             if existing.defs.iter().any(|x| x.name == d.name) { return Err(line_err(path, d.line, "E-AXUM-CTRL", format!("duplicate method `def {}` in controller `{raw_name}`", d.name))); }
             existing.defs.push(d);
         }
-        existing.before_actions.extend(before_actions);
-        existing.skip_before_actions.extend(skip_before_actions);
-        existing.auth_guards.extend(auth_guards);
-        existing.layout_locals.extend(layout_locals);
-        for (act, pname) in action_params {
-            existing.action_params.entry(act).or_insert(pname);
-        }
+        existing.before_actions.extend(parsed.before_actions); existing.skip_before_actions.extend(parsed.skip_before_actions); existing.auth_guards.extend(parsed.auth_guards); existing.layout_locals.extend(parsed.layout_locals);
+        for (act, pname) in parsed.action_params { existing.action_params.entry(act).or_insert(pname); }
     } else {
-        ir.controllers.push(ControllerSpec { name: norm, raw_name, before_actions, skip_before_actions, auth_guards, action_params, layout_locals, defs, line });
+        ir.controllers.push(ControllerSpec { name: norm.to_string(), raw_name: raw_name.to_string(), before_actions: parsed.before_actions, after_actions: vec![], around_actions: vec![], skip_before_actions: parsed.skip_before_actions, skip_after_actions: vec![], skip_around_actions: vec![], auth_guards: parsed.auth_guards, action_params: parsed.action_params, layout_locals: parsed.layout_locals, defs, line });
     }
+    super::controllers_filters::sync_controller_filters(ir, norm, &parsed.extras);
+    ir.cp5c.controller_extras.entry(norm.to_string()).or_default().merge(&parsed.extras);
     Ok(())
 }
 
 /// Lower a route declaration in any scope: controller-targeted (`to:`/`controller:`+`action:`) routes defer, while inline route bodies lower directly.
 pub fn parse_route_decl(path: &str, source: &str, method: HttpMethod, call: &DslCall<'_>, index: &LineIndex, ir: &mut AxumIr, scope: &ScopeCtx) -> Result<(), CompileError> {
-    if let Some(mut pr) = controller_targeted_route(path, source, method, call, index)? {
+    if super::routes_rails::try_parse_redirect_route(path, source, method, call, index, ir, scope)? { return Ok(()); }
+    if let Some(mut pr) = controller_targeted_route(path, source, method, call, index, !scope.path_prefix.is_empty())? {
         if !scope.path_prefix.is_empty() { pr.path = join_url(&scope.path_prefix, &pr.path); }
-        ir.pending_routes.push(pr);
+        if !scope.module_prefix.is_empty() && !pr.controller.contains('/') { pr.controller = normalize_controller_name(&join_sep(&scope.module_prefix, &pr.controller, '/')); }
+        let prev = ir.pending_routes.len();
+        controllers_rails::push_controller_route_with_opts(path, source, call, ir, pr)?;
+        let ms: Vec<HttpMethod> = ir.pending_routes[prev..].iter().map(|r| r.method).collect();
+        if let Some(rp) = ir.pending_routes.get(prev).map(|r| r.path.clone()) { super::routes_rails::record_call_constraints(path, source, call, ir, scope, &ms, &rp)?; }
     } else {
         let mut route = decl::parse_route_call(path, source, method, call, index)?;
         if !scope.path_prefix.is_empty() { route.path = join_url(&scope.path_prefix, &route.path); }
+        super::routes_rails::record_call_constraints(path, source, call, ir, scope, &[route.method], &route.path)?;
         ir.routes.push(route);
     }
     Ok(())
@@ -323,9 +363,12 @@ pub fn parse_scope_call(path: &str, source: &str, call: &DslCall<'_>, index: &Li
             "path" => next.path_prefix = join_url(&next.path_prefix, &prism_util::as_string(v).ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-CTRL", "`scope path:` expects a string"))?),
             "module" => next.module_prefix = join_sep(&next.module_prefix, &req_nonempty_sym(path, source, v, "E-AXUM-CTRL", "scope module:")?, '/'),
             "as" => next.as_prefix = join_sep(&next.as_prefix, &req_nonempty_sym(path, source, v, "E-AXUM-CTRL", "scope as:")?, '_'),
-            other => return Err(bad_suggest(path, source, kloc, "E-AXUM-CTRL", format!("unknown `scope` option `{other}:`"), other, ["path", "module", "as"])),
+            "constraints" => next.constraints.merge(&super::routes_rails::parse_inline_constraints(path, source, v)?),
+            "shallow" => next.shallow = req_bool(path, source, v, "E-AXUM-CTRL", "scope shallow:")?,
+            other => return Err(bad_suggest(path, source, kloc, "E-AXUM-CTRL", format!("unknown `scope` option `{other}:`"), other, ["path", "module", "as", "constraints", "shallow"])),
         }
     }
+    if !next.in_resource { next.shallow_base = next.path_prefix.clone(); next.shallow_as = next.as_prefix.clone(); }
     let Some(ref block) = call.block else { return Err(bad_loc(path, source, &call.loc, "E-AXUM-CTRL", "`scope` requires a `do ... end` block")); };
     parse_scoped_block(path, source, block, index, ir, &next)
 }
@@ -337,145 +380,122 @@ pub fn parse_namespace_call(path: &str, source: &str, call: &DslCall<'_>, index:
     next.path_prefix = join_url(&next.path_prefix, seg);
     next.module_prefix = join_sep(&next.module_prefix, seg, '/');
     next.as_prefix = join_sep(&next.as_prefix, seg, '_');
+    if !next.in_resource { next.shallow_base = next.path_prefix.clone(); next.shallow_as = next.as_prefix.clone(); }
     let Some(ref block) = call.block else { return Err(bad_loc(path, source, &call.loc, "E-AXUM-CTRL", format!("`namespace :{ns}` requires a `do ... end` block"))); };
     parse_scoped_block(path, source, block, index, ir, &next)
 }
 
-fn parse_scoped_block(path: &str, source: &str, block: &ruby_prism::BlockNode<'_>, index: &LineIndex, ir: &mut AxumIr, scope: &ScopeCtx) -> Result<(), CompileError> {
+pub(crate) fn parse_scoped_block(path: &str, source: &str, block: &ruby_prism::BlockNode<'_>, index: &LineIndex, ir: &mut AxumIr, scope: &ScopeCtx) -> Result<(), CompileError> {
     for child in &prism_util::block_children(block, index, path, source)? {
-        match child.name.as_str() {
-            "resources" => parse_resources_call(path, source, child, index, ir, true, scope)?,
-            "resource" => parse_resources_call(path, source, child, index, ir, false, scope)?,
-            "scope" => parse_scope_call(path, source, child, index, ir, scope)?,
-            "namespace" => parse_namespace_call(path, source, child, index, ir, scope)?,
-            "get" | "post" | "put" | "patch" | "delete" | "head" | "options" => {
-                let method = HttpMethod::from_dsl(&child.name).expect("method");
-                parse_route_decl(path, source, method, child, index, ir, scope)?;
-            }
-            other => return Err(bad_suggest(path, source, &child.loc, "E-AXUM-CTRL", format!("unknown declaration `{other}` inside route scope"), other, ["resources", "resource", "scope", "namespace", "get", "post", "patch", "delete"])),
-        }
+        super::routes_rails::dispatch_routing_call(path, source, child, index, ir, scope, None)?;
     }
     Ok(())
-}
-
-fn parse_params_map(node: &ruby_prism::Node<'_>) -> Option<(Option<String>, BTreeMap<String, String>)> {
-    if let Some(s) = prism_util::as_symbol_or_string(node) { return Some((Some(s), BTreeMap::new())); }
-    let elems: Vec<_> = if let Some(h) = node.as_hash_node() { h.elements().iter().collect() }
-    else if let Some(kh) = node.as_keyword_hash_node() { kh.elements().iter().collect() }
-    else { return None; };
-    let mut map = BTreeMap::new();
-    for e in elems {
-        let a = e.as_assoc_node()?;
-        map.insert(prism_util::as_symbol_or_string(&a.key())?, prism_util::as_symbol_or_string(&a.value())?);
-    }
-    Some((None, map))
 }
 
 pub fn parse_resources_call(path: &str, source: &str, call: &DslCall<'_>, index: &LineIndex, ir: &mut AxumIr, plural: bool, scope: &ScopeCtx) -> Result<(), CompileError> {
     let kw_name = if plural { "resources" } else { "resource" };
     let rname = call.pos.first().and_then(prism_util::as_symbol_or_string).filter(|s| !s.is_empty()).ok_or_else(|| bad_loc(path, source, &call.loc, "E-AXUM-CTRL", format!("`{kw_name}` requires a resource name symbol")))?;
     let valid_actions = if plural { PLURAL_ACTIONS } else { SINGULAR_ACTIONS };
-    let (mut only, mut except, mut ctrl_ov, mut path_seg) = (None, None, None, rname.clone());
-    let (mut def_params, mut act_params, mut res_guard) = (None, BTreeMap::new(), crate::ir_auth::RouteAuthGuard::default());
-    for (k, kloc, v) in &call.kw {
-        match k.as_str() {
-            "only" => only = Some(parse_sym_list(path, source, v, "only")?),
-            "except" => except = Some(parse_sym_list(path, source, v, "except")?),
-            "controller" => ctrl_ov = Some(req_nonempty_sym(path, source, v, "E-AXUM-CTRL", "controller:")?),
-            "path" => path_seg = prism_util::as_string(v).filter(|s| !s.trim().is_empty()).ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-CTRL", "`path:` expects a non-empty string"))?,
-            "params" => {
-                let (d, m) = parse_params_map(v).ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-CTRL", "`params:` expects a params symbol or hash"))?;
-                def_params = d; act_params = m;
-            }
-            other if crate::reader::auth::apply_route_guard_kw(path, source, other, v, &mut res_guard)? => {}
-            other => return Err(bad_suggest(path, source, kloc, "E-AXUM-CTRL", format!("unknown `{kw_name}` option `{other}:`"), other, ["only", "except", "controller", "path", "params", "require_auth", "require_scope", "require_role", "pack"])),
-        }
-    }
-    if only.is_some() && except.is_some() { return Err(bad_loc(path, source, &call.loc, "E-AXUM-CTRL", format!("`{kw_name} :{rname}` cannot specify both `only:` and `except:`"))); }
-    for list in [&only, &except].into_iter().flatten() {
-        for act in list {
-            if !valid_actions.contains(&act.as_str()) { return Err(bad_suggest(path, source, &call.loc, "E-AXUM-CTRL", format!("unknown action `:{act}` in `{kw_name} :{rname}`"), act, valid_actions.iter().copied())); }
-        }
-    }
-    let actions: Vec<&str> = valid_actions.iter().copied().filter(|a| match (&only, &except) {
-        (Some(o), _) => o.iter().any(|x| x == a),
-        (_, Some(e)) => !e.iter().any(|x| x == a),
-        _ => true,
+    let (opts, rextras) = super::routes_rails::parse_resource_opts_with_routing(path, source, call, index, kw_name, &rname, valid_actions)?;
+    let actions: Vec<&str> = valid_actions.iter().copied().filter(|a| match (&opts.only, &opts.except) {
+        (Some(o), _) => o.iter().any(|x| x == a), (_, Some(e)) => !e.iter().any(|x| x == a), _ => true,
     }).collect();
-    let controller = match ctrl_ov { Some(c) => normalize_controller_name(&c), None => normalize_controller_name(&join_sep(&scope.module_prefix, &rname, '/')) };
-    let base = join_url(&scope.path_prefix, &path_seg);
+    let eff_mod = opts.module_ov.as_deref().map(|m| join_sep(&scope.module_prefix, m, '/')).unwrap_or_else(|| scope.module_prefix.clone());
+    let controller = match &opts.ctrl_ov {
+        Some(c) => if !eff_mod.is_empty() && !c.contains('/') && !c.contains("::") { normalize_controller_name(&join_sep(&eff_mod, c, '/')) } else { normalize_controller_name(c) },
+        None => normalize_controller_name(&join_sep(&eff_mod, &rname, '/')),
+    };
+    let is_shallow = scope.shallow && scope.in_resource;
+    let base = join_url(&scope.path_prefix, &opts.path_seg);
+    let member_base = if is_shallow { join_url(&scope.shallow_base, &opts.path_seg) } else { base.clone() };
+    let m_as = if is_shallow { &scope.shallow_as } else { &scope.as_prefix };
     let singular = if plural { singularize(&rname) } else { rname.clone() };
     let line = prism_util::node_span(index, source, &call.loc).line;
-    let param_for = |act: &str| act_params.get(act).cloned().or_else(|| if matches!(act, "create" | "update") { def_params.clone() } else { None });
-    let item_base = if plural { format!("{base}/:id") } else { base.clone() };
-    let item_param = plural.then_some("id");
-
+    let param_for = |act: &str| opts.act_params.get(act).cloned().or_else(|| if matches!(act, "create" | "update") || actions.len() == 1 { opts.def_params.clone() } else { None });
+    let p_name = opts.param_name.as_deref().unwrap_or("id");
+    let item_base = if plural { format!("{member_base}/:{p_name}") } else { member_base.clone() };
+    let item_param = plural.then_some(p_name);
+    let mut eff_constraints = scope.constraints.clone();
+    eff_constraints.merge(&rextras.constraints);
     for act in &actions {
-        let push_rt = |ir: &mut AxumIr, method: HttpMethod, rpath: String| ir.pending_routes.push(PendingControllerRoute {
-            method, path: rpath, controller: controller.clone(), action: (*act).to_string(),
-            inline_body: None, params: param_for(act), description: None, auth_guard: res_guard.clone(), line, diag_path: path.to_string(),
-        });
-        let push_h = |ir: &mut AxumIr, fn_name: String, pattern: String, ep: Option<&str>| {
-            let mut params = scope.parent_params.clone();
+        let target_act = opts.target_action(act).to_string();
+        let push_rt = |ir: &mut AxumIr, method: HttpMethod, rpath: String| {
+            opts.record_action_meta(ir, act, method, &rpath);
+            super::routes_rails::record_route_constraint(ir, method, &rpath, eff_constraints.clone());
+            ir.pending_routes.push(PendingControllerRoute { method, path: rpath, controller: controller.clone(), action: target_act.clone(), inline_body: None, params: param_for(act), description: opts.desc_for(act), auth_guard: opts.guard.clone(), line, diag_path: path.to_string() });
+        };
+        let push_h = |ir: &mut AxumIr, fn_name: String, pattern: String, base_params: &[String], ep: Option<&str>| {
+            let mut params = base_params.to_vec();
             if let Some(p) = ep { params.push(p.to_string()); }
             ir.path_helpers.push(PathHelperSpec { fn_name, pattern, params });
         };
+        let empty_params: &[String] = &[];
+        let mp = if is_shallow { empty_params } else { &scope.parent_params };
         match *act {
-            "index" => { push_rt(ir, HttpMethod::Get, base.clone()); push_h(ir, format!("{}_path", join_sep(&scope.as_prefix, &rname, '_')), base.clone(), None); }
-            "new" => { let p = format!("{base}/new"); push_rt(ir, HttpMethod::Get, p.clone()); push_h(ir, format!("new_{}_path", join_sep(&scope.as_prefix, &singular, '_')), p, None); }
+            "index" => { push_rt(ir, HttpMethod::Get, base.clone()); push_h(ir, format!("{}_path", join_sep(&scope.as_prefix, &rname, '_')), base.clone(), &scope.parent_params, None); }
+            "new" => { let p = format!("{base}/new"); push_rt(ir, HttpMethod::Get, p.clone()); push_h(ir, format!("new_{}_path", join_sep(&scope.as_prefix, &singular, '_')), p, &scope.parent_params, None); }
             "create" => push_rt(ir, HttpMethod::Post, base.clone()),
-            "show" => { push_rt(ir, HttpMethod::Get, item_base.clone()); push_h(ir, format!("{}_path", join_sep(&scope.as_prefix, &singular, '_')), item_base.clone(), item_param); }
-            "edit" => { let p = format!("{item_base}/edit"); push_rt(ir, HttpMethod::Get, p.clone()); push_h(ir, format!("edit_{}_path", join_sep(&scope.as_prefix, &singular, '_')), p, item_param); }
+            "show" => { push_rt(ir, HttpMethod::Get, item_base.clone()); push_h(ir, format!("{}_path", join_sep(m_as, &singular, '_')), item_base.clone(), mp, item_param); }
+            "edit" => { let p = format!("{item_base}/edit"); push_rt(ir, HttpMethod::Get, p.clone()); push_h(ir, format!("edit_{}_path", join_sep(m_as, &singular, '_')), p, mp, item_param); }
             "update" => { push_rt(ir, HttpMethod::Patch, item_base.clone()); push_rt(ir, HttpMethod::Put, item_base.clone()); }
             "destroy" => push_rt(ir, HttpMethod::Delete, item_base.clone()),
             _ => {}
         }
     }
-
-    if let Some(ref block) = call.block {
+    if call.block.is_some() || !rextras.concerns.is_empty() {
         let mut child_scope = scope.clone();
-        if plural { let pid = format!("{singular}_id"); child_scope.path_prefix = format!("{base}/:{pid}"); child_scope.parent_params.push(pid); }
-        else { child_scope.path_prefix = base.clone(); }
-        child_scope.as_prefix = join_sep(&scope.as_prefix, &singular, '_');
-        for child in &prism_util::block_children(block, index, path, source)? {
-            match child.name.as_str() {
-                "resources" => parse_resources_call(path, source, child, index, ir, true, &child_scope)?,
-                "resource" => parse_resources_call(path, source, child, index, ir, false, &child_scope)?,
-                "member" | "collection" => {
-                    let is_member = child.name == "member";
-                    let Some(ref mblk) = child.block else { return Err(bad_loc(path, source, &child.loc, "E-AXUM-CTRL", format!("`{}` requires a `do ... end` block", child.name))); };
-                    for mc in &prism_util::block_children(mblk, index, path, source)? {
-                        let Some(method) = HttpMethod::from_dsl(&mc.name) else { return Err(bad_loc(path, source, &mc.loc, "E-AXUM-CTRL", format!("expected HTTP verb inside `{}`", child.name))); };
-                        let act = mc.pos.first().and_then(prism_util::as_symbol_or_string).ok_or_else(|| bad_loc(path, source, &mc.loc, "E-AXUM-CTRL", format!("`{}` requires an action symbol", mc.name)))?;
-                        let rpath = if is_member { format!("{item_base}/{act}") } else { format!("{base}/{act}") };
-                        let mut mguard = res_guard.clone();
-                        mguard.merge_override(&crate::reader::auth::extract_route_guard_from_call(path, source, mc)?);
-                        ir.pending_routes.push(PendingControllerRoute {
-                            method, path: rpath.clone(), controller: controller.clone(), action: act.clone(),
-                            inline_body: None, params: mc.kw_get("params").and_then(prism_util::as_symbol_or_string),
-                            description: None, auth_guard: mguard, line: prism_util::node_span(index, source, &mc.loc).line, diag_path: path.to_string(),
-                        });
-                        let mut hparams = scope.parent_params.clone();
-                        if is_member && plural { hparams.push("id".to_string()); }
-                        ir.path_helpers.push(PathHelperSpec {
-                            fn_name: format!("{act}_{}_path", join_sep(&scope.as_prefix, if is_member { &singular } else { &rname }, '_')),
-                            pattern: rpath, params: hparams,
-                        });
-                    }
-                }
-                other => return Err(bad_suggest(path, source, &child.loc, "E-AXUM-CTRL", format!("unknown declaration `{other}` inside `{kw_name}`"), other, ["resources", "resource", "member", "collection"])),
+        child_scope.module_prefix = eff_mod;
+        child_scope.in_resource = true;
+        child_scope.constraints = eff_constraints;
+        if let Some(sh) = rextras.shallow { child_scope.shallow = sh; if sh && !scope.in_resource { child_scope.shallow_base = scope.path_prefix.clone(); child_scope.shallow_as = scope.as_prefix.clone(); } }
+        if plural {
+            let pid = opts.param_name.clone().unwrap_or_else(|| format!("{singular}_id"));
+            child_scope.path_prefix = format!("{member_base}/:{pid}");
+            if is_shallow { child_scope.parent_params = vec![pid]; } else { child_scope.parent_params.push(pid); }
+        } else { child_scope.path_prefix = member_base.clone(); if is_shallow { child_scope.parent_params.clear(); } }
+        child_scope.as_prefix = join_sep(m_as, &singular, '_');
+        let mut member_scope = scope.clone();
+        if is_shallow { member_scope.as_prefix = scope.shallow_as.clone(); member_scope.parent_params.clear(); }
+        let res_ctx = super::routes_rails::ResourceBlockCtx { plural, base, item_base, controller, singular, rname, guard: opts.guard, member_scope, col_scope: scope.clone() };
+        if !rextras.concerns.is_empty() { super::routes_rails::expand_concern_names(path, source, &call.loc, &rextras.concerns, ir, &child_scope, Some(&res_ctx))?; }
+        if let Some(ref block) = call.block {
+            for child in &prism_util::block_children(block, index, path, source)? {
+                super::routes_rails::dispatch_routing_call(path, source, child, index, ir, &child_scope, Some(&res_ctx))?;
             }
         }
     }
     Ok(())
 }
 
+pub(crate) fn scope_body_locals(ir: &AxumIr, body: String, locals: &[LayoutLocalSpec], defs: &BTreeMap<String, &ControllerDefSpec>, parts: &mut Vec<String>, bound: &mut BTreeSet<String>) -> String {
+    if locals.is_empty() || !controllers_rails::action_renders_html(&body) { return body; }
+    let (scoped, active) = controllers_inline::prune_and_scope_layout_locals(ir, &body, locals, defs);
+    if active.is_empty() { return scoped; }
+    let fresh: Vec<&LayoutLocalSpec> = active.iter().filter(|l| bound.insert(l.name.clone())).collect();
+    let raw = fresh.iter().map(|l| format!("{} = {}", l.name, l.expr)).collect::<Vec<_>>().join("\n");
+    let exp = controllers_inline::expand_controller_defs(&raw, defs, 0);
+    if !exp.trim().is_empty() { parts.push(exp); }
+    let names: Vec<String> = active.iter().map(|l| l.name.clone()).collect();
+    controllers_rails::merge_locals(&scoped, &names)
+}
+
 /// Validate all controllers and lower deferred resource/controller routes into `ir.routes`.
 pub fn lower_controllers_and_resources(path: &str, ir: &mut AxumIr) -> Result<(), CompileError> {
+    crate::reader::cp5c::expand_concerns_and_inherit(path, ir)?;
     controllers_rails::inherit_application_controller(ir);
+    super::controllers_filters::inherit_filters(ir);
+    let pending_skips = ir.cp5c.pending_skips.clone();
+    let resolve_ctrl = |name: &str, ctrls: &[ControllerSpec]| -> Option<String> {
+        if ctrls.iter().any(|c| c.name == name) { return Some(name.to_string()); }
+        let pl = controllers_rails::pluralize(name);
+        ctrls.iter().any(|c| c.name == pl).then_some(pl)
+    };
     let mut referenced_actions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for pr in &ir.pending_routes {
-        if !pr.action.is_empty() { referenced_actions.entry(pr.controller.clone()).or_default().insert(pr.action.clone()); }
+        if !pr.action.is_empty() {
+            let target = resolve_ctrl(&pr.controller, &ir.controllers).unwrap_or_else(|| pr.controller.clone());
+            referenced_actions.entry(target).or_default().insert(pr.action.clone());
+        }
     }
     for ctrl in &ir.controllers {
         let def_map: BTreeMap<String, &ControllerDefSpec> = ctrl.defs.iter().map(|d| (d.name.clone(), d)).collect();
@@ -500,10 +520,7 @@ pub fn lower_controllers_and_resources(path: &str, ir: &mut AxumIr) -> Result<()
         }
         let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for d in &ctrl.defs {
-            let parsed = ruby_prism::parse(d.body_source.as_bytes());
-            let mut finder = BareCallFinder { calls: BTreeSet::new() };
-            ruby_prism::Visit::visit(&mut finder, &parsed.node());
-            graph.insert(d.name.clone(), finder.calls.into_iter().filter(|c| def_map.contains_key(c)).collect());
+            graph.insert(d.name.clone(), controllers_inline::collect_def_calls(&d.body_source, &d.params, &def_map));
         }
         let (mut visiting, mut visited) = (BTreeSet::new(), BTreeSet::new());
         for d in &ctrl.defs {
@@ -513,61 +530,58 @@ pub fn lower_controllers_and_resources(path: &str, ir: &mut AxumIr) -> Result<()
                 }
             }
         }
+        super::controllers_filters::validate_controller_filters(path, ctrl, &def_map, &known_actions)?;
     }
 
     for pr in std::mem::take(&mut ir.pending_routes) {
-        let Some(ctrl) = ir.controllers.iter().find(|c| c.name == pr.controller) else {
+        let resolved_name = resolve_ctrl(&pr.controller, &ir.controllers);
+        let Some(ctrl) = resolved_name.as_deref().and_then(|n| ir.controllers.iter().find(|c| c.name == n)) else {
             return Err(line_err(&pr.diag_path, pr.line, "E-AXUM-CTRL", format!("route `{} {}` references missing controller `{}`", pr.method.as_upper(), pr.path, pr.controller)));
         };
-        let def_map: BTreeMap<String, &str> = ctrl.defs.iter().map(|d| (d.name.clone(), d.body_source.as_str())).collect();
+        let def_map: BTreeMap<String, &ControllerDefSpec> = ctrl.defs.iter().map(|d| (d.name.clone(), d)).collect();
         let action_body = match pr.inline_body {
             Some(inline) => inline,
-            None => (*def_map.get(&pr.action).ok_or_else(|| line_err(&pr.diag_path, pr.line, "E-AXUM-CTRL", format!("route `{} {}` references missing action `def {}` on controller `{}`", pr.method.as_upper(), pr.path, pr.action, ctrl.raw_name)))?).to_string(),
+            None => def_map.get(&pr.action).ok_or_else(|| line_err(&pr.diag_path, pr.line, "E-AXUM-CTRL", format!("route `{} {}` references missing action `def {}` on controller `{}`", pr.method.as_upper(), pr.path, pr.action, ctrl.raw_name)))?.body_source.clone(),
         };
-        let mut inlined_action = inline_helper_calls(&action_body, &def_map, 0);
-        let inject_layout_locals = !ctrl.layout_locals.is_empty()
-            && controllers_rails::action_renders_html(&inlined_action);
+        let route_skips = pending_skips.get(&crate::ir_cp5c::Cp5cConfig::route_key(pr.method, &pr.path)).cloned().unwrap_or_default();
+        let inlined_action = controllers_inline::expand_controller_defs(&action_body, &def_map, 0);
         let mut parts = Vec::new();
-        if inject_layout_locals {
-            parts.push(ctrl.layout_locals.iter().map(|l| format!("{} = {}", l.name, l.expr)).collect::<Vec<_>>().join("\n"));
-        }
+        let mut bound_locals = BTreeSet::new();
         for ba in &ctrl.before_actions {
             let applies = match (&ba.only, &ba.except) { (Some(o), _) => o.iter().any(|x| x == &pr.action), (_, Some(e)) => !e.iter().any(|x| x == &pr.action), _ => true };
-            if applies && !controllers_rails::skip_applies(&ctrl.skip_before_actions, &ba.method, &pr.action) {
-                if let Some(b) = def_map.get(&ba.method) {
-                    let inlined = inline_helper_calls(b, &def_map, 0);
-                    let inlined = match &ba.provides {
-                        Some(var) => {
-                            if inlined.trim().is_empty() {
-                                return Err(line_err(&pr.diag_path, ba.line, "E-AXUM-CTRL", format!("`before_action :{}` declares `provides: :{var}` but has an empty body", ba.method)));
-                            }
-                            controllers_rails::bind_provided(&inlined, var)
+            if applies && !route_skips.contains(&ba.method) && !controllers_rails::skip_applies(&ctrl.skip_before_actions, &ba.method, &pr.action) {
+                let Some(b) = def_map.get(&ba.method) else {
+                    return Err(line_err(&pr.diag_path, ba.line, "E-AXUM-CTRL", format!("`before_action :{}` in controller `{}` references missing `def {}`", ba.method, ctrl.raw_name, ba.method)));
+                };
+                let inlined = controllers_inline::expand_controller_defs(&b.body_source, &def_map, 0);
+                let inlined = match &ba.provides {
+                    Some(var) => {
+                        if inlined.trim().is_empty() {
+                            return Err(line_err(&pr.diag_path, ba.line, "E-AXUM-CTRL", format!("`before_action :{}` declares `provides: :{var}` but has an empty body", ba.method)));
                         }
-                        None => inlined,
-                    };
-                    if !inlined.trim().is_empty() { parts.push(inlined); }
-                }
+                        controllers_rails::bind_provided(&inlined, var)
+                    }
+                    None => super::controllers_filters::desugar_filter_early_returns(&inlined),
+                };
+                let inlined = scope_body_locals(ir, inlined, &ctrl.layout_locals, &def_map, &mut parts, &mut bound_locals);
+                if !inlined.trim().is_empty() { parts.push(inlined); }
             }
         }
-        if inject_layout_locals {
-            let names: Vec<String> = ctrl.layout_locals.iter().map(|l| l.name.clone()).collect();
-            inlined_action = controllers_rails::merge_locals(&inlined_action, &names);
-        }
-        if !inlined_action.trim().is_empty() { parts.push(inlined_action); }
-        let combined = format!("do\n{}\nend", parts.join("\n"));
+        let (combined, filter_chain) = super::controllers_filters::resolve_route_combined_and_chain(ir, ctrl, &pr.action, &def_map, &route_skips, parts, inlined_action, &mut bound_locals);
         let mut auth_guard = crate::ir_auth::RouteAuthGuard::default();
         for cg in &ctrl.auth_guards { if cg.applies_to(&pr.action) { auth_guard.merge_override(&cg.guard); } }
         auth_guard.merge_override(&pr.auth_guard);
-        let params = pr.params.clone().or_else(|| ctrl.action_params.get(&pr.action).cloned());
+        let params = pr.params.clone().or_else(|| ctrl.action_params.get(&pr.action).cloned()); let route_key = crate::ir_cp5c::Cp5cConfig::route_key(pr.method, &pr.path);
+        let cache = ir.cp5c.pending_caches.get(&route_key).copied().unwrap_or_default();
         ir.routes.push(RouteSpec {
             method: pr.method, path: pr.path, params, description: pr.description,
             renders_view: extract_render_view(&combined), body_source: combined,
             declared_effects: None, inferred_effects: Vec::new(), auth_guard, line: pr.line,
+            cache, skip_actions: route_skips, controller: Some(ctrl.name.clone()),
         });
+        if let Some(chain) = filter_chain { ir.cp5c.route_filters.insert(route_key, chain); }
     }
-
     let mut seen_helpers = BTreeSet::new();
     ir.path_helpers.retain(|h| seen_helpers.insert(h.fn_name.clone()));
     Ok(())
 }
-

@@ -164,16 +164,28 @@ pub fn parse_sql_surface<'a>(
 pub(crate) struct ClapBodyExt<'a> {
     sql: Option<&'a SqlSurface>,
     allow_db: bool,
+    allow_net: bool,
+    uses_http_client: Cell<bool>,
     effects: Cell<EffectMask>,
 }
 
 impl<'a> ClapBodyExt<'a> {
-    pub fn new(sql: Option<&'a SqlSurface>, allow_db: bool) -> Self {
-        Self { sql, allow_db, effects: Cell::new(EffectMask::EMPTY) }
+    pub fn new(sql: Option<&'a SqlSurface>, allow_db: bool, allow_net: bool) -> Self {
+        Self {
+            sql,
+            allow_db,
+            allow_net,
+            uses_http_client: Cell::new(false),
+            effects: Cell::new(EffectMask::EMPTY),
+        }
     }
 
     pub fn recorded_effects(&self) -> EffectMask {
         self.effects.get()
+    }
+
+    pub fn uses_http_client(&self) -> bool {
+        self.uses_http_client.get()
     }
 
     fn record_effect(&self, mask: EffectMask) {
@@ -184,6 +196,23 @@ impl<'a> ClapBodyExt<'a> {
 impl BodyExtension for ClapBodyExt<'_> {
     fn refused_builtin(&self, name: &str) -> Option<&'static str> {
         ClapBodyExtension.refused_builtin(name)
+    }
+
+    fn handles_bare_call(&self, name: &str) -> bool {
+        crate::http_client::handles_bare_call(name)
+    }
+
+    fn lower_bare_call(
+        &self,
+        ctx: &mut BodyExtCtx<'_>,
+        call: &ExtCall<'_>,
+    ) -> Result<Option<(String, Type)>, CompileError> {
+        if let Some(lowered) = crate::http_client::lower_bare_call(ctx, call, self.allow_net)? {
+            self.uses_http_client.set(true);
+            self.record_effect(lowered.effects);
+            return Ok(Some((lowered.code, lowered.ty)));
+        }
+        Ok(None)
     }
 
     fn handles_receiver_call(&self, name: &str) -> bool {
@@ -222,6 +251,7 @@ impl BodyExtension for ClapBodyExt<'_> {
             let raw = db_call_expr(recv_code, &q.name, &fields);
             let (code, ty) = match &q.returns {
                 QueryReturn::Scalar(s) => (raw, Type::Scalar(*s)),
+                QueryReturn::OptionalScalar(s) => (raw, Type::opt(Type::Scalar(*s))),
                 QueryReturn::Record(_) | QueryReturn::OptionalRecord(_) | QueryReturn::ListRecord(_) => (
                     format!("serde_json::to_string(&({raw})).map_err(|e| e.to_string())?"),
                     Type::string(),
@@ -351,10 +381,22 @@ pub fn append_cargo_deps(ir: &CliIr, deps: &mut Vec<String>) {
     if ir.uses_sqlite_runtime && !declared.contains("rusqlite") && added.insert("rusqlite") {
         deps.push(r#"rusqlite = { version = "0.42", features = ["bundled"] }"#.to_string());
     }
+    if ir.uses_crypto_aead_runtime {
+        if !declared.contains("ring") && added.insert("ring") {
+            deps.push(r#"ring = "0.17""#.to_string());
+        }
+        if !declared.contains("base64") && added.insert("base64") {
+            deps.push(r#"base64 = "0.22""#.to_string());
+        }
+    }
 }
 
 /// Emit `mod db;`, zero-unsafe `r2r_block_on`, embedded file constants, and stdlib runtime helpers.
 pub fn emit_preamble(o: &mut Vec<String>, ir: &CliIr) {
+    if ir.uses_http_client {
+        o.push("mod http_client;".to_string());
+        o.push(String::new());
+    }
     if has_db(ir) {
         o.push("mod db;".to_string());
         o.push(String::new());
@@ -365,15 +407,34 @@ pub fn emit_preamble(o: &mut Vec<String>, ir: &CliIr) {
         o.push(r2r_core::emit_embedded_file_consts(&ir.embedded_files).trim_end().to_string());
         o.push(String::new());
     }
+    let runtime_memchr = !ir.stdlib_runtime.is_empty() && ir.uses_memchr();
     if !ir.stdlib_runtime.is_empty() {
-        o.push(r2r_core::emit_stdlib_runtime(&ir.stdlib_runtime).trim_end().to_string());
+        let rt = if runtime_memchr {
+            let mut tags = ir.stdlib_runtime.clone();
+            tags.insert("memchr".to_string());
+            r2r_core::emit_stdlib_runtime(&tags)
+        } else {
+            r2r_core::emit_stdlib_runtime(&ir.stdlib_runtime)
+        };
+        o.push(rt.trim_end().to_string());
         o.push(String::new());
     }
     if !ir.law_stdlib_runtime.is_empty() {
-        let law_rt = r2r_core::emit_stdlib_runtime(&ir.law_stdlib_runtime)
-            .replace("#[allow(dead_code)]\n", "#[cfg(test)]\n#[allow(dead_code)]\n");
-        o.push(law_rt.trim_end().to_string());
-        o.push(String::new());
+        let mut law_tags = ir.law_stdlib_runtime.clone();
+        let main_has_find = runtime_memchr
+            || ["json_read", "json_fast", "json_scan", "stream_line", "par_line", "memchr"]
+                .iter().any(|t| ir.stdlib_runtime.contains(*t));
+        let main_has_io_buf = ["io_buffered", "par_line", "json_fast", "json_scan"]
+            .iter().any(|t| ir.stdlib_runtime.contains(*t));
+        if main_has_find { law_tags.insert("no_find_byte".to_string()); }
+        else if ir.uses_memchr() { law_tags.insert("memchr".to_string()); }
+        if main_has_io_buf { law_tags.insert("no_io_buffered".to_string()); }
+        let raw_law = r2r_core::emit_stdlib_runtime(&law_tags);
+        if !raw_law.trim().is_empty() {
+            let law_rt = raw_law.replace("#[allow(dead_code)]\n", "#[cfg(test)]\n#[allow(dead_code)]\n");
+            o.push(law_rt.trim_end().to_string());
+            o.push(String::new());
+        }
     }
 }
 

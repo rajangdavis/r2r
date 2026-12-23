@@ -12,8 +12,8 @@ fn assert_error_code(src: &str, expected_code: &str) {
     );
 }
 
-const TRAX_AUTH_SPEC: &str = r#"
-core "trax_auth", version: "0.1.0" do
+const SOKURYU_AUTH_SPEC: &str = r#"
+core "sokuryu_auth", version: "0.1.0" do
   set :profile, :no_std_core
   set :rust, :none
 
@@ -181,6 +181,8 @@ end
     assert_eq!(ir.bitflags[1].flags[1].bit, 1);
 
     let files = ZeroCoreDomain.emit("flags_only.rbst", spec).expect("emits");
+    let cargo = files.get("Cargo.toml").expect("Cargo.toml");
+    assert!(!cargo.contains("ct-barriers"), "non-crypto zero-core crate must remain zero-dep");
     let lib = files.get("src/lib.rs").expect("lib.rs");
     assert!(lib.contains("pub struct Perm(pub u64);"));
     assert!(lib.contains("pub const EMPTY: Self = Self(0);"));
@@ -269,8 +271,12 @@ end
 }
 
 #[test]
-fn live_rustc_no_std_trax_auth_kernel_crypto_vectors_and_bitflags() {
-    let files = ZeroCoreDomain.emit("trax_auth.rbst", TRAX_AUTH_SPEC).expect("trax_auth emits");
+fn live_rustc_no_std_sokuryu_auth_kernel_crypto_vectors_and_bitflags() {
+    let files = ZeroCoreDomain.emit("sokuryu_auth.rbst", SOKURYU_AUTH_SPEC).expect("sokuryu_auth emits");
+    let cargo_toml = files.get("Cargo.toml").expect("Cargo.toml");
+    assert!(cargo_toml.contains(r#"default = ["ct-barriers"]"#), "crypto zero-core must default-enable ct-barriers:\n{cargo_toml}");
+    assert!(cargo_toml.contains(r#"subtle = { version = "2", default-features = false, optional = true }"#), "missing subtle:\n{cargo_toml}");
+    assert!(cargo_toml.contains(r#"zeroize = { version = "1", default-features = false, optional = true }"#), "missing zeroize:\n{cargo_toml}");
     let lib_rs = files.get("src/lib.rs").expect("src/lib.rs");
     let laws_rs = files.get("tests/laws.rs").expect("tests/laws.rs");
 
@@ -282,10 +288,10 @@ fn live_rustc_no_std_trax_auth_kernel_crypto_vectors_and_bitflags() {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("r2r_zero_trax_auth_{}_{}", std::process::id(), nanos));
+    let dir = std::env::temp_dir().join(format!("r2r_zero_sokuryu_auth_{}_{}", std::process::id(), nanos));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let lib_path = dir.join("lib.rs");
-    let rlib_path = dir.join("libtrax_auth.rlib");
+    let rlib_path = dir.join("libsokuryu_auth.rlib");
     let driver_path = dir.join("driver.rs");
     let driver_bin = dir.join("driver_bin");
     let laws_path = dir.join("laws.rs");
@@ -294,7 +300,7 @@ fn live_rustc_no_std_trax_auth_kernel_crypto_vectors_and_bitflags() {
     std::fs::write(&laws_path, laws_rs).expect("write laws.rs");
 
     let driver_src = r#"
-use trax_auth::*;
+use sokuryu_auth::*;
 
 fn hex32(bytes: [u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -334,6 +340,8 @@ fn rfc_4231_hmac_sha256_vectors_and_ct_eq() {
     let mut flipped = mac1;
     flipped[31] ^= 0x01;
     assert!(!verify_hmac(key1, data1, flipped));
+    assert!(__r2r_crypto::ct_eq_32(&mac1, &mac1));
+    assert!(!__r2r_crypto::ct_eq_32(&mac1, &flipped));
     assert!(!__r2r_crypto::ct_eq(&mac1, &mac1[..31]));
     assert!(__r2r_crypto::ct_eq(b"", b""));
 
@@ -385,7 +393,7 @@ fn bitflags_and_rate_limit_bucket_behavior() {
 
     // 1. Compile emitted #![no_std] lib.rs with -D warnings
     let out_lib = std::process::Command::new("rustc")
-        .args(["--edition", "2021", "--crate-type", "lib", "--crate-name", "trax_auth", "-D", "warnings"])
+        .args(["--edition", "2021", "--crate-type", "lib", "--crate-name", "sokuryu_auth", "-D", "warnings"])
         .arg(&lib_path)
         .arg("-o")
         .arg(&rlib_path)
@@ -403,7 +411,7 @@ fn bitflags_and_rate_limit_bucket_behavior() {
         .args(["--edition", "2021", "--test", "-D", "warnings"])
         .arg(&driver_path)
         .arg("--extern")
-        .arg(format!("trax_auth={}", rlib_path.display()))
+        .arg(format!("sokuryu_auth={}", rlib_path.display()))
         .arg("-o")
         .arg(&driver_bin)
         .output()
@@ -426,7 +434,7 @@ fn bitflags_and_rate_limit_bucket_behavior() {
         .args(["--edition", "2021", "--test", "-D", "warnings"])
         .arg(&laws_path)
         .arg("--extern")
-        .arg(format!("trax_auth={}", rlib_path.display()))
+        .arg(format!("sokuryu_auth={}", rlib_path.display()))
         .arg("-o")
         .arg(&laws_bin)
         .output()
@@ -450,7 +458,7 @@ fn bitflags_and_rate_limit_bucket_behavior() {
 
 #[test]
 fn lower_ir_round_trip_with_bitflags_and_crypto() {
-    let module = lower_to_ir("trax_auth.rbst", TRAX_AUTH_SPEC).expect("lower_to_ir succeeds");
+    let module = lower_to_ir("sokuryu_auth.rbst", SOKURYU_AUTH_SPEC).expect("lower_to_ir succeeds");
     assert!(module.no_std);
     let scope_struct = module.structs.iter().find(|s| s.name == "Scope").expect("Scope struct lowered");
     assert_eq!(scope_struct.fields.len(), 1);
@@ -469,4 +477,95 @@ fn lower_ir_round_trip_with_bitflags_and_crypto() {
     let hash_fn = module.functions.iter().find(|f| f.name == "hash_abc").expect("hash_abc fn");
     let has_sha = hash_fn.body.iter().any(|s| matches!(s, IrStmt::Expr(IrExpr::Call { func, .. }) if func == "crypto::sha256"));
     assert!(has_sha, "expected crypto::sha256 call in hash_abc");
+}
+
+#[test]
+fn live_cargo_ct_barriers_subtle_and_zeroize_compile_and_pass_laws() {
+    let files = ZeroCoreDomain.emit("sokuryu_auth.rbst", SOKURYU_AUTH_SPEC).expect("emits");
+    let dir = std::env::temp_dir().join(format!(
+        "r2r_zero_dsl_ct_barriers_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (rel, content) in &files {
+        let full = dir.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, content).expect("write emitted file");
+    }
+    let lock = r#"version = 4
+
+[[package]]
+name = "sokuryu_auth"
+version = "0.1.0"
+dependencies = [
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "subtle"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+"#;
+    std::fs::write(dir.join("Cargo.lock"), lock).expect("write Cargo.lock");
+    let ct_test = r#"use sokuryu_auth::{__r2r_crypto, mac_rfc4231_tc1, mac_rfc4231_tc6, verify_hmac};
+
+#[test]
+fn ct_barriers_executes_subtle_and_zeroize_paths() {
+    let key1 = [0x0bu8; 20];
+    let data1 = *b"Hi There";
+    let mac1 = mac_rfc4231_tc1(key1, data1);
+    assert!(verify_hmac(key1, data1, mac1));
+    let mut flipped = mac1;
+    flipped[31] ^= 0x01;
+    assert!(!verify_hmac(key1, data1, flipped));
+    assert!(__r2r_crypto::ct_eq_32(&mac1, &mac1));
+    assert!(!__r2r_crypto::ct_eq_32(&mac1, &flipped));
+    assert!(__r2r_crypto::ct_eq(&mac1, &mac1));
+    assert!(!__r2r_crypto::ct_eq(&mac1, &flipped));
+    assert!(!__r2r_crypto::ct_eq(&mac1, &mac1[..31]));
+    assert!(__r2r_crypto::ct_eq(b"", b""));
+    let mac6 = mac_rfc4231_tc6([0xaau8; 131], *b"Test Using Larger Than Block-Size Key - Hash Key First");
+    assert_eq!(mac6[0], 0x60);
+    assert_eq!(mac6[31], 0x54);
+}
+"#;
+    std::fs::write(dir.join("tests/ct_barriers_runtime.rs"), ct_test).expect("write ct_barriers_runtime.rs");
+
+    let target_dir = std::env::temp_dir().join("r2r_zero_dsl_ct_barriers_target");
+    let run = |offline: bool| {
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.args(["test", "--locked"]);
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("--manifest-path")
+            .arg(dir.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .env("RUSTFLAGS", "-Dwarnings");
+        cmd.output().expect("invoke cargo test")
+    };
+    let mut out = run(true);
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("--offline") || err.contains("no matching package named") {
+            out = run(false);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "ct-barriers cargo test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

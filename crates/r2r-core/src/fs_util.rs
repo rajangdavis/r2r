@@ -113,6 +113,59 @@ pub fn write_emitted_bytes(
     Ok(report)
 }
 
+/// Reads valid relative artifact paths from `r2r-manifest.json` in `out_dir`, if present.
+pub fn read_manifest_artifact_paths(out_dir: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(out_dir.join("r2r-manifest.json")) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("artifacts").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| item.get("path").and_then(|v| v.as_str()))
+        .filter(|p| validate_rel_path(p).is_ok())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Removes previously emitted files not present in the current emit, pruning empty parent dirs.
+pub fn prune_stale_emitted_files(
+    out_dir: &Path,
+    prev_paths: &[String],
+    current_text: &BTreeMap<String, String>,
+    current_bin: &BTreeMap<String, Vec<u8>>,
+) -> io::Result<usize> {
+    let mut removed = 0;
+    for rel in prev_paths {
+        if validate_rel_path(rel).is_err()
+            || rel == "Cargo.lock"
+            || current_text.contains_key(rel)
+            || current_bin.contains_key(rel)
+        {
+            continue;
+        }
+        let dest = out_dir.join(rel);
+        if dest.is_file() {
+            fs::remove_file(&dest)?;
+            removed += 1;
+        }
+        let mut dir = dest.parent();
+        while let Some(parent) = dir {
+            if parent == out_dir || !parent.starts_with(out_dir) {
+                break;
+            }
+            match fs::remove_dir(parent) {
+                Ok(()) => dir = parent.parent(),
+                Err(_) => break,
+            }
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +272,66 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(!dir.join("assets/ok.bin").exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prunes_stale_emitted_files_and_empty_dirs_preserving_unchanged_and_untracked() {
+        let dir = fresh_temp_dir("prune");
+        fs::create_dir_all(dir.join("src/old")).unwrap();
+        fs::create_dir_all(dir.join("target/debug")).unwrap();
+        fs::create_dir_all(dir.join("db")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(dir.join("src/old/mod.rs"), "pub fn old() {}\n").unwrap();
+        fs::write(dir.join("stale.txt"), "stale").unwrap();
+        fs::write(dir.join("Cargo.lock"), "# lock").unwrap();
+        fs::write(dir.join("target/debug/app"), b"bin").unwrap();
+        fs::write(dir.join("db/dev.sqlite3"), b"sqlite").unwrap();
+        fs::write(
+            dir.join("r2r-manifest.json"),
+            r#"{"artifacts":[{"path":"Cargo.toml"},{"path":"src/main.rs"},{"path":"src/old/mod.rs"},{"path":"stale.txt"}]}"#,
+        ).unwrap();
+
+        let prev = read_manifest_artifact_paths(&dir);
+        assert_eq!(prev, vec!["Cargo.toml", "src/main.rs", "src/old/mod.rs", "stale.txt"]);
+        let mtime_before = fs::metadata(dir.join("src/main.rs")).unwrap().modified().unwrap();
+
+        let mut cur = BTreeMap::new();
+        cur.insert("Cargo.toml".to_string(), "[package]\nname = \"demo\"\n".to_string());
+        cur.insert("src/main.rs".to_string(), "fn main() {}\n".to_string());
+        let r = write_emitted_files(&dir, &cur).unwrap();
+        assert_eq!(r, WriteReport { written: 0, unchanged: 2 });
+
+        let removed = prune_stale_emitted_files(&dir, &prev, &cur, &BTreeMap::new()).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!dir.join("src/old/mod.rs").exists());
+        assert!(!dir.join("src/old").exists());
+        assert!(!dir.join("stale.txt").exists());
+        assert_eq!(fs::metadata(dir.join("src/main.rs")).unwrap().modified().unwrap(), mtime_before);
+        assert!(dir.join("Cargo.lock").exists());
+        assert!(dir.join("target/debug/app").exists());
+        assert!(dir.join("db/dev.sqlite3").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_manifest_and_prune_ignore_missing_invalid_and_traversal_paths() {
+        let dir = fresh_temp_dir("prune_safe");
+        assert!(read_manifest_artifact_paths(&dir).is_empty());
+        fs::write(dir.join("r2r-manifest.json"), "{not json").unwrap();
+        assert!(read_manifest_artifact_paths(&dir).is_empty());
+        fs::write(
+            dir.join("r2r-manifest.json"),
+            r#"{"artifacts":[{"path":"../escape.rs"},{"path":"/abs.rs"},{"path":"src/ok.rs"}]}"#,
+        ).unwrap();
+        assert_eq!(read_manifest_artifact_paths(&dir), vec!["src/ok.rs"]);
+
+        fs::write(dir.join("Cargo.lock"), "# lock").unwrap();
+        let bad = vec!["../escape.rs".to_string(), "/abs.rs".to_string(), "Cargo.lock".to_string()];
+        let removed = prune_stale_emitted_files(&dir, &bad, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        assert_eq!(removed, 0);
+        assert!(dir.join("Cargo.lock").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

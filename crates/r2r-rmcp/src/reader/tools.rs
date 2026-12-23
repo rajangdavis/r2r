@@ -179,6 +179,7 @@ pub fn parse_tool_call(
         Some(n) => parse_type_node(path, source, n, lookup)?.1,
         None => Type::string(),
     };
+    crate::reader::secret_check::validate_tool_secret_return(path, source, call, &returns, output.as_deref(), params_map)?;
     let annotations = ToolAnnotations {
         read_only: call.kw_get("read_only").and_then(prism_util::as_bool),
         destructive: call.kw_get("destructive").and_then(prism_util::as_bool),

@@ -184,8 +184,11 @@ fn element_strategy(field: &FieldSpec, elem_type: &str) -> String {
 pub fn tuple(items: &[String]) -> String {
     if items.len() == 1 {
         format!("({},)", items[0])
-    } else {
+    } else if items.len() <= 12 {
         format!("({})", items.join(", "))
+    } else {
+        let chunks: Vec<String> = items.chunks(10).map(tuple).collect();
+        tuple(&chunks)
     }
 }
 

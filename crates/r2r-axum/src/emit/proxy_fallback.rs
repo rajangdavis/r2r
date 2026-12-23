@@ -18,7 +18,14 @@ pub fn emit_proxy_fallback_rs(ir: &AxumIr) -> String {
     let _ = writeln!(out, "pub const ALLOW_HTTP_LOCAL: bool = {};", spec.allow_http_local);
     let _ = writeln!(out, "pub const MAX_BODY_BYTES: usize = {};", spec.max_body_bytes.max(1));
     out.push('\n');
-    out.push_str(BODY);
+    if ir.hyper.fips_strict {
+        const RING_BLOCK: &str = "    #[allow(deprecated)]\n    let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(\n        rustls::crypto::ring::default_provider(),\n    ))\n    .with_safe_default_protocol_versions()\n    .map_err(|e| Fail::Bad(e.to_string()))?";
+        const FIPS_BLOCK: &str = "    let mut fips_provider = rustls::crypto::aws_lc_rs::default_provider();\n    fips_provider.cipher_suites = vec![\n        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,\n    ];\n    let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(fips_provider))\n    .with_protocol_versions(&[&rustls::version::TLS13])\n    .map_err(|e| Fail::Bad(e.to_string()))?";
+        debug_assert!(BODY.contains(RING_BLOCK));
+        out.push_str(&BODY.replacen(RING_BLOCK, FIPS_BLOCK, 1));
+    } else {
+        out.push_str(BODY);
+    }
     out.push('\n');
     if ir.has_telemetry() {
         out.push_str("fn current_traceparent_opt() -> Option<String> {\n    crate::otel::current_traceparent()\n}\n");

@@ -1,3 +1,4 @@
+pub use crate::ir_assets::*;
 pub use crate::ir_auth::*;
 pub use crate::ir_port::*;
 pub use crate::ir_controllers::*;
@@ -116,17 +117,17 @@ pub struct ParamFieldSpec {
     pub max_length: Option<usize>,
     pub pattern: Option<String>,
     pub default: Option<String>,
+    #[serde(default)]
+    pub list: bool,
+    #[serde(default)]
+    pub wire_name: Option<String>,
     pub line: usize,
 }
 
 impl ParamFieldSpec {
     pub fn rust_type(&self) -> String {
-        let base = if self.is_upload { "crate::web_runtime::UploadedFile" } else { self.ty.as_rust() };
-        if self.optional {
-            format!("Option<{base}>")
-        } else {
-            base.to_string()
-        }
+        let base = if self.is_upload { "crate::web_runtime::UploadedFile".to_string() } else if self.list { format!("Vec<{}>", self.ty.as_rust()) } else { self.ty.as_rust().to_string() };
+        if self.optional { format!("Option<{base}>") } else { base }
     }
 
     pub fn dsl_type(&self) -> String {
@@ -174,6 +175,12 @@ pub struct RouteSpec {
     pub renders_view: Option<String>,
     #[serde(default)]
     pub auth_guard: RouteAuthGuard,
+    #[serde(default)]
+    pub cache: crate::ir_cp5c::RouteCache,
+    #[serde(default)]
+    pub skip_actions: Vec<String>,
+    #[serde(default)]
+    pub controller: Option<String>,
     pub line: usize,
 }
 
@@ -216,46 +223,7 @@ impl RouteSpec {
     }
 }
 
-/// Static asset directory mount (`static "/assets", dir: "public", ...`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StaticSpec {
-    pub mount: String,
-    pub dir: String,
-    pub digest: bool,
-    pub max_age: Option<u64>,
-    pub line: usize,
-}
 
-/// One hydrated static asset entry emitted for a `static` mount.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StaticAssetEntry {
-    pub mount_idx: usize,
-    pub url_rel: String,
-    pub disk_rel: String,
-    pub content_type: String,
-    #[serde(default)]
-    pub etag: String,
-}
-
-/// Single-file HTTP endpoint (`serve_file "/source/app.rbst", from: "config/application.rbst"`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServeFileSpec {
-    pub path: String,
-    pub from: String,
-    pub line: usize,
-}
-
-/// Compile-time embedded file (`file "config/application.rbst", as: :app_source`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EmbeddedFileSpec {
-    pub path: String,
-    pub as_name: String,
-    #[serde(default)]
-    pub content: Option<String>,
-    #[serde(default)]
-    pub binary: bool,
-    pub line: usize,
-}
 
 /// Subprocess external command helper (`cmd_fn :nap, program: "sleep", ...`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,7 +286,7 @@ pub struct CookiesSpec {
     pub line: usize,
 }
 
-/// Cookie-backed session store configuration (`session cookie: :_trax_session, ...`).
+/// Cookie-backed session store configuration (`session cookie: :_sokuryu_session, ...`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSpec {
     pub cookie_name: String,
@@ -333,7 +301,7 @@ pub struct SessionSpec {
 impl Default for SessionSpec {
     fn default() -> Self {
         Self {
-            cookie_name: "_trax_session".to_string(),
+            cookie_name: "_sokuryu_session".to_string(),
             encrypted: true,
             http_only: true,
             same_site: "Lax".to_string(),
@@ -407,11 +375,15 @@ pub struct AxumIr {
     #[serde(default)]
     pub t7c: crate::ir_t7c::T7cConfig,
     #[serde(default)]
+    pub cp5c: crate::ir_cp5c::Cp5cConfig,
+    #[serde(default)]
     pub packs_cfg: crate::ir_packs::PacksConfig,
     #[serde(default)]
     pub sanitizers: Vec<crate::ir_sanitizer::SanitizerSpec>,
     #[serde(default)]
     pub cable: Option<crate::ir_cable::CableSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_cable_channels: Vec<crate::ir_cable::CableChannelSpec>,
     #[serde(default)]
     pub turbo_frame_layout: Option<String>,
     #[serde(skip)]
@@ -458,7 +430,7 @@ impl AxumIr {
         !self.jobs.jobs.is_empty()
             || !self.jobs.crons.is_empty()
             || !self.jobs.mailers.is_empty()
-            || self.t6.mail_inbox == Some(crate::ir_t6::MailInboxMode::Dev)
+            || self.t6.mail_inbox == Some(crate::ir_t6::MailInboxMode::Dev) || self.t6.has_storage_analyzers()
     }
 
     pub fn has_storage(&self) -> bool {
@@ -547,8 +519,21 @@ impl AxumIr {
     }
 
     pub fn resolved_flash_cookie(&self) -> &str {
-        self.flash.as_ref().map(|f| f.cookie_name.as_str()).unwrap_or("_trax_flash")
+        self.flash.as_ref().map(|f| f.cookie_name.as_str()).unwrap_or("_sokuryu_flash")
     }
+
+    /// True when any route opts into private response caching (`cache: :private`).
+    pub fn has_response_cache(&self) -> bool { self.routes.iter().any(|r| r.cache != crate::ir_cp5c::RouteCache::None) }
+    /// Private response-cache capacity in megabytes (`setting :response_cache_mb`).
+    pub fn response_cache_mb(&self) -> usize { self.settings.iter().find(|s| s.name == "response_cache_mb").and_then(|s| s.default.as_deref()).and_then(|d| d.trim().parse().ok()).unwrap_or(64) }
+    /// Optional env var declared by `setting :response_cache_mb, env: ...`.
+    pub fn response_cache_env(&self) -> Option<&str> { self.settings.iter().find(|s| s.name == "response_cache_mb").map(|s| s.env.as_str()) }
+    /// True when any route body calls a CP5c route helper.
+    pub fn cp5c_body_helpers(&self) -> bool { self.routes.iter().any(|r| crate::ir_cp5c::body_uses_cp5c_runtime(&r.body_source)) || self.not_found.as_ref().is_some_and(|r| crate::ir_cp5c::body_uses_cp5c_runtime(&r.body_source)) }
+    /// True when the emitted crate needs `src/cp5c_rt.rs`.
+    pub fn needs_cp5c_runtime(&self) -> bool { self.cp5c.needs_runtime() || self.cp5c_body_helpers() || !self.cp5c.etags.is_empty() }
+    /// True when the emitted crate needs the `reqwest` HTTP client for `webhook_post`.
+    pub fn cp5c_needs_reqwest(&self) -> bool { self.routes.iter().any(|r| r.body_source.contains("webhook_post(")) || self.not_found.as_ref().is_some_and(|r| r.body_source.contains("webhook_post(")) }
 }
 
 /// Heuristic scan detecting cookie, session, or flash usage in a route body.

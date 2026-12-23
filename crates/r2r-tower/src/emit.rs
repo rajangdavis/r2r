@@ -1,5 +1,5 @@
 use crate::emit_method_override::emit_axum_method_override_fn;
-use crate::emit_rack_defaults::{emit_axum_rack_defaults_for_layers, rack_defaults_buffers, rack_defaults_needs_full_middleware};
+use crate::emit_rack_defaults::{emit_axum_rack_defaults_for_layers, rack_defaults_buffers, rack_defaults_has_session, rack_defaults_needs_full_middleware};
 use crate::emit_security::{
     emit_axum_csrf_fn, emit_axum_fetch_metadata_fn, emit_csrf_consts, emit_fetch_metadata_consts,
     emit_shared_form_helpers, emit_shared_security_helpers,
@@ -28,6 +28,7 @@ pub fn axum_layers_has_csrf(layers: &[TowerLayerSpec]) -> bool {
 /// Returns `true` when generated Axum layers require the `ring` crate.
 pub fn axum_layers_needs_ring(layers: &[TowerLayerSpec]) -> bool {
     axum_layers_has_csrf(layers) || otel_needs_ring_hex(layers)
+        || layers.iter().any(|l| l.kind == LayerKind::RackDefaults && rack_defaults_has_session(l))
 }
 
 /// Returns `true` when generated Axum layers require the `base64` crate.
@@ -128,10 +129,7 @@ fn emit_layers_prefix(out: &mut String, layers: &[TowerLayerSpec], force_ssl: bo
                 let per_sec = layer.options.get("per_sec").map(String::as_str).unwrap_or("100");
                 let _ = writeln!(out, "pub const RATE_LIMIT_PER_SEC: u64 = {per_sec};");
             }
-            LayerKind::Front => {
-                let cache_mb = layer.options.get("cache_mb").map(String::as_str).unwrap_or("0");
-                let _ = writeln!(out, "pub const FRONT_CACHE_MB: usize = {cache_mb};");
-            }
+            LayerKind::Front => crate::emit_front::emit_front_consts(out, layer),
             LayerKind::Cors => {
                 let raw = layer.options.get("origins").map(String::as_str).unwrap_or("*");
                 let items: Vec<String> = raw
@@ -242,6 +240,8 @@ pub fn emit_axum_layers_rs_with_otel(
     let has_trace = layers.iter().any(|l| l.kind == LayerKind::Trace);
     let has_request_id = layers.iter().any(|l| l.kind == LayerKind::RequestId);
     let full_rack = rack_defaults_needs_full_middleware(layers);
+    let front_full = crate::emit_front::front_config(layers).map(|config| config.full).unwrap_or(false);
+    let gzip_layer = if front_full { "apply_front" } else { "apply_gzip_front" };
 
     out.push_str("/// Apply the configured live Axum middleware stack to a router.\n");
     out.push_str("pub fn apply_layers(router: axum::Router) -> axum::Router {\n");
@@ -253,7 +253,7 @@ pub fn emit_axum_layers_rs_with_otel(
         (has_fetch_metadata, "apply_fetch_metadata"),
         (full_rack, "r2r_rack_defaults"),
         (!full_rack && sec_enabled, "apply_security_headers"),
-        (needs_gzip, "apply_gzip_front"),
+        (needs_gzip, gzip_layer),
         (has_canonical_host, "apply_canonical_host"),
     ] {
         if on {
@@ -268,8 +268,11 @@ pub fn emit_axum_layers_rs_with_otel(
     } else if sec_enabled {
         emit_axum_security_headers_fn(&mut out);
     }
-    if needs_gzip {
-        emit_axum_gzip_front_fn(&mut out);
+    let gzip_level = crate::emit_front::front_gzip_level(layers);
+    if front_full {
+        crate::emit_front::emit_axum_front_fn_with_level(&mut out, gzip_level);
+    } else if needs_gzip {
+        emit_axum_gzip_front_fn_with_level(&mut out, gzip_level);
     }
     if has_canonical_host {
         emit_axum_canonical_host_fn(&mut out);
@@ -359,6 +362,12 @@ async fn apply_security_headers(
 
 /// Emit the standalone Axum gzip response middleware (`apply_gzip_front`) with SSE bypass.
 pub fn emit_axum_gzip_front_fn(out: &mut String) {
+    emit_axum_gzip_front_fn_with_level(out, crate::emit_front::DEFAULT_FRONT_GZIP_LEVEL);
+}
+
+/// Emit the standalone Axum gzip response middleware (`apply_gzip_front`) with a custom level.
+pub fn emit_axum_gzip_front_fn_with_level(out: &mut String, default_level: u32) {
+    crate::emit_front::emit_compress_gzip_bytes_fn_with_level(out, default_level);
     out.push_str(r##"
 fn accepts_gzip(header: &str) -> bool {
     header.split(',').any(|item| {
@@ -397,7 +406,7 @@ async fn apply_gzip_front(
     let mut res = next.run(req).await;
     let vary_val = match res.headers().get(axum::http::header::VARY) {
         Some(existing) => match existing.to_str() {
-            Ok(s) if s.to_ascii_lowercase().contains("accept-encoding") => None,
+            Ok(s) if s.as_bytes().windows(15).any(|w| w.eq_ignore_ascii_case(b"accept-encoding")) => None,
             Ok(s) if s.trim().is_empty() => Some(axum::http::HeaderValue::from_static("accept-encoding")),
             Ok(s) => axum::http::HeaderValue::from_str(&format!("{s}, accept-encoding")).ok(),
             Err(_) => None,
@@ -408,36 +417,19 @@ async fn apply_gzip_front(
         res.headers_mut().insert(axum::http::header::VARY, val);
     }
     let status = res.status();
+    if is_head || !client_accepts_gzip || status.is_informational()
+        || status == axum::http::StatusCode::NO_CONTENT || status == axum::http::StatusCode::NOT_MODIFIED {
+        return res;
+    }
     let has_ce = res.headers().contains_key(axum::http::header::CONTENT_ENCODING);
-    let no_transform = res
-        .headers()
-        .get(axum::http::header::CACHE_CONTROL)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_ascii_lowercase().contains("no-transform"))
-        .unwrap_or(false);
-    let too_large = res
-        .headers()
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|n| n > 16 * 1024 * 1024)
-        .unwrap_or(false);
-    let is_sse = res
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_ascii_lowercase().starts_with("text/event-stream"))
-        .unwrap_or(false);
-    if is_head
-        || !client_accepts_gzip
-        || status.is_informational()
-        || status == axum::http::StatusCode::NO_CONTENT
-        || status == axum::http::StatusCode::NOT_MODIFIED
-        || has_ce
-        || no_transform
-        || too_large
-        || is_sse
-    {
+    let no_transform = res.headers().get(axum::http::header::CACHE_CONTROL).and_then(|v| v.to_str().ok())
+        .map(|s| s.as_bytes().windows(12).any(|w| w.eq_ignore_ascii_case(b"no-transform"))).unwrap_or(false);
+    let too_large = res.headers().get(axum::http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok()).map(|n| n > 16 * 1024 * 1024).unwrap_or(false);
+    let ct = res.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let is_sse = ct.map(|s| s.len() >= 17 && s.as_bytes()[..17].eq_ignore_ascii_case(b"text/event-stream")).unwrap_or(false);
+    let is_media = ct.map(is_precompressed_media).unwrap_or(false);
+    if has_ce || no_transform || too_large || is_sse || is_media {
         return res;
     }
     let (mut parts, body) = res.into_parts();
@@ -448,17 +440,14 @@ async fn apply_gzip_front(
     if bytes.is_empty() {
         return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));
     }
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    if std::io::Write::write_all(&mut encoder, &bytes).is_ok() {
-        if let Ok(gz) = encoder.finish() {
-            parts.headers.insert(
-                axum::http::header::CONTENT_ENCODING,
-                axum::http::HeaderValue::from_static("gzip"),
-            );
-            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-            parts.headers.remove(axum::http::header::ACCEPT_RANGES);
-            return axum::response::Response::from_parts(parts, axum::body::Body::from(gz));
-        }
+    if let Some(gz) = compress_gzip_bytes(&bytes) {
+        parts.headers.insert(
+            axum::http::header::CONTENT_ENCODING,
+            axum::http::HeaderValue::from_static("gzip"),
+        );
+        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+        parts.headers.remove(axum::http::header::ACCEPT_RANGES);
+        return axum::response::Response::from_parts(parts, axum::body::Body::from(gz));
     }
     axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
 }

@@ -1,23 +1,25 @@
 use crate::emit_helpers::{
-    as_str_ref, build_importmap_html, emit_for_lines_header, emit_image_tag,
+    as_str_ref, as_str_slice, build_importmap_html, emit_image_tag,
     emit_sanitized_string, loop_meta_bool_expr, loop_meta_str_expr,
 };
 use crate::emit_tags::{
     emit_block_tag_close, emit_block_tag_open, emit_signed_helper, estimate_block_tag_bytes,
     scan_loop_meta_usage_full,
 };
-use crate::emit_locales::emit_translate_call_string;
+use crate::emit_actionview::{build_cache_key_expr, emit_cache_wrapper, emit_turbo_frame_close, emit_turbo_frame_open, emit_turbo_stream_from, emit_view_helper};
+use crate::emit_form::emit_form_field;
+use crate::emit_locales::{emit_localize_call_string, emit_translate_call_string};
+use crate::emit_slots::{count_content_for_slots, emit_slot_insert_lines, nodes_have_content_for, partial_has_content_for};
 use crate::ir::{sanitize_ident, HtmlIr, LayoutSpec, PartialSpec, TemplateNode, ViewSpec};
 use crate::locales::resolve_translation_key;
 use crate::template::{is_literal_arg, split_parent_prefix, unquote_literal};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum EmitMode {
-    Layout,
-    Partial,
-    View { collect_slots: bool },
-}
+enum SlotTarget { None, Map, OptMap }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmitMode { Layout, Body { target_is_ref: bool, slots: SlotTarget } }
 
 #[derive(Default)]
 struct MapEmitState {
@@ -29,6 +31,7 @@ struct MapEmitState {
     used_slots: bool,
     wrote_slots: bool,
     used_bound: BTreeSet<String>,
+    used_fields: BTreeSet<String>,
 }
 
 fn static_literal_bytes(nodes: &[TemplateNode], skip_content_for: bool) -> usize {
@@ -46,13 +49,23 @@ fn static_literal_bytes(nodes: &[TemplateNode], skip_content_for: bool) -> usize
                 total += static_literal_bytes(then_branch, skip_content_for)
                     .max(static_literal_bytes(else_branch, skip_content_for));
             }
-            TemplateNode::BlockTag { kind, path, attrs, body, .. } => {
-                total += estimate_block_tag_bytes(*kind, path, attrs) + static_literal_bytes(body, skip_content_for);
-            }
+            TemplateNode::BlockTag { kind, path, attrs, body, .. } => total += estimate_block_tag_bytes(*kind, path, attrs) + static_literal_bytes(body, skip_content_for),
+            TemplateNode::TurboFrameTag { body, .. } | TemplateNode::CacheBlock { body, .. } => total += 32 + static_literal_bytes(body, skip_content_for),
             _ => {}
         }
     }
     total
+}
+
+fn map_dom_id_expr(rec: &str, loops: &[(String, String)], state: &mut MapEmitState) -> String {
+    let (climb, rest) = split_parent_prefix(rec);
+    let visible = loops.len().saturating_sub(climb);
+    for (item, rid) in loops[..visible].iter().rev() {
+        if item == rest { state.used_bound.insert(rid.clone()); state.used_fields.insert(rid.clone()); return format!("_f_{rid}.get(\"id\").map(String::as_str).unwrap_or({rid}.as_str())"); }
+    }
+    state.used_locals = true;
+    let id_key = format!("{rest}.id");
+    format!("locals.get_local({id_key:?}).or_else(|| locals.get_local({rest:?})).unwrap_or(\"\")")
 }
 
 fn string_init_expr(cap: usize) -> String {
@@ -69,11 +82,18 @@ fn local_str_expr(name: &str, loops: &[(String, String)], state: &mut MapEmitSta
     for (item, rust_ident) in loops[..visible].iter().rev() {
         if item == rest {
             state.used_bound.insert(rust_ident.clone());
-            return (rust_ident.clone(), false);
+            return (format!("{rust_ident}.as_str()"), false);
+        }
+        if let Some((root, field)) = rest.split_once('.') {
+            if item == root {
+                state.used_bound.insert(rust_ident.clone());
+                state.used_fields.insert(rust_ident.clone());
+                return (format!("_f_{rust_ident}.get({field:?}).map(String::as_str).unwrap_or(\"\")"), false);
+            }
         }
     }
     state.used_locals = true;
-    (format!("locals.get({rest:?}).map(String::as_str).unwrap_or(\"\")"), false)
+    (format!("locals.get_local({rest:?}).unwrap_or(\"\")"), false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -130,7 +150,7 @@ fn emit_map_nodes(
             }
             TemplateNode::AssetPath { logical, .. } => {
                 state.wrote_target = true;
-                state.lines.push(format!("{pad}{target}.push_str(&asset_path({logical:?}));"));
+                state.lines.push(format!("{pad}{target}.push_str(&*asset_path_cow({logical:?}));"));
             }
             TemplateNode::ImageTag { logical, attrs, .. } => {
                 state.wrote_target = true;
@@ -154,32 +174,39 @@ fn emit_map_nodes(
                 if mode == EmitMode::Layout {
                     state.used_slots = true;
                     state.wrote_target = true;
-                    state.lines.push(format!("{pad}if let Some(_s) = slots.get({slot:?}) {{ {target}.push_str(_s); }}"));
+                    state.lines.push(format!("{pad}if let Some((_, _s)) = slots.iter().rev().find(|(k, _)| *k == {slot:?}) {{ {target}.push_str(_s); }}"));
                 }
             }
             TemplateNode::ContentFor { slot, body, .. } => {
-                if matches!(mode, EmitMode::View { collect_slots: true }) {
+                if let EmitMode::Body { slots: st @ (SlotTarget::Map | SlotTarget::OptMap), .. } = mode {
                     let mut slot_state = MapEmitState::default();
-                    emit_map_nodes(ir, body, EmitMode::View { collect_slots: false }, scope, "_slot_buf", loops, indent + 4, &mut slot_state);
+                    emit_map_nodes(ir, body, EmitMode::Body { target_is_ref: false, slots: st }, scope, "_slot_buf", loops, indent + 4, &mut slot_state);
                     state.used_locals |= slot_state.used_locals;
                     state.used_locale |= slot_state.used_locale;
                     state.used_bound.extend(slot_state.used_bound);
+                    state.used_fields.extend(slot_state.used_fields);
                     state.wrote_slots = true;
                     let mut_kw = if slot_state.wrote_target { "mut " } else { "" };
                     let init = string_init_expr(static_literal_bytes(body, false));
-                    state.lines.push(format!("{pad}{{"));
+                    state.lines.push(if st == SlotTarget::OptMap { format!("{pad}if slots.is_some() {{") } else { format!("{pad}{{") });
                     state.lines.push(format!("{pad}    let {mut_kw}_slot_buf = {init};"));
                     state.lines.extend(slot_state.lines);
-                    state.lines.push(format!("{pad}    slots.insert({slot:?}, _slot_buf);"));
+                    if st == SlotTarget::OptMap {
+                        state.lines.push(format!("{pad}    if let Some(_slots_map) = slots.as_deref_mut() {{"));
+                        emit_slot_insert_lines("_slots_map", slot, "_slot_buf", &format!("{pad}        "), &mut state.lines);
+                        state.lines.push(format!("{pad}    }}"));
+                    } else {
+                        emit_slot_insert_lines("slots", slot, "_slot_buf", &format!("{pad}    "), &mut state.lines);
+                    }
                     state.lines.push(format!("{pad}}}"));
                 }
             }
-            TemplateNode::If { cond, then_branch, else_branch, .. } => {
+            TemplateNode::If { cond, empty_check, then_branch, else_branch, .. } => {
                 let ce = if cond.starts_with("loop.") {
                     loop_meta_bool_expr(cond, loops.len().saturating_sub(1)).unwrap_or_else(|| "false".into())
                 } else {
                     let (expr, _owned) = local_str_expr(cond, loops, state);
-                    format!("!{expr}.is_empty()")
+                    if *empty_check { format!("{expr}.is_empty()") } else { format!("!({expr}.is_empty() || {expr} == \"false\")") }
                 };
                 state.lines.push(format!("{pad}if {ce} {{"));
                 emit_map_nodes(ir, then_branch, mode, scope, target, loops, indent + 4, state);
@@ -189,11 +216,12 @@ fn emit_map_nodes(
                 }
                 state.lines.push(format!("{pad}}}"));
             }
-            TemplateNode::IfEq { var, literal, negated, then_branch, else_branch, .. } => {
+            TemplateNode::IfEq { var, literal, negated, rhs_is_var, then_branch, else_branch, .. } => {
                 let (expr, owned) = local_str_expr(var, loops, state);
+                let lhs_s = as_str_slice(expr, owned);
+                let rhs_s = if *rhs_is_var { let (re, ro) = local_str_expr(literal, loops, state); as_str_slice(re, ro) } else { format!("{literal:?}") };
                 let op = if *negated { "!=" } else { "==" };
-                let cmp = if owned { format!("{expr}.as_str() {op} {literal:?}") } else { format!("{expr} {op} {literal:?}") };
-                state.lines.push(format!("{pad}if {cmp} {{"));
+                state.lines.push(format!("{pad}if {lhs_s} {op} {rhs_s} {{"));
                 emit_map_nodes(ir, then_branch, mode, scope, target, loops, indent + 4, state);
                 if !else_branch.is_empty() {
                     state.lines.push(format!("{pad}}} else {{"));
@@ -242,7 +270,8 @@ fn emit_map_nodes(
                 inner.push((item.clone(), rust_ident.clone()));
                 let mut body_state = MapEmitState::default();
                 emit_map_nodes(ir, body, mode, scope, target, &inner, indent + 4, &mut body_state);
-                let loop_var = if body_state.used_bound.remove(&rust_ident) { rust_ident.as_str() } else { "_" };
+                let need_fields = body_state.used_fields.remove(&rust_ident);
+                let loop_var = if body_state.used_bound.remove(&rust_ident) || need_fields { rust_ident.as_str() } else { "_" };
                 state.wrote_target |= body_state.wrote_target;
                 state.used_locals |= body_state.used_locals;
                 state.used_locale |= body_state.used_locale;
@@ -250,7 +279,18 @@ fn emit_map_nodes(
                 state.used_slots |= body_state.used_slots;
                 state.wrote_slots |= body_state.wrote_slots;
                 state.used_bound.extend(body_state.used_bound);
-                emit_for_lines_header(&pad, &list_expr, loop_var, depth, usage, &mut state.lines);
+                state.used_fields.extend(body_state.used_fields);
+                let list_ref = if _owned { format!("&{list_expr}") } else { list_expr.clone() };
+                state.lines.push(format!("{pad}let _loop_items_{depth}: Vec<String> = r2r_for_items({list_ref});"));
+                if usage.uses_len { state.lines.push(format!("{pad}let _loop_len_{depth} = _loop_items_{depth}.len();")); }
+                if usage.uses_idx {
+                    state.lines.push(format!("{pad}for (_loop_idx_{depth}, {loop_var}) in _loop_items_{depth}.into_iter().enumerate() {{"));
+                } else {
+                    state.lines.push(format!("{pad}for {loop_var} in _loop_items_{depth} {{"));
+                }
+                if need_fields {
+                    state.lines.push(format!("{pad}    let _f_{rust_ident} = r2r_item_fields({rust_ident}.as_str());"));
+                }
                 state.lines.extend(body_state.lines);
                 state.lines.push(format!("{pad}}}"));
             }
@@ -259,66 +299,92 @@ fn emit_map_nodes(
                     let pident = sanitize_ident(name);
                     state.used_locals = true;
                     state.wrote_target = true;
+                    let out_arg = if matches!(mode, EmitMode::Body { target_is_ref: true, .. }) { target.to_string() } else { format!("&mut {target}") };
+                    let (fn_suf, tail) = match mode {
+                        EmitMode::Body { slots: SlotTarget::Map, .. } if partial_has_content_for(ir, name) => { state.wrote_slots = true; ("_into_slots", format!("{out_arg}, Some(&mut slots)")) }
+                        EmitMode::Body { slots: SlotTarget::OptMap, .. } if partial_has_content_for(ir, name) => { state.wrote_slots = true; ("_into_slots", format!("{out_arg}, slots.as_deref_mut()")) }
+                        _ => ("_into", out_arg),
+                    };
                     if args.is_empty() {
-                        state.lines.push(format!("{pad}{target}.push_str(&render_partial_map_{pident}(locals));"));
+                        state.lines.push(format!("{pad}render_partial_map_{pident}{fn_suf}(locals, {tail});"));
                     } else {
-                        state.lines.push(format!("{pad}{{"));
-                        state.lines.push(format!("{pad}    let mut _p_locals = locals.clone();"));
-                        for (k, raw_v) in args {
-                            let val_expr = if is_literal_arg(raw_v) {
-                                match unquote_literal(raw_v) {
-                                    Some(u) => format!("{u:?}.to_string()"),
-                                    None => format!("{:?}.to_string()", raw_v.trim()),
-                                }
+                        let mut owned_binds = Vec::new();
+                        let mut entries = Vec::with_capacity(args.len());
+                        for (idx, (k, raw_v)) in args.iter().enumerate() {
+                            if is_literal_arg(raw_v) {
+                                let lit = match unquote_literal(raw_v) {
+                                    Some(u) => u,
+                                    None => { let t = raw_v.trim(); if t == "false" { String::new() } else { t.to_string() } }
+                                };
+                                entries.push(format!("({k:?}, {lit:?})"));
                             } else {
                                 let (e, owned) = local_str_expr(raw_v, loops, state);
-                                if owned { e } else { format!("{e}.to_string()") }
-                            };
-                            state.lines.push(format!("{pad}    _p_locals.insert({k:?}, {val_expr});"));
+                                if owned {
+                                    owned_binds.push(format!("{pad}    let _p_arg_{idx} = {e};"));
+                                    entries.push(format!("({k:?}, _p_arg_{idx}.as_str())"));
+                                } else {
+                                    entries.push(format!("({k:?}, {e})"));
+                                }
+                            }
                         }
-                        state.lines.push(format!("{pad}    {target}.push_str(&render_partial_map_{pident}(&_p_locals));"));
+                        state.lines.push(format!("{pad}{{"));
+                        state.lines.extend(owned_binds);
+                        state.lines.push(format!("{pad}    let _p_locals = OverlayLocals {{ parent: locals, overrides: &[{}] }};", entries.join(", ")));
+                        state.lines.push(format!("{pad}    render_partial_map_{pident}{fn_suf}(&_p_locals, {tail});"));
                         state.lines.push(format!("{pad}}}"));
                     }
                 }
             }
             TemplateNode::Translate { key, args, .. } => {
                 let resolved = resolve_translation_key(scope.0, scope.1, key);
-                let mut arg_exprs = BTreeMap::new();
+                let (mut arg_exprs, mut count_i64) = (BTreeMap::new(), None);
                 for (k, raw_v) in args {
-                    let expr = if is_literal_arg(raw_v) {
-                        match unquote_literal(raw_v) {
-                            Some(u) => format!("{u:?}"),
-                            None => format!("{:?}", raw_v.trim()),
-                        }
-                    } else {
-                        let (e, owned) = local_str_expr(raw_v, loops, state);
-                        as_str_ref(e, owned)
-                    };
+                    let expr = if is_literal_arg(raw_v) { unquote_literal(raw_v).map_or_else(|| format!("{:?}", raw_v.trim()), |u| format!("{u:?}")) } else { let (e, o) = local_str_expr(raw_v, loops, state); as_str_ref(e, o) };
+                    if k == "count" { count_i64 = Some(if let Ok(n) = raw_v.trim().parse::<i64>() { format!("{n}i64") } else { format!("({expr}).trim().parse::<i64>().unwrap_or(0)") }); }
                     arg_exprs.insert(k.clone(), expr);
                 }
-                state.used_locale = true;
-                state.used_locals = true;
-                state.wrote_target = true;
-                state.lines.push(format!("{pad}{}", emit_translate_call_string(ir, &resolved, target, "__locale", &arg_exprs)));
+                state.used_locale = true; state.used_locals = true; state.wrote_target = true;
+                state.lines.push(format!("{pad}{}", emit_translate_call_string(ir, &resolved, target, "__locale", &arg_exprs, count_i64.as_deref())));
             }
-            TemplateNode::CsrfToken { .. } => {
-                state.used_locals = true;
-                state.wrote_target = true;
-                state.lines.push(format!("{pad}if let Some(__csrf) = locals.get(\"__csrf_token\") {{ write_escaped_html(&mut {target}, __csrf); }}"));
+            TemplateNode::Localize { expr, format, .. } => {
+                let val = if is_literal_arg(expr) { unquote_literal(expr).map_or_else(|| format!("{:?}", expr.trim()), |u| format!("{u:?}")) } else { let (e, o) = local_str_expr(expr, loops, state); as_str_ref(e, o) };
+                state.used_locale = true; state.used_locals = true; state.wrote_target = true;
+                state.lines.push(format!("{pad}{}", emit_localize_call_string(target, "__locale", &val, format)));
             }
-            TemplateNode::SignedHelper { kind, .. } => {
-                state.wrote_target = true;
-                let mut tmp = Vec::new();
-                emit_signed_helper(ir, kind, target, &pad, false, &mut tmp, |v, as_i64| { let (e, o) = local_str_expr(v, loops, state); if as_i64 { (format!("({e}).parse::<i64>().unwrap_or(0)"), false) } else { (e, o) } });
+            TemplateNode::CsrfToken { .. } => { state.used_locals = true; state.wrote_target = true; state.lines.push(format!("{pad}if let Some(__csrf) = locals.get_local(\"__csrf_token\") {{ write_escaped_html(&mut {target}, __csrf); }}")); }
+            TemplateNode::SignedHelper { kind, .. } => { state.wrote_target = true; let mut tmp = Vec::new(); emit_signed_helper(ir, kind, target, &pad, false, &mut tmp, |v, i| { let (e, o) = local_str_expr(v, loops, state); if i { (format!("({e}).parse::<i64>().unwrap_or(0)"), false) } else { (e, o) } }); state.lines.extend(tmp); }
+            TemplateNode::BlockTag { kind, path, attrs, method, multipart, accept_charset, form_ctx, body, .. } => {
+                state.wrote_target = true; let mut tmp = Vec::new();
+                let csrf = form_ctx.as_ref().map(|_| { state.used_locals = true; "locals.get_local(\"__csrf_token\").or_else(|| locals.get_local(\"csrf_token\")).unwrap_or(\"\")" });
+                emit_block_tag_open(ir, *kind, path, attrs, method.as_deref(), *multipart, accept_charset.as_deref(), form_ctx.as_ref(), csrf, target, &pad, false, &mut tmp, |v, i| { let (e, o) = local_str_expr(v, loops, state); if i { (format!("({e}).parse::<i64>().unwrap_or(0)"), false) } else { (e, o) } });
+                state.lines.extend(tmp); emit_map_nodes(ir, body, mode, scope, target, loops, indent, state); emit_block_tag_close(*kind, target, &pad, false, &mut state.lines);
+            }
+            TemplateNode::FormField { kind, field, scope: fscope, model, errors_var, arg, options, attrs, .. } => {
+                state.wrote_target = true; state.used_locals = true; let mut tmp = Vec::new();
+                let ej = match errors_var.as_deref() { Some(e) => format!("r2r_locals_errors_json(locals, Some({e:?}))"), None => "r2r_locals_errors_json(locals, None)".into() };
+                emit_form_field(ir, *kind, field, fscope.as_deref(), model.as_deref(), &ej, arg.as_deref(), options, attrs, target, &pad, false, &mut tmp, |v, _| local_str_expr(v, loops, state));
                 state.lines.extend(tmp);
             }
-            TemplateNode::BlockTag { kind, path, attrs, method, multipart, accept_charset, body, .. } => {
-                state.wrote_target = true;
-                let mut tmp = Vec::new();
-                emit_block_tag_open(ir, *kind, path, attrs, method.as_deref(), *multipart, accept_charset.as_deref(), target, &pad, false, &mut tmp, |v, as_i64| { let (e, o) = local_str_expr(v, loops, state); if as_i64 { (format!("({e}).parse::<i64>().unwrap_or(0)"), false) } else { (e, o) } });
+            TemplateNode::ViewHelper { kind, args, kwargs, .. } => {
+                state.wrote_target = true; let mut tmp = Vec::new();
+                let dv = (*kind == crate::ir::ViewHelperKind::DomId && !is_literal_arg(&args[0])).then(|| map_dom_id_expr(&args[0], loops, state));
+                emit_view_helper(*kind, args, kwargs, dv.as_deref(), target, &pad, false, &mut tmp, |v, _| local_str_expr(v, loops, state));
                 state.lines.extend(tmp);
-                emit_map_nodes(ir, body, mode, scope, target, loops, indent, state);
-                emit_block_tag_close(*kind, target, &pad, false, &mut state.lines);
+            }
+            TemplateNode::TurboFrameTag { id_expr, id_is_dom_id, dom_id_prefix, attrs, body, .. } => {
+                state.wrote_target = true; let mut tmp = Vec::new();
+                let dv = (*id_is_dom_id && !is_literal_arg(id_expr)).then(|| map_dom_id_expr(id_expr, loops, state));
+                emit_turbo_frame_open(ir, id_expr, *id_is_dom_id, dom_id_prefix.as_deref(), dv.as_deref(), attrs, target, &pad, false, &mut tmp, |v, _| local_str_expr(v, loops, state));
+                state.lines.extend(tmp); emit_map_nodes(ir, body, mode, scope, target, loops, indent, state); emit_turbo_frame_close(target, &pad, false, &mut state.lines);
+            }
+            TemplateNode::TurboStreamFrom { channel, .. } => { state.wrote_target = true; let mut tmp = Vec::new(); emit_turbo_stream_from(channel, target, &pad, false, &mut tmp, |v, _| local_str_expr(v, loops, state)); state.lines.extend(tmp); }
+            TemplateNode::CacheBlock { key, expires_in, skip_digest, body, .. } => {
+                state.wrote_target = true; let kexpr = build_cache_key_expr(scope.1, key, *skip_digest, body, |v, _| local_str_expr(v, loops, state));
+                let mut cs = MapEmitState::default();
+                let bm = match mode { EmitMode::Body { slots, .. } => EmitMode::Body { target_is_ref: false, slots }, EmitMode::Layout => EmitMode::Layout };
+                emit_map_nodes(ir, body, bm, scope, "__cache_buf", loops, indent + 8, &mut cs);
+                state.used_locals |= cs.used_locals; state.used_locale |= cs.used_locale; state.used_body |= cs.used_body; state.used_slots |= cs.used_slots; state.wrote_slots |= cs.wrote_slots; state.used_bound.extend(cs.used_bound); state.used_fields.extend(cs.used_fields);
+                emit_cache_wrapper(&kexpr, *expires_in, target, &pad, false, cs.wrote_target, cs.lines, &mut state.lines);
             }
         }
     }
@@ -334,18 +400,12 @@ fn emit_layout_fn(ir: &HtmlIr, layout: &LayoutSpec) -> String {
     let mut_kw = if state.wrote_target { "mut " } else { "" };
     let init = string_init_expr(static_literal_bytes(&layout.nodes, false));
     let mut lines = Vec::with_capacity(state.lines.len() + 9);
-    lines.push(format!("pub fn render_layout_{ident}("));
-    lines.push(format!("    {body_param}: &str,"));
-    lines.push(format!("    {slots_param}: &std::collections::BTreeMap<&str, String>,"));
-    lines.push(format!("    {locals_param}: &std::collections::BTreeMap<&str, String>,"));
-    lines.push(") -> String {".to_string());
-    lines.push(format!("    let {mut_kw}out = {init};"));
+    lines.push(format!("pub fn render_layout_{ident}({body_param}: &str, {slots_param}: &[(&'static str, String)], {locals_param}: &dyn HtmlLocals) -> String {{\n    let {mut_kw}out = {init};"));
     if state.used_locale {
-        lines.push("    let __locale = locals.get(\"__locale\").and_then(|s| Locale::from_str_opt(s)).unwrap_or(Locale::DEFAULT);".to_string());
+        lines.push("    let __locale = locals.get_local(\"__locale\").and_then(|s| Locale::from_str_opt(s)).unwrap_or(Locale::DEFAULT);".to_string());
     }
     lines.extend(state.lines);
-    lines.push("    out".to_string());
-    lines.push("}".to_string());
+    lines.push("    out\n}".to_string());
     lines.join("\n")
 }
 
@@ -366,42 +426,49 @@ fn emit_named_layout_dispatcher(ir: &HtmlIr) -> String {
         }
     }
     let mut lines = Vec::with_capacity(arms.len() + 8);
-    lines.push("fn render_named_layout(".to_string());
-    lines.push("    name: &str,".to_string());
-    lines.push("    body: &str,".to_string());
-    lines.push("    slots: &std::collections::BTreeMap<&str, String>,".to_string());
-    lines.push("    locals: &std::collections::BTreeMap<&str, String>,".to_string());
-    lines.push(") -> Option<String> {".to_string());
-    lines.push("    match name {".to_string());
+    lines.push("fn render_named_layout(name: &str, body: &str, slots: &[(&'static str, String)], locals: &dyn HtmlLocals) -> Option<String> {\n    match name {".to_string());
     lines.extend(arms);
-    lines.push("        _ => None,".to_string());
-    lines.push("    }".to_string());
-    lines.push("}".to_string());
+    lines.push("        _ => None,\n    }\n}".to_string());
     lines.join("\n")
 }
 
 fn emit_partial_map_fn(ir: &HtmlIr, partial: &PartialSpec) -> String {
     let ident = sanitize_ident(&partial.name);
-    if partial.nodes.is_empty() {
-        return format!("pub fn render_partial_map_{ident}(_locals: &std::collections::BTreeMap<&str, String>) -> String {{\n    String::new()\n}}");
+    let has_cf = partial_has_content_for(ir, &partial.name);
+    if !has_cf && partial.nodes.is_empty() {
+        return format!("pub fn render_partial_map_{ident}_into(_locals: &dyn HtmlLocals, _out: &mut String) {{}}\npub fn render_partial_map_{ident}(locals: &impl HtmlLocals) -> String {{\n    let mut out = String::new();\n    render_partial_map_{ident}_into(locals, &mut out);\n    out\n}}");
     }
-    if let [TemplateNode::Literal(lit)] = partial.nodes.as_slice() {
-        return format!("pub fn render_partial_map_{ident}(_locals: &std::collections::BTreeMap<&str, String>) -> String {{\n    String::from({lit:?})\n}}");
+    if !has_cf {
+        if let [TemplateNode::Literal(lit)] = partial.nodes.as_slice() {
+            let (out_p, push) = if lit.is_empty() { ("_out", String::new()) } else { ("out", format!("\n    out.push_str({lit:?});\n")) };
+            let init = string_init_expr(lit.len());
+            return format!("pub fn render_partial_map_{ident}_into(_locals: &dyn HtmlLocals, {out_p}: &mut String) {{{push}}}\npub fn render_partial_map_{ident}(locals: &impl HtmlLocals) -> String {{\n    let mut out = {init};\n    render_partial_map_{ident}_into(locals, &mut out);\n    out\n}}");
+        }
     }
     let mut state = MapEmitState::default();
-    emit_map_nodes(ir, &partial.nodes, EmitMode::Partial, ("partial", &partial.name), "out", &[], 4, &mut state);
+    let slots_mode = if has_cf { SlotTarget::OptMap } else { SlotTarget::None };
+    emit_map_nodes(ir, &partial.nodes, EmitMode::Body { target_is_ref: true, slots: slots_mode }, ("partial", &partial.name), "out", &[], 4, &mut state);
     let locals_param = if state.used_locals { "locals" } else { "_locals" };
-    let mut_kw = if state.wrote_target { "mut " } else { "" };
-    let init = string_init_expr(static_literal_bytes(&partial.nodes, false));
-    let mut lines = Vec::with_capacity(state.lines.len() + 6);
-    lines.push(format!("pub fn render_partial_map_{ident}({locals_param}: &std::collections::BTreeMap<&str, String>) -> String {{"));
-    lines.push(format!("    let {mut_kw}out = {init};"));
+    let needs_mut = state.lines.iter().any(|l| l.contains("(&mut out,"));
+    let out_param = if !state.wrote_target { "_out" } else if needs_mut { "mut out" } else { "out" };
+    let init = string_init_expr(static_literal_bytes(&partial.nodes, true));
+    let mut lines = Vec::with_capacity(state.lines.len() + 10);
+    if has_cf {
+        let sp = if state.wrote_slots { "mut slots" } else { "_slots" };
+        lines.push(format!("pub fn render_partial_map_{ident}_into_slots({locals_param}: &dyn HtmlLocals, {out_param}: &mut String, {sp}: Option<&mut Vec<(&'static str, String)>>) {{"));
+    } else {
+        lines.push(format!("pub fn render_partial_map_{ident}_into({locals_param}: &dyn HtmlLocals, {out_param}: &mut String) {{"));
+    }
     if state.used_locale {
-        lines.push("    let __locale = locals.get(\"__locale\").and_then(|s| Locale::from_str_opt(s)).unwrap_or(Locale::DEFAULT);".to_string());
+        lines.push("    let __locale = locals.get_local(\"__locale\").and_then(|s| Locale::from_str_opt(s)).unwrap_or(Locale::DEFAULT);".to_string());
     }
     lines.extend(state.lines);
-    lines.push("    out".to_string());
-    lines.push("}".to_string());
+    if has_cf {
+        lines.push(format!("}}\npub fn render_partial_map_{ident}_into(locals: &dyn HtmlLocals, out: &mut String) {{\n    render_partial_map_{ident}_into_slots(locals, out, None);\n}}"));
+    } else {
+        lines.push("}".to_string());
+    }
+    lines.push(format!("pub fn render_partial_map_{ident}(locals: &impl HtmlLocals) -> String {{\n    let mut out = {init};\n    render_partial_map_{ident}_into(locals, &mut out);\n    out\n}}"));
     lines.join("\n")
 }
 
@@ -409,23 +476,21 @@ fn emit_view_map_fn(ir: &HtmlIr, view: &ViewSpec) -> String {
     let ident = sanitize_ident(&view.name);
     let has_layouts = !ir.layouts.is_empty();
     let mut state = MapEmitState::default();
-    emit_map_nodes(ir, &view.nodes, EmitMode::View { collect_slots: has_layouts }, ("view", &view.name), "body", &[], 4, &mut state);
+    let slot_target = if has_layouts && nodes_have_content_for(ir, &view.nodes) { SlotTarget::Map } else { SlotTarget::None };
+    emit_map_nodes(ir, &view.nodes, EmitMode::Body { target_is_ref: false, slots: slot_target }, ("view", &view.name), "body", &[], 4, &mut state);
     let layout_param = if has_layouts { "layout_override" } else { "_layout_override" };
     let locals_param = if has_layouts || state.used_locals { "locals" } else { "_locals" };
     let body_mut = if state.wrote_target { "mut " } else { "" };
     let init = string_init_expr(static_literal_bytes(&view.nodes, true));
     let mut lines = Vec::with_capacity(state.lines.len() + 14);
-    lines.push(format!("pub fn render_view_{ident}("));
-    lines.push(format!("    {layout_param}: Option<&str>,"));
-    lines.push(format!("    {locals_param}: &std::collections::BTreeMap<&str, String>,"));
-    lines.push(") -> String {".to_string());
-    lines.push(format!("    let {body_mut}body = {init};"));
-    if has_layouts {
-        let slots_mut = if state.wrote_slots { "mut " } else { "" };
-        lines.push(format!("    let {slots_mut}slots: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();"));
+    lines.push(format!("pub fn render_view_{ident}({layout_param}: Option<&str>, {locals_param}: &impl HtmlLocals) -> String {{\n    let {body_mut}body = {init};"));
+    let uses_slots = has_layouts && state.wrote_slots;
+    if uses_slots {
+        let scap = count_content_for_slots(ir, &view.nodes).max(1);
+        lines.push(format!("    let mut slots: Vec<(&'static str, String)> = Vec::with_capacity({scap});"));
     }
     if state.used_locale {
-        lines.push("    let __locale = locals.get(\"__locale\").and_then(|s| Locale::from_str_opt(s)).unwrap_or(Locale::DEFAULT);".to_string());
+        lines.push("    let __locale = locals.get_local(\"__locale\").and_then(|s| Locale::from_str_opt(s)).unwrap_or(Locale::DEFAULT);".to_string());
     }
     lines.extend(state.lines);
     if has_layouts {
@@ -433,24 +498,24 @@ fn emit_view_map_fn(ir: &HtmlIr, view: &ViewSpec) -> String {
             Some(lname) => format!("Some({lname:?})"),
             None => "None".to_string(),
         };
+        let slots_arg = if uses_slots { "&slots" } else { "&[]" };
         lines.push(format!("    let effective_layout: Option<&str> = layout_override.or({default_expr});"));
         lines.push("    if let Some(lname) = effective_layout {".to_string());
-        lines.push("        if let Some(rendered) = render_named_layout(lname, &body, &slots, locals) {".to_string());
+        lines.push(format!("        if let Some(rendered) = render_named_layout(lname, &body, {slots_arg}, locals) {{"));
         lines.push("            return rendered;".to_string());
         lines.push("        }".to_string());
         lines.push("    }".to_string());
     }
-    lines.push("    body".to_string());
-    lines.push("}".to_string());
+    lines.push("    body\n}".to_string());
     lines.join("\n")
 }
 
 fn emit_view_dispatcher(ir: &HtmlIr) -> String {
     if ir.views.is_empty() {
-        return "pub fn render_view(\n    _name: &str,\n    _layout_override: Option<&str>,\n    _locals: &std::collections::BTreeMap<&str, String>,\n) -> Option<String> {\n    None\n}".to_string();
+        return "pub fn render_view(\n    _name: &str,\n    _layout_override: Option<&str>,\n    _locals: &impl HtmlLocals,\n) -> Option<String> {\n    None\n}".to_string();
     }
     let mut lines = Vec::with_capacity(ir.views.len() + 8);
-    lines.push("pub fn render_view(\n    name: &str,\n    layout_override: Option<&str>,\n    locals: &std::collections::BTreeMap<&str, String>,\n) -> Option<String> {\n    match name {".to_string());
+    lines.push("pub fn render_view(\n    name: &str,\n    layout_override: Option<&str>,\n    locals: &impl HtmlLocals,\n) -> Option<String> {\n    match name {".to_string());
     for view in &ir.views {
         let ident = sanitize_ident(&view.name);
         lines.push(format!("        {:?} => Some(render_view_{ident}(layout_override, locals)),", view.name));
@@ -462,10 +527,10 @@ fn emit_view_dispatcher(ir: &HtmlIr) -> String {
 /// Emits the top-level `render_partial` dispatcher function for all declared partials.
 pub fn emit_partial_dispatcher(ir: &HtmlIr) -> String {
     if ir.partials.is_empty() {
-        return "pub fn render_partial(\n    _name: &str,\n    _locals: &std::collections::BTreeMap<&str, String>,\n) -> Option<String> {\n    None\n}".to_string();
+        return "pub fn render_partial(\n    _name: &str,\n    _locals: &impl HtmlLocals,\n) -> Option<String> {\n    None\n}".to_string();
     }
     let mut lines = Vec::with_capacity(ir.partials.len() + 7);
-    lines.push("pub fn render_partial(\n    name: &str,\n    locals: &std::collections::BTreeMap<&str, String>,\n) -> Option<String> {\n    match name {".to_string());
+    lines.push("pub fn render_partial(\n    name: &str,\n    locals: &impl HtmlLocals,\n) -> Option<String> {\n    match name {".to_string());
     for partial in &ir.partials {
         let ident = sanitize_ident(&partial.name);
         lines.push(format!("        {:?} => Some(render_partial_map_{ident}(locals)),", partial.name));
@@ -477,6 +542,10 @@ pub fn emit_partial_dispatcher(ir: &HtmlIr) -> String {
 /// Emits map-backed layout, partial, view, and dispatcher functions appended to `src/views.rs`.
 pub fn emit_map_views(ir: &HtmlIr) -> String {
     let mut out = String::new();
+    out.push_str(crate::emit_json_loops::HTML_LOCALS_HELPERS);
+    out.push('\n');
+    out.push_str(crate::emit_json_loops::JSON_LOOP_HELPERS);
+    out.push('\n');
     for layout in &ir.layouts { out.push_str(&emit_layout_fn(ir, layout)); out.push_str("\n\n"); }
     if !ir.layouts.is_empty() { out.push_str(&emit_named_layout_dispatcher(ir)); out.push_str("\n\n"); }
     for partial in &ir.partials { out.push_str(&emit_partial_map_fn(ir, partial)); out.push_str("\n\n"); }

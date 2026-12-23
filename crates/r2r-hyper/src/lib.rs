@@ -3,7 +3,10 @@ pub mod ir;
 pub mod reader;
 pub mod reflect;
 
-pub use emit::{cargo_tls_deps, emit_listener_rs, emit_tls_rs, files as emit_files};
+pub use emit::{
+    cargo_http_client_deps, cargo_http_client_deps_with_fips, cargo_tls_deps, emit_http_client_rs,
+    emit_http_client_rs_with_fips, emit_listener_rs, emit_tls_rs, files as emit_files,
+};
 pub use ir::{
     effective_tls_profile, parse_tls_profile, HyperConfig, HyperIr, TlsConfig, TlsProfile,
 };

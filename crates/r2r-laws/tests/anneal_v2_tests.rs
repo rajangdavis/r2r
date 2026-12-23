@@ -290,7 +290,7 @@ fn live_profile_v2_struct_array_slice_verified_and_mutant_killed() {
     );
     assert_eq!(pos_ledger.spec_closure_sha256, receipt.spec_closure_sha256);
     assert_eq!(pos_ledger.bundle_sha256.len(), 64, "expected 64-hex bundle_sha256");
-    let pcc_pos = PccLedger {
+    let mut pcc_pos = PccLedger {
         tier0: Tier0Ledger::from_witness(
             &LawsWitness { total_laws: 1, property_laws: 1, total_cases: 1, non_vacuous: true },
             &["v2_frame_header_valid".to_string()],
@@ -298,6 +298,16 @@ fn live_profile_v2_struct_array_slice_verified_and_mutant_killed() {
         kani: None,
         anneal: Some(pos_ledger),
     };
+    assert!(
+        !pcc_pos.is_anneal_verified(),
+        "raw AnnealLedger::from_bundle_and_run must stay fail-closed until universal_proof + emitted_source_sha256 are bound"
+    );
+    assert!(pcc_pos.has_unverified_anneal_failure());
+    {
+        let a = pcc_pos.anneal.as_mut().expect("anneal entry");
+        a.universal_proof = true;
+        a.emitted_source_sha256 = Some("33".repeat(32));
+    }
     assert!(pcc_pos.is_anneal_verified());
     assert!(!pcc_pos.has_unverified_anneal_failure());
 

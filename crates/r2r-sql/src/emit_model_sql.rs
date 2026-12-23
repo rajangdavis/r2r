@@ -1,15 +1,17 @@
 use crate::emit::{rust_str_lit, to_pascal};
+use crate::emit_model_encrypts::{attach_filter_encrypts, ParamEncryptSpec};
+use crate::emit_model_ext::{build_deferred_eager_select, build_mysql_straight_join_select};
 use crate::emit_model_writes_sql::synthesize_extended_query;
 use crate::emit_stream::rewrite_placeholders_to_sqlite_positional;
 use crate::ir::{RecordFieldSpec, SqlIr};
 use crate::model::{
     model_primary_key, model_table, table_to_record_fields, AssocKind, DestroyStep, FilterOp,
-    JoinClause, JoinKind, ModelQueryKind, ModelQuerySpec, ModelSpec, OrderClause, WhereFilter,
+    ModelQueryKind, ModelQuerySpec, ModelSpec, OrderClause, WhereFilter,
 };
 use crate::pg_placeholders::rewrite_placeholders_to_pg_dollar;
 use crate::reader::{extract_sql_placeholders, rewrite_placeholders_to_qmark};
 use r2r_core::types::ScalarType;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 /// SQL dialect target used when synthesizing adapter-specific expressions such as `InIds`.
@@ -27,6 +29,7 @@ pub(crate) struct ModelParamSpec {
     pub name: String,
     pub ty: ScalarType,
     pub optional: bool,
+    pub encrypt: Option<ParamEncryptSpec>,
 }
 
 impl ModelParamSpec {
@@ -51,6 +54,7 @@ pub(crate) struct SynthesizedSql {
     pub sqlite_order: Vec<String>,
     pub mysql_sql: String,
     pub mysql_order: Vec<String>,
+    pub mysql_shallow_sql: Option<String>,
     pub pg_sql: String,
     pub pg_order: Vec<String>,
     pub placeholders: Vec<String>,
@@ -62,10 +66,15 @@ pub(crate) struct SynthesizedSql {
 #[derive(Debug, Clone)]
 pub(crate) struct ModelQueryPlan {
     pub spec: ModelQuerySpec,
+    pub model_table: String,
+    pub model_encrypts: Vec<r2r_record::EncryptsSpec>,
+    pub model_digests: Vec<r2r_record::DigestsSpec>,
+    pub eager_encrypts: Vec<r2r_record::EncryptsSpec>,
     pub pk_col: String,
     pub fields: Vec<RecordFieldSpec>,
     pub eager_assoc: Option<(String, String, String, Vec<RecordFieldSpec>)>,
     pub includes_assoc: Option<(AssocKind, String, String, String, String, Vec<RecordFieldSpec>)>,
+    pub preload_nodes: Vec<crate::emit_model_includes::PreloadNodePlan>,
     pub group_row_struct: Option<(String, Vec<RecordFieldSpec>)>,
     pub params_struct: Option<(String, Vec<ModelParamSpec>)>,
     pub primary_sql: SynthesizedSql,
@@ -89,6 +98,9 @@ pub(crate) fn synthesize_model_queries(ir: &SqlIr) -> Vec<ModelQueryPlan> {
         let Some(tbl) = model_table(model, ir.schema.as_ref()) else { continue; };
         let fields = table_to_record_fields(tbl);
         let (pk_col, pk_ty) = model_primary_key(tbl);
+        let mut scoped = mq.clone();
+        crate::model_ext::apply_sti_filters(&mut scoped.kind, model);
+        let mq = &scoped;
         let upper = mq.fn_name.to_ascii_uppercase();
         let params_name = format!("{}Params", to_pascal(&mq.fn_name));
 
@@ -104,9 +116,11 @@ pub(crate) fn synthesize_model_queries(ir: &SqlIr) -> Vec<ModelQueryPlan> {
             let tt = model_table(tm, ir.schema.as_ref())?;
             Some((a.name.clone(), a.target_model.clone(), tt.name.clone(), table_to_record_fields(tt)))
         });
+        let eager_encrypts = eager_name.and_then(|n| model.find_assoc(n)).and_then(|a| model_map.get(a.target_model.as_str()).copied()).map(|tm| tm.encrypts.clone()).unwrap_or_default();
         let eager_fk = eager_name
             .and_then(|aname| model.find_assoc(aname))
             .map(|a| a.foreign_key.as_str());
+        let deferred_fk = eager_fk.filter(|fk| tbl.columns.iter().any(|c| c.name == *fk && !c.nullable));
 
         match &mq.kind {
             ModelQueryKind::Count { filters, joins, distinct } => {
@@ -122,13 +136,16 @@ pub(crate) fn synthesize_model_queries(ir: &SqlIr) -> Vec<ModelQueryPlan> {
                     append_where_dialect(&mut sql, qual, filters, &alias_map, d);
                     sql
                 }, "i64".to_string(), Vec::new());
-                let args = dedup_filter_args(filters, false, false, None);
+                let mut args = dedup_filter_args(filters, false, false, None);
+                attach_filter_encrypts(model, filters, &mut args);
                 plans.push(ModelQueryPlan {
                     spec: mq.clone(),
+                    model_table: model.table.clone(), model_encrypts: model.encrypts.clone(), model_digests: model.digests.clone(), eager_encrypts: Vec::new(),
                     pk_col: pk_col.to_string(),
                     fields,
                     eager_assoc: None,
                     includes_assoc: None,
+                    preload_nodes: Vec::new(),
                     group_row_struct: None,
                     params_struct: (!args.is_empty()).then_some((params_name, args)),
                     primary_sql,
@@ -148,15 +165,17 @@ pub(crate) fn synthesize_model_queries(ir: &SqlIr) -> Vec<ModelQueryPlan> {
                 } else {
                     pk_col.to_string()
                 };
-                let sql = format!("SELECT {select_list} FROM {from_join} WHERE {qual_pk} = :id");
-                let args = vec![ModelParamSpec { name: "id".to_string(), ty: pk_ty, optional: false }];
+                let sql = format!("SELECT {select_list} FROM {from_join} WHERE {qual_pk} = :id{}", crate::model_ext::sti_and_suffix(model, None));
+                let args = vec![ModelParamSpec { name: "id".to_string(), ty: pk_ty, optional: false, encrypt: None }];
                 let primary_sql = make_synth(&format!("SQL_{upper}"), &mq.fn_name, false, sql, format!("Option<{row_ty}>"), expected_cols);
                 plans.push(ModelQueryPlan {
                     spec: mq.clone(),
+                    model_table: model.table.clone(), model_encrypts: model.encrypts.clone(), model_digests: model.digests.clone(), eager_encrypts,
                     pk_col: pk_col.to_string(),
                     fields,
                     eager_assoc,
                     includes_assoc: None,
+                    preload_nodes: Vec::new(),
                     group_row_struct: None,
                     params_struct: Some((params_name, args)),
                     primary_sql,
@@ -176,6 +195,11 @@ pub(crate) fn synthesize_model_queries(ir: &SqlIr) -> Vec<ModelQueryPlan> {
                 let qual = qualify_own.then_some(model.table.as_str());
                 let distinct_kw = if *distinct { "DISTINCT " } else { "" };
                 let primary_sql = make_synth_dialects(&format!("SQL_{upper}"), &mq.fn_name, false, |d| {
+                    if joins.is_empty() && !*distinct && *has_limit && !filters.iter().any(|f| f.table_alias.is_some()) {
+                        if let Some(deferred) = build_deferred_eager_select(
+                            &select_list, &model.table, pk_col, eager_assoc.as_ref(), deferred_fk, filters, order, *has_offset, d,
+                        ) { return deferred; }
+                    }
                     let mut sql = format!("SELECT {distinct_kw}{select_list} FROM {from_join}{join_sql}");
                     append_where_dialect(&mut sql, qual, filters, &alias_map, d);
                     append_order(&mut sql, qual, order);
@@ -183,13 +207,16 @@ pub(crate) fn synthesize_model_queries(ir: &SqlIr) -> Vec<ModelQueryPlan> {
                     if *has_offset { sql.push_str(" OFFSET :offset"); }
                     sql
                 }, format!("Vec<{row_ty}>"), expected_cols);
-                let args = dedup_filter_args(filters, *has_limit, *has_offset, None);
+                let mut args = dedup_filter_args(filters, *has_limit, *has_offset, None);
+                attach_filter_encrypts(model, filters, &mut args);
                 plans.push(ModelQueryPlan {
                     spec: mq.clone(),
+                    model_table: model.table.clone(), model_encrypts: model.encrypts.clone(), model_digests: model.digests.clone(), eager_encrypts,
                     pk_col: pk_col.to_string(),
                     fields,
                     eager_assoc,
                     includes_assoc: None,
+                    preload_nodes: Vec::new(),
                     group_row_struct: None,
                     params_struct: (!args.is_empty()).then_some((params_name, args)),
                     primary_sql,
@@ -211,20 +238,33 @@ pub(crate) fn synthesize_model_queries(ir: &SqlIr) -> Vec<ModelQueryPlan> {
                     append_where_dialect(&mut count_sql, None, filters, &empty_alias, d);
                     count_sql
                 }, "i64".to_string(), Vec::new());
-                let primary_sql = make_synth_dialects(&format!("SQL_{upper}"), &mq.fn_name, false, |d| {
+                let mut primary_sql = make_synth_dialects(&format!("SQL_{upper}"), &mq.fn_name, false, |d| {
+                    if let Some(deferred) = build_deferred_eager_select(
+                        &select_list, &model.table, pk_col, eager_assoc.as_ref(), deferred_fk, filters, order, true, d,
+                    ) { return deferred; }
                     let mut page_sql = format!("SELECT {select_list} FROM {from_join}");
                     append_where_dialect(&mut page_sql, qual, filters, &empty_alias, d);
                     append_order(&mut page_sql, qual, order);
                     page_sql.push_str(" LIMIT :limit OFFSET :offset");
                     page_sql
                 }, format!("Page<{row_ty}>"), expected_cols);
-                let args = dedup_filter_args(filters, false, false, None);
+                if let Some(shallow_named) = build_mysql_straight_join_select(
+                    &select_list, &model.table, eager_assoc.as_ref(), deferred_fk, filters, order, true,
+                ) {
+                    let (shallow_mysql_sql, shallow_order) = rewrite_placeholders_to_qmark(&shallow_named);
+                    assert_eq!(shallow_order, primary_sql.mysql_order);
+                    primary_sql.mysql_shallow_sql = Some(shallow_mysql_sql);
+                }
+                let mut args = dedup_filter_args(filters, false, false, None);
+                attach_filter_encrypts(model, filters, &mut args);
                 plans.push(ModelQueryPlan {
                     spec: mq.clone(),
+                    model_table: model.table.clone(), model_encrypts: model.encrypts.clone(), model_digests: model.digests.clone(), eager_encrypts,
                     pk_col: pk_col.to_string(),
                     fields,
                     eager_assoc,
                     includes_assoc: None,
+                    preload_nodes: Vec::new(),
                     group_row_struct: None,
                     params_struct: (!args.is_empty()).then_some((params_name, args)),
                     primary_sql,
@@ -258,14 +298,17 @@ pub(crate) fn synthesize_model_queries(ir: &SqlIr) -> Vec<ModelQueryPlan> {
                     AssocKind::BelongsTo => target_pk,
                 };
                 let probe_sql = format!("SELECT {} FROM {} WHERE {probe_col} IN (:fk_0)", child_cols.join(", "), tt.name);
-                let args = dedup_filter_args(filters, *has_limit, *has_offset, None);
+                let mut args = dedup_filter_args(filters, *has_limit, *has_offset, None);
+                attach_filter_encrypts(model, filters, &mut args);
                 let secondary_sql = make_synth(&format!("SQL_{upper}_ASSOC_PROBE"), &format!("{}_assoc_probe", mq.fn_name), false, probe_sql, format!("Vec<{}>", a.target_model), child_cols);
                 plans.push(ModelQueryPlan {
                     spec: mq.clone(),
+                    model_table: model.table.clone(), model_encrypts: model.encrypts.clone(), model_digests: model.digests.clone(), eager_encrypts: Vec::new(),
                     pk_col: pk_col.to_string(),
                     fields,
                     eager_assoc: None,
                     includes_assoc: Some((a.kind, a.name.clone(), a.target_model.clone(), tt.name.clone(), a.foreign_key.clone(), tfields)),
+                    preload_nodes: Vec::new(),
                     group_row_struct: None,
                     params_struct: (!args.is_empty()).then_some((params_name, args)),
                     primary_sql,
@@ -301,13 +344,16 @@ pub(crate) fn synthesize_model_queries(ir: &SqlIr) -> Vec<ModelQueryPlan> {
                     if *has_limit { sql.push_str(" LIMIT :limit"); }
                     sql
                 }, format!("Vec<{row_struct_name}>"), exp);
-                let args = dedup_filter_args(filters, *has_limit, false, Some(having_param.as_str()));
+                let mut args = dedup_filter_args(filters, *has_limit, false, Some(having_param.as_str()));
+                attach_filter_encrypts(model, filters, &mut args);
                 plans.push(ModelQueryPlan {
                     spec: mq.clone(),
+                    model_table: model.table.clone(), model_encrypts: model.encrypts.clone(), model_digests: model.digests.clone(), eager_encrypts: Vec::new(),
                     pk_col: pk_col.to_string(),
                     fields,
                     eager_assoc: None,
                     includes_assoc: None,
+                    preload_nodes: Vec::new(),
                     group_row_struct: Some((row_struct_name, row_fields)),
                     params_struct: Some((params_name, args)),
                     primary_sql,
@@ -317,6 +363,16 @@ pub(crate) fn synthesize_model_queries(ir: &SqlIr) -> Vec<ModelQueryPlan> {
                     scalar_field: None,
                     aggregate_ty: None,
                 });
+            }
+            ModelQueryKind::Preload { includes, filters, order, has_limit, has_offset } => {
+                plans.push(crate::emit_model_includes::synthesize_preload_plan(
+                    mq, model, pk_col, fields, &upper, &params_name, includes, filters, order, *has_limit, *has_offset, ir,
+                ));
+            }
+            ModelQueryKind::FindBatch { filters, has_finish, .. } => {
+                plans.push(crate::emit_model_r2::synthesize_find_batch_plan(
+                    mq, model, pk_col, pk_ty, fields, &upper, &params_name, filters, *has_finish,
+                ));
             }
             _ => {
                 if let Some(plan) = synthesize_extended_query(mq, model, pk_col, pk_ty, fields, &upper, &params_name, &model_map, ir) {
@@ -407,6 +463,7 @@ pub(crate) fn make_synth_dialects(
         sqlite_order,
         mysql_sql,
         mysql_order,
+        mysql_shallow_sql: None,
         pg_sql,
         pg_order,
         placeholders,
@@ -415,45 +472,7 @@ pub(crate) fn make_synth_dialects(
     }
 }
 
-pub(crate) fn build_join_clause(
-    owner: &ModelSpec,
-    owner_pk: &str,
-    joins: &[JoinClause],
-    model_map: &BTreeMap<&str, &ModelSpec>,
-    ir: &SqlIr,
-) -> (String, BTreeMap<String, String>) {
-    let mut out = String::new();
-    let mut alias_map = BTreeMap::new();
-    for j in joins {
-        let Some(a) = owner.find_assoc(&j.assoc) else { continue; };
-        let (target_table, target_pk) = if let Some(ref tbl) = a.table_override {
-            let is_vt = ir.schema.as_ref().is_some_and(|s| s.virtual_tables.iter().any(|v| v.name == *tbl));
-            let pk = if is_vt { "rowid" } else { ir.schema.as_ref().and_then(|s| s.tables.iter().find(|t| t.name == *tbl)).map(|t| model_primary_key(t).0).unwrap_or("id") };
-            (tbl.clone(), pk)
-        } else if let Some(tm) = model_map.get(a.target_model.as_str()) {
-            let pk = model_table(tm, ir.schema.as_ref()).map(|t| model_primary_key(t).0).unwrap_or("id");
-            (tm.table.clone(), pk)
-        } else {
-            continue;
-        };
-        let kw = match j.kind { JoinKind::Inner => "INNER JOIN", JoinKind::Left => "LEFT JOIN" };
-        match a.kind {
-            AssocKind::BelongsTo => {
-                let _ = write!(out, " {kw} {target_table} ON {target_table}.{target_pk} = {}.{}", owner.table, a.foreign_key);
-            }
-            AssocKind::HasMany | AssocKind::HasOne => {
-                let _ = write!(out, " {kw} {target_table} ON {target_table}.{} = {}.{owner_pk}", a.foreign_key, owner.table);
-                if let Some(ref poly) = a.polymorphic_as {
-                    let escaped = owner.name.replace('\'', "''");
-                    let _ = write!(out, " AND {target_table}.{poly}_type = '{escaped}'");
-                }
-            }
-        }
-        alias_map.insert(j.assoc.clone(), target_table.clone());
-        alias_map.insert(target_table.clone(), target_table);
-    }
-    (out, alias_map)
-}
+pub(crate) use crate::emit_model_ext::build_join_clause;
 
 fn build_select_and_from(
     table: &str,
@@ -528,6 +547,15 @@ pub(crate) fn append_where_dialect(
                     if f.negated { let _ = write!(sql, "NOT {inner}"); } else { sql.push_str(&inner); }
                 }
             },
+            FilterOp::LiteralEq => {
+                let kw = if f.negated { "!=" } else { "=" };
+                let lit = crate::emit_model_ext::literal_token(f, matches!(dialect, SqlDialect::Postgres | SqlDialect::Canon));
+                let _ = write!(sql, "{col_expr} {kw} {lit}");
+            }
+            FilterOp::Expr => {
+                let inner = format!("({})", f.column);
+                if f.negated { let _ = write!(sql, "NOT {inner}"); } else { sql.push_str(&inner); }
+            }
             FilterOp::IsNull | FilterOp::IsNotNull => {
                 let eff = if f.negated { f.op.negated() } else { f.op };
                 let _ = write!(sql, "{col_expr} {}", eff.as_sql());
@@ -554,31 +582,4 @@ pub(crate) fn append_order(sql: &mut String, qual: Option<&str>, order: &[OrderC
     }
 }
 
-pub(crate) fn dedup_filter_args(
-    filters: &[WhereFilter],
-    has_limit: bool,
-    has_offset: bool,
-    having_param: Option<&str>,
-) -> Vec<ModelParamSpec> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for f in filters {
-        if f.op.is_unary() { continue; }
-        let ty = if f.op == FilterOp::InIds { ScalarType::String } else { f.ty };
-        if seen.insert(f.param_name.clone()) {
-            out.push(ModelParamSpec { name: f.param_name.clone(), ty, optional: false });
-        }
-    }
-    if let Some(hp) = having_param {
-        if seen.insert(hp.to_string()) {
-            out.push(ModelParamSpec { name: hp.to_string(), ty: ScalarType::I64, optional: false });
-        }
-    }
-    if has_limit && seen.insert("limit".to_string()) {
-        out.push(ModelParamSpec { name: "limit".to_string(), ty: ScalarType::I64, optional: false });
-    }
-    if has_offset && seen.insert("offset".to_string()) {
-        out.push(ModelParamSpec { name: "offset".to_string(), ty: ScalarType::I64, optional: false });
-    }
-    out
-}
+pub(crate) use crate::emit_model_ext::dedup_filter_args;

@@ -74,12 +74,12 @@ mcp "auth_demo" do
     scope :admin_ops
     role :viewer, scopes: [:read_posts]
     role :editor, scopes: [:read_posts, :write_posts]
-    key_epoch current: 2, accept_previous: true, secret_env: "TRAX_AUTH_SECRET"
+    key_epoch current: 2, accept_previous: true, secret_env: "SOKURYU_AUTH_SECRET"
     token_ttl 900
     rate_limit burst: 60, refill_per_sec: 10
     oauth2 resource: "https://api.example.com", issuer: "https://auth.example.com", pkce: :s256
     passkey rp_id: "example.com", rp_name: "Example"
-    stdio_auth env: "TRAX_MCP_TOKEN", default_scopes: [:read_posts], allow_unauthenticated: false
+    stdio_auth env: "SOKURYU_MCP_TOKEN", default_scopes: [:read_posts], allow_unauthenticated: false
     audit :jsonl
   end
 
@@ -180,7 +180,7 @@ fragment dsl: :auth do
   auth do
     scope :read_items, bit: 0
     role :reader, scopes: [:read_items]
-    key_epoch current: 1, accept_previous: true, secret_env: "TRAX_AUTH_SECRET"
+    key_epoch current: 1, accept_previous: true, secret_env: "SOKURYU_AUTH_SECRET"
     passkey rp_id: "example.com", origin: "https://example.com"
     audit :jsonl
   end
@@ -221,10 +221,13 @@ end
     let cargo = files.get("Cargo.toml").unwrap();
     assert!(!cargo.contains("ring ="), "no ring dep without auth block");
     assert!(!cargo.contains("base64 ="), "no base64 dep without auth block");
+    assert!(cargo.contains(r#"subtle = "2""#), "bearer auth must pin subtle");
     let main_rs = files.get("src/main.rs").unwrap();
     assert!(main_rs.contains("require_bearer"));
+    assert!(main_rs.contains("subtle::ConstantTimeEq"), "bearer compare must use subtle::ConstantTimeEq");
     let lock = files.get("Cargo.lock").unwrap();
     assert!(!lock.contains("name = \"ring\""));
+    assert!(lock.contains("name = \"subtle\""));
 }
 
 #[test]
@@ -238,7 +241,7 @@ mcp "secure_http_mcp" do
     scope :write_posts, bit: 1
     role :viewer, scopes: [:read_posts]
     role :editor, scopes: [:read_posts, :write_posts]
-    key_epoch current: 2, accept_previous: true, secret_env: "TRAX_TEST_HTTP_SECRET"
+    key_epoch current: 2, accept_previous: true, secret_env: "SOKURYU_TEST_HTTP_SECRET"
     token_ttl 900
     rate_limit burst: 2, refill_per_sec: 1
     oauth2 resource: "https://api.example.com", issuer: "https://auth.example.com", pkce: :s256
@@ -261,6 +264,9 @@ end
     let cargo = files.get("Cargo.toml").unwrap();
     assert!(cargo.contains(r#"ring = "0.17""#));
     assert!(cargo.contains(r#"base64 = "0.22""#));
+    assert!(cargo.contains(r#"zeroize = "1""#));
+    let auth_rs = files.get("src/auth.rs").unwrap();
+    assert!(auth_rs.contains("zeroize::Zeroizing"), "auth secrets must use zeroize::Zeroizing");
 
     // Append live runtime tests into emitted src/main.rs to verify crypto, rotation, revocation,
     // RBAC, pack boundaries, JSONL audit, 401 WWW-Authenticate, 429 rate limit, and RFC 9728!
@@ -298,7 +304,7 @@ mod live_auth_tests {
             + 600;
 
         // Current epoch (2) and previous epoch (1) both verify; epoch 3 rejected.
-        let editor_claims = auth::TraxTokenClaims {
+        let editor_claims = auth::SokuryuTokenClaims {
             sub: "user-42".to_string(),
             role: "editor".to_string(),
             scopes: auth::SCOPE_READ_POSTS | auth::SCOPE_WRITE_POSTS,
@@ -307,31 +313,31 @@ mod live_auth_tests {
             jti: "jti-editor-1".to_string(),
             pack: Some("cms".to_string()),
         };
-        let tok_e2 = auth::mint_trax_token(&editor_claims).expect("mint epoch 2");
-        assert!(tok_e2.starts_with("trax1."));
-        assert_eq!(auth::verify_trax_token(&tok_e2).unwrap(), editor_claims);
+        let tok_e2 = auth::mint_sokuryu_token(&editor_claims).expect("mint epoch 2");
+        assert!(tok_e2.starts_with("sokuryu1."));
+        assert_eq!(auth::verify_sokuryu_token(&tok_e2).unwrap(), editor_claims);
 
-        let prev_claims = auth::TraxTokenClaims { epoch: 1, jti: "jti-prev-1".to_string(), ..editor_claims.clone() };
-        let tok_e1 = auth::mint_trax_token(&prev_claims).expect("mint epoch 1");
-        assert_eq!(auth::verify_trax_token(&tok_e1).unwrap().epoch, 1);
+        let prev_claims = auth::SokuryuTokenClaims { epoch: 1, jti: "jti-prev-1".to_string(), ..editor_claims.clone() };
+        let tok_e1 = auth::mint_sokuryu_token(&prev_claims).expect("mint epoch 1");
+        assert_eq!(auth::verify_sokuryu_token(&tok_e1).unwrap().epoch, 1);
 
-        let bad_epoch = auth::TraxTokenClaims { epoch: 3, jti: "jti-e3".to_string(), ..editor_claims.clone() };
-        let tok_e3 = auth::mint_trax_token(&bad_epoch).expect("mint epoch 3");
-        assert_eq!(auth::verify_trax_token(&tok_e3), Err(auth::AuthError::UnsupportedEpoch));
+        let bad_epoch = auth::SokuryuTokenClaims { epoch: 3, jti: "jti-e3".to_string(), ..editor_claims.clone() };
+        let tok_e3 = auth::mint_sokuryu_token(&bad_epoch).expect("mint epoch 3");
+        assert_eq!(auth::verify_sokuryu_token(&tok_e3), Err(auth::AuthError::UnsupportedEpoch));
 
         // Tampered signature rejected.
         let tampered = format!("{tok_e2}x");
-        assert!(matches!(auth::verify_trax_token(&tampered), Err(auth::AuthError::MalformedToken | auth::AuthError::InvalidSignature)));
+        assert!(matches!(auth::verify_sokuryu_token(&tampered), Err(auth::AuthError::MalformedToken | auth::AuthError::InvalidSignature)));
 
         // Expired token rejected.
-        let exp_claims = auth::TraxTokenClaims { exp: 1, jti: "jti-exp".to_string(), ..editor_claims.clone() };
-        let tok_exp = auth::mint_trax_token(&exp_claims).expect("mint expired");
-        assert_eq!(auth::verify_trax_token(&tok_exp), Err(auth::AuthError::Expired));
+        let exp_claims = auth::SokuryuTokenClaims { exp: 1, jti: "jti-exp".to_string(), ..editor_claims.clone() };
+        let tok_exp = auth::mint_sokuryu_token(&exp_claims).expect("mint expired");
+        assert_eq!(auth::verify_sokuryu_token(&tok_exp), Err(auth::AuthError::Expired));
 
         // Revocation enforced.
         auth::revoke_jti("jti-prev-1");
         assert!(auth::is_revoked("jti-prev-1"));
-        assert_eq!(auth::verify_trax_token(&tok_e1), Err(auth::AuthError::Revoked));
+        assert_eq!(auth::verify_sokuryu_token(&tok_e1), Err(auth::AuthError::Revoked));
 
         // Per-tool RBAC, scope, and pack boundary checks inside CURRENT_PRINCIPAL.
         assert_eq!(
@@ -344,7 +350,7 @@ mod live_auth_tests {
             assert!(wrong_pack.to_string().contains("pack_denied"));
         }).await;
 
-        let viewer_claims = auth::TraxTokenClaims {
+        let viewer_claims = auth::SokuryuTokenClaims {
             sub: "user-7".to_string(),
             role: "viewer".to_string(),
             scopes: auth::SCOPE_READ_POSTS,
@@ -440,8 +446,8 @@ mcp "stdio_strict_mcp" do
     scope :read_docs, bit: 0
     scope :delete_docs, bit: 1
     role :reader, scopes: [:read_docs]
-    key_epoch current: 1, accept_previous: false, secret_env: "TRAX_TEST_STDIO_SECRET"
-    stdio_auth env: "TRAX_TEST_STDIO_TOKEN", default_scopes: [:read_docs], allow_unauthenticated: false
+    key_epoch current: 1, accept_previous: false, secret_env: "SOKURYU_TEST_STDIO_SECRET"
+    stdio_auth env: "SOKURYU_TEST_STDIO_TOKEN", default_scopes: [:read_docs], allow_unauthenticated: false
     audit :jsonl
   end
 
@@ -476,12 +482,12 @@ mod live_stdio_tests {
         assert!(auth::init_stdio_principal().is_err());
 
         // Fail-closed on invalid token.
-        std::env::set_var(auth::STDIO_AUTH_ENV, "trax1.bad.sig");
+        std::env::set_var(auth::STDIO_AUTH_ENV, "sokuryu1.bad.sig");
         assert!(auth::init_stdio_principal().is_err());
 
         // Valid least-privilege token binds principal and enforces per-tool scopes.
         let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 600;
-        let claims = auth::TraxTokenClaims {
+        let claims = auth::SokuryuTokenClaims {
             sub: "cli-op".to_string(),
             role: "reader".to_string(),
             scopes: auth::SCOPE_READ_DOCS,
@@ -490,7 +496,7 @@ mod live_stdio_tests {
             jti: "jti-stdio-1".to_string(),
             pack: None,
         };
-        let tok = auth::mint_trax_token(&claims).unwrap();
+        let tok = auth::mint_sokuryu_token(&claims).unwrap();
         std::env::set_var(auth::STDIO_AUTH_ENV, &tok);
         let bound = auth::init_stdio_principal().expect("valid stdio token binds");
         assert_eq!(bound.sub, "cli-op");
@@ -544,4 +550,41 @@ mod live_stdio_local_tests {
         String::from_utf8_lossy(&out2.stderr)
     );
     let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn token_ttl_accepts_duration_literals_and_emits_u64_secs() {
+    for (expr, expected_secs) in [("1.hour", 3600u64), ("30.minutes", 1800u64), ("1.day", 86_400u64)] {
+        let src = format!(
+            r#"mcp "ttl_dur" do
+  transport :http, port: 8080, path: "/mcp"
+  auth do
+    scope :read, bit: 0
+    key_epoch current: 1, accept_previous: false, secret_env: "SOKURYU_AUTH_SECRET"
+    token_ttl {expr}
+  end
+  tool :ping, description: "Ping", require_scope: :read do
+    "pong"
+  end
+end"#
+        );
+        let ir = compile("ttl_dur.rbst", &src).expect("duration literal token_ttl compiles");
+        assert_eq!(ir.auth.as_ref().unwrap().token_ttl, expected_secs);
+        let parts = emit_part_files(&ir);
+        let auth_rs = parts.get("auth.rs").expect("auth.rs emitted");
+        assert!(
+            auth_rs.contains(&format!("pub const TOKEN_TTL_SECS: u64 = {expected_secs};")),
+            "missing TOKEN_TTL_SECS for {expr}: {auth_rs}"
+        );
+    }
+}
+
+#[test]
+fn token_ttl_rejects_non_positive_subsecond_and_invalid_literals() {
+    for bad in ["0", "-5", "0.seconds", "-5.seconds", "500.milliseconds", "\"1h\""] {
+        let src = format!(r#"mcp "bad_ttl" do auth do token_ttl {bad} end end"#);
+        let err = compile("bad_ttl.rbst", &src).expect_err("invalid token_ttl must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("E-AUTH-SYNTAX"), "expected E-AUTH-SYNTAX for `{bad}`, got: {msg}");
+    }
 }

@@ -41,7 +41,7 @@ pub fn cargo_toml(ir: &TuiIr) -> String {
     }
     for b in &ir.bindings {
         for c in &b.crates {
-            deps.insert(c.name.clone(), c.req.clone());
+            deps.insert(c.name.clone(), c.cargo_toml_value());
         }
     }
     for (k, v) in deps {

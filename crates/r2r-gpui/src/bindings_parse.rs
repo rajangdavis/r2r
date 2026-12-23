@@ -13,6 +13,9 @@ pub const GPUI_BINDING_CONFIG: BindingParseConfig = BindingParseConfig {
     allow_effects: true,
     allow_const_writes: true,
     nilable_hint: "; there is no nil in GPUI bindings",
+    allow_async: false,
+    allow_state: false,
+    allow_rich_types: false,
 };
 
 /// Parse a GPUI binding Ruby source file using Prism into a validated `BindingSpec`.

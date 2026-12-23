@@ -32,7 +32,7 @@ fn clap_registry() -> DomainRegistry {
 #[test]
 fn multifile_shared_fragment_embed_and_stdlib_builds_and_runs_binary() {
     let root = make_temp_dir("multifile");
-    write_file(&root, "assets/banner.txt", "TRAX-V1");
+    write_file(&root, "assets/banner.txt", "SOKURYU-V1");
     write_file(&root, "dsl/schema.sql", "CREATE TABLE items(id INTEGER);");
     write_file(
         &root,

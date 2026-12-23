@@ -84,14 +84,18 @@ end
     assert!(root_cargo.contains("[workspace]"), "root Cargo.toml missing [workspace]:\n{root_cargo}");
     assert!(root_cargo.contains(r#""packs/accounts""#), "missing packs/accounts member");
     assert!(root_cargo.contains(r#""packs/billing""#), "missing packs/billing member");
+    assert!(root_cargo.contains("[profile.release]\nlto = \"thin\"\ncodegen-units = 1"), "root Cargo.toml missing release profile:\n{root_cargo}");
+    assert!(!root_cargo.contains("panic = \"abort\""), "root Cargo.toml must not set panic=abort:\n{root_cargo}");
 
     let acct_cargo = files.get("packs/accounts/Cargo.toml").expect("accounts Cargo.toml");
     assert!(acct_cargo.contains(r#"name = "accounts""#));
     assert!(!acct_cargo.contains("billing"), "accounts must not depend on billing");
+    assert!(!acct_cargo.contains("[profile.release]"), "member Cargo.toml must not emit [profile.release]:\n{acct_cargo}");
 
     let bill_cargo = files.get("packs/billing/Cargo.toml").expect("billing Cargo.toml");
     assert!(bill_cargo.contains(r#"name = "billing""#));
     assert!(bill_cargo.contains(r#"accounts = { path = "../accounts" }"#), "got:\n{bill_cargo}");
+    assert!(!bill_cargo.contains("[profile.release]"), "member Cargo.toml must not emit [profile.release]:\n{bill_cargo}");
 
     let bill_lib = files.get("packs/billing/src/lib.rs").expect("billing lib.rs");
     assert!(bill_lib.contains("#![forbid(unsafe_code)]"));

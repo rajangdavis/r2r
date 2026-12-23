@@ -9,18 +9,18 @@ use crate::ir_sanitizer::{
 };
 use std::fmt::Write as _;
 
-const EDITABLE_RUNTIME: &str = r##"const TRAX_EDITABLE_VOID: [&str; 18] = ["area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr"];
-const TRAX_EDITABLE_RAW: [&str; 8] = ["style", "script", "xmp", "iframe", "noembed", "noframes", "plaintext", "noscript"];
+const EDITABLE_RUNTIME: &str = r##"const SOKURYU_EDITABLE_VOID: [&str; 18] = ["area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr"];
+const SOKURYU_EDITABLE_RAW: [&str; 8] = ["style", "script", "xmp", "iframe", "noembed", "noframes", "plaintext", "noscript"];
 
 #[allow(dead_code)]
-fn trax_editable_escape(out: &mut String, text: &str, attribute: bool) {
+fn sokuryu_editable_escape(out: &mut String, text: &str, attribute: bool) {
     for c in text.chars() {
         match c { '&' => out.push_str("&amp;"), '\u{a0}' => out.push_str("&nbsp;"), '"' if attribute => out.push_str("&quot;"), '<' if !attribute => out.push_str("&lt;"), '>' if !attribute => out.push_str("&gt;"), _ => out.push(c) }
     }
 }
 
 #[allow(dead_code)]
-fn trax_attachment_orders(source: &str) -> Vec<Vec<String>> {
+fn sokuryu_attachment_orders(source: &str) -> Vec<Vec<String>> {
     let lower = source.to_ascii_lowercase();
     let bytes = source.as_bytes();
     let mut orders = Vec::new();
@@ -54,7 +54,7 @@ fn trax_attachment_orders(source: &str) -> Vec<Vec<String>> {
 }
 
 #[allow(dead_code)]
-fn trax_editable_write<F: FnMut(::scraper::ElementRef, &mut Vec<(String, String)>) -> bool>(
+fn sokuryu_editable_write<F: FnMut(::scraper::ElementRef, &mut Vec<(String, String)>) -> bool>(
     element: ::scraper::ElementRef, orders: &[Vec<String>], next: &mut usize, rewrite: &mut F, raw: bool, out: &mut String,
 ) {
     for child in element.children() {
@@ -74,15 +74,15 @@ fn trax_editable_write<F: FnMut(::scraper::ElementRef, &mut Vec<(String, String)
             }
             out.push('<'); out.push_str(name);
             for (key, value) in &attrs {
-                out.push(' '); out.push_str(key); out.push_str("=\""); trax_editable_escape(out, value, true); out.push('"');
+                out.push(' '); out.push_str(key); out.push_str("=\""); sokuryu_editable_escape(out, value, true); out.push('"');
             }
             out.push('>');
-            if TRAX_EDITABLE_VOID.contains(&name) { continue; }
-            trax_editable_write(child, orders, next, rewrite, TRAX_EDITABLE_RAW.contains(&name), out);
+            if SOKURYU_EDITABLE_VOID.contains(&name) { continue; }
+            sokuryu_editable_write(child, orders, next, rewrite, SOKURYU_EDITABLE_RAW.contains(&name), out);
             out.push_str("</"); out.push_str(name); out.push('>');
         } else if let Some(text) = child.value().as_text() {
             let text: &str = text;
-            if raw { out.push_str(text); } else { trax_editable_escape(out, text, false); }
+            if raw { out.push_str(text); } else { sokuryu_editable_escape(out, text, false); }
         } else if let Some(comment) = child.value().as_comment() {
             let comment: &str = comment;
             out.push_str("<!--"); out.push_str(comment); out.push_str("-->");
@@ -91,12 +91,12 @@ fn trax_editable_write<F: FnMut(::scraper::ElementRef, &mut Vec<(String, String)
 }
 
 #[allow(dead_code)]
-fn trax_editable_set(attrs: &mut Vec<(String, String)>, name: &str, value: String) {
+fn sokuryu_editable_set(attrs: &mut Vec<(String, String)>, name: &str, value: String) {
     match attrs.iter_mut().find(|(key, _)| key == name) { Some(entry) => entry.1 = value, None => attrs.push((name.to_string(), value)) }
 }
 
 #[allow(dead_code)]
-fn trax_json_string(text: &str) -> String {
+fn sokuryu_json_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {
@@ -113,22 +113,22 @@ fn trax_json_string(text: &str) -> String {
 }
 
 #[allow(dead_code)]
-fn trax_editable_attachable(element: ::scraper::ElementRef, host: &str) -> Option<TraxAttachment> {
+fn sokuryu_editable_attachable(element: ::scraper::ElementRef, host: &str) -> Option<SokuryuAttachment> {
     let content_type = element.value().attr("content-type").unwrap_or("");
-    if content_type.contains(TRAX_OPENGRAPH) { return Some(TraxAttachment::Opengraph(trax_opengraph(element, host))); }
-    let user = element.value().attr("sgid").and_then(trax_attachable_gid).filter(|(model, _)| model == "User");
-    match user { Some((_, id)) => Some(TraxAttachment::Mention(Some(id))), None if content_type.contains(TRAX_MENTION) => Some(TraxAttachment::Mention(None)), None => None }
+    if content_type.contains(SOKURYU_OPENGRAPH) { return Some(SokuryuAttachment::Opengraph(sokuryu_opengraph(element, host))); }
+    let user = element.value().attr("sgid").and_then(sokuryu_attachable_gid).filter(|(model, _)| model == "User");
+    match user { Some((_, id)) => Some(SokuryuAttachment::Mention(Some(id))), None if content_type.contains(SOKURYU_MENTION) => Some(SokuryuAttachment::Mention(None)), None => None }
 }
 
 #[allow(dead_code)]
-fn trax_editable_attribute(
-    buf: &mut String, html: &str, host: &str, draw_embed: Option<TraxOpengraphDrawFn>, draw_mention: Option<TraxMentionDrawFn>, mentions: &[TraxMention],
+fn sokuryu_editable_attribute(
+    buf: &mut String, html: &str, host: &str, draw_embed: Option<SokuryuOpengraphDrawFn>, draw_mention: Option<SokuryuMentionDrawFn>, mentions: &[SokuryuMention],
 ) {
-    let host = trax_request_host(host);
-    let draw = |attachment: &TraxAttachment| -> Option<String> {
+    let host = sokuryu_request_host(host);
+    let draw = |attachment: &SokuryuAttachment| -> Option<String> {
         let mut drawn = match attachment {
-            TraxAttachment::Opengraph(embed) => trax_draw_opengraph(draw_embed?, embed),
-            TraxAttachment::Mention(id) => {
+            SokuryuAttachment::Opengraph(embed) => sokuryu_draw_opengraph(draw_embed?, embed),
+            SokuryuAttachment::Mention(id) => {
                 let user = id.and_then(|uid| mentions.iter().find(|m| m.id == uid))?;
                 (draw_mention?)(user.id, &user.name, &user.title, &user.version)
             }
@@ -136,26 +136,26 @@ fn trax_editable_attribute(
         if drawn.ends_with("\r\n") { drawn.truncate(drawn.len() - 2); } else if drawn.ends_with('\n') || drawn.ends_with('\r') { drawn.pop(); }
         Some(drawn)
     };
-    let source = trax_ruby_strip(html);
+    let source = sokuryu_ruby_strip(html);
     let fragment = ::scraper::Html::parse_fragment(source);
     let mut editable = String::new();
-    trax_editable_write(fragment.root_element(), &trax_attachment_orders(source), &mut 0, &mut |element, attrs| {
-        let Some(attachment) = trax_editable_attachable(element, host) else { return true };
+    sokuryu_editable_write(fragment.root_element(), &sokuryu_attachment_orders(source), &mut 0, &mut |element, attrs| {
+        let Some(attachment) = sokuryu_editable_attachable(element, host) else { return true };
         let Some(content) = draw(&attachment) else { return false };
-        let content_type = match attachment { TraxAttachment::Opengraph(_) => TRAX_OPENGRAPH, TraxAttachment::Mention(_) => TRAX_MENTION };
-        trax_editable_set(attrs, "content-type", content_type.to_string());
-        trax_editable_set(attrs, "content", content);
+        let content_type = match attachment { SokuryuAttachment::Opengraph(_) => SOKURYU_OPENGRAPH, SokuryuAttachment::Mention(_) => SOKURYU_MENTION };
+        sokuryu_editable_set(attrs, "content-type", content_type.to_string());
+        sokuryu_editable_set(attrs, "content", content);
         true
     }, false, &mut editable);
     if editable.chars().all(char::is_whitespace) { return; }
-    let source = trax_ruby_strip(&editable);
+    let source = sokuryu_ruby_strip(&editable);
     let fragment = ::scraper::Html::parse_fragment(source);
     let mut value = String::new();
-    trax_editable_write(fragment.root_element(), &trax_attachment_orders(source), &mut 0, &mut |element, attrs| {
+    sokuryu_editable_write(fragment.root_element(), &sokuryu_attachment_orders(source), &mut 0, &mut |element, attrs| {
         let has_url = attrs.iter().any(|(key, v)| key == "url" && !v.chars().all(char::is_whitespace));
         if !has_url {
-            if let Some(content) = trax_editable_attachable(element, host).and_then(|a| draw(&a)) {
-                trax_editable_set(attrs, "content", trax_json_string(&content));
+            if let Some(content) = sokuryu_editable_attachable(element, host).and_then(|a| draw(&a)) {
+                sokuryu_editable_set(attrs, "content", sokuryu_json_string(&content));
             }
         }
         true
@@ -187,7 +187,7 @@ fn emit_profile(ir: &AxumIr, spec: &SanitizerSpec, out: &mut String) {
 
     if let Some(og_name) = og_partial {
         let og_ident = r2r_html::sanitize_ident(og_name);
-        let _ = writeln!(out, "fn trax_render_og_{pident}(href: &str, title: &str, description: &str, image: &str, filename: &str, twitter_avatar: bool, has_href: bool, has_image: bool) -> String {{");
+        let _ = writeln!(out, "fn sokuryu_render_og_{pident}(href: &str, title: &str, description: &str, image: &str, filename: &str, twitter_avatar: bool, has_href: bool, has_image: bool) -> String {{");
         out.push_str("    let mut locals: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();\n");
         out.push_str("    locals.insert(\"href\", href.to_string());\n");
         out.push_str("    locals.insert(\"url\", image.to_string());\n");
@@ -199,48 +199,54 @@ fn emit_profile(ir: &AxumIr, spec: &SanitizerSpec, out: &mut String) {
         out.push_str("    locals.insert(\"twitter_avatar\", if twitter_avatar { \"true\" } else { \"\" }.to_string());\n");
         out.push_str("    locals.insert(\"has_href\", if has_href { \"true\" } else { \"\" }.to_string());\n");
         out.push_str("    locals.insert(\"has_image\", if has_image { \"true\" } else { \"\" }.to_string());\n");
-        let _ = writeln!(out, "    crate::views::render_partial_map_{og_ident}(&locals)");
+        let og_call = if ir.html.find_partial(og_name).is_some() { format!("crate::views::render_partial_map_{og_ident}(&locals)") } else { format!("crate::views::render_view_{og_ident}(Some(\"\"), &locals)") };
+        let _ = writeln!(out, "    {og_call}");
         out.push_str("}\n\n");
     }
 
     if let Some(m_name) = mention_partial {
         let m_ident = r2r_html::sanitize_ident(m_name);
-        let _ = writeln!(out, "fn trax_render_mention_{pident}(id: i64, name: &str, title: &str, version: &str) -> String {{");
+        let _ = writeln!(out, "fn sokuryu_render_mention_{pident}(id: i64, name: &str, title: &str, version: &str) -> String {{");
         out.push_str("    let mut locals: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();\n");
         out.push_str("    locals.insert(\"id\", id.to_string());\n");
         out.push_str("    locals.insert(\"name\", name.to_string());\n");
         out.push_str("    locals.insert(\"title\", title.to_string());\n");
         out.push_str("    locals.insert(\"version\", version.to_string());\n");
-        let _ = writeln!(out, "    crate::views::render_partial_map_{m_ident}(&locals)");
+        let m_call = if ir.html.find_partial(m_name).is_some() { format!("crate::views::render_partial_map_{m_ident}(&locals)") } else { format!("crate::views::render_view_{m_ident}(Some(\"\"), &locals)") };
+        let _ = writeln!(out, "    {m_call}");
         out.push_str("}\n\n");
     }
 
-    let og_opt = if og_partial.is_some() { format!("Some(trax_render_og_{pident})") } else { "None".to_string() };
-    let mention_opt = if mention_partial.is_some() { format!("Some(trax_render_mention_{pident})") } else { "None".to_string() };
+    let og_opt = if og_partial.is_some() { format!("Some(sokuryu_render_og_{pident})") } else { "None".to_string() };
+    let mention_opt = if mention_partial.is_some() { format!("Some(sokuryu_render_mention_{pident})") } else { "None".to_string() };
 
     if has_att {
-        let _ = writeln!(out, "fn trax_attachments_{pident}(html: &str, host: &str, mentions: &[TraxMention]) -> Option<String> {{");
-        let _ = writeln!(out, "    trax_draw_embeds(html, host, {og_opt}, {mention_opt}, mentions)");
+        let _ = writeln!(out, "fn sokuryu_attachments_{pident}(html: &str, host: &str, mentions: &[SokuryuMention]) -> Option<String> {{");
+        let _ = writeln!(out, "    sokuryu_draw_embeds(html, host, {og_opt}, {mention_opt}, mentions)");
         out.push_str("}\n\n");
     }
 
     if has_sounds {
-        let _ = writeln!(out, "fn trax_sound_{pident}_render(name: &str) -> Option<String> {{");
+        let _ = writeln!(out, "fn sokuryu_sound_{pident}_render(name: &str) -> Option<String> {{");
         out.push_str("    match name {\n");
         for (skey, asset) in &spec.sounds {
             let mp3_url = resolve_asset_url(ir, &format!("{skey}.mp3"));
             match asset {
                 SoundAsset::Text(txt) => {
-                    let p_ident = r2r_html::sanitize_ident(&spec.sound_partials["text"]);
+                    let p_name = &spec.sound_partials["text"];
+                    let p_ident = r2r_html::sanitize_ident(p_name);
+                    let p_call = if ir.html.find_partial(p_name).is_some() { format!("crate::views::render_partial_map_{p_ident}(&locals)") } else { format!("crate::views::render_view_{p_ident}(Some(\"\"), &locals)") };
                     let _ = writeln!(out, "        {} => {{", rust_str(skey));
                     out.push_str("            let mut locals: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();\n");
                     let _ = writeln!(out, "            locals.insert(\"url\", {}.to_string());", rust_str(&mp3_url));
                     let _ = writeln!(out, "            locals.insert(\"text\", {}.to_string());", rust_str(txt));
-                    let _ = writeln!(out, "            Some(crate::views::render_partial_map_{p_ident}(&locals))");
+                    let _ = writeln!(out, "            Some({p_call})");
                     out.push_str("        }\n");
                 }
                 SoundAsset::Image { path, width, height } => {
-                    let p_ident = r2r_html::sanitize_ident(&spec.sound_partials["image"]);
+                    let p_name = &spec.sound_partials["image"];
+                    let p_ident = r2r_html::sanitize_ident(p_name);
+                    let p_call = if ir.html.find_partial(p_name).is_some() { format!("crate::views::render_partial_map_{p_ident}(&locals)") } else { format!("crate::views::render_view_{p_ident}(Some(\"\"), &locals)") };
                     let img_url = resolve_asset_url(ir, path);
                     let _ = writeln!(out, "        {} => {{", rust_str(skey));
                     out.push_str("            let mut locals: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();\n");
@@ -248,14 +254,14 @@ fn emit_profile(ir: &AxumIr, spec: &SanitizerSpec, out: &mut String) {
                     let _ = writeln!(out, "            locals.insert(\"src\", {}.to_string());", rust_str(&img_url));
                     let _ = writeln!(out, "            locals.insert(\"width\", {}.to_string());", rust_str(&width.to_string()));
                     let _ = writeln!(out, "            locals.insert(\"height\", {}.to_string());", rust_str(&height.to_string()));
-                    let _ = writeln!(out, "            Some(crate::views::render_partial_map_{p_ident}(&locals))");
+                    let _ = writeln!(out, "            Some({p_call})");
                     out.push_str("        }\n");
                 }
             }
         }
         out.push_str("        _ => None,\n    }\n}\n\n");
-        let _ = writeln!(out, "fn trax_sounds_{pident}(html: &str) -> Option<String> {{ trax_play_name(html).and_then(|name| trax_sound_{pident}_render(&name)) }}\n");
-        let _ = writeln!(out, "#[allow(dead_code)]\npub fn is_sound_profile_{pident}(html: &str) -> bool {{ trax_sounds_{pident}(html).is_some() }}\n");
+        let _ = writeln!(out, "fn sokuryu_sounds_{pident}(html: &str) -> Option<String> {{ sokuryu_play_name(html).and_then(|name| sokuryu_sound_{pident}_render(&name)) }}\n");
+        let _ = writeln!(out, "#[allow(dead_code)]\npub fn is_sound_profile_{pident}(html: &str) -> bool {{ sokuryu_sounds_{pident}(html).is_some() }}\n");
     } else {
         let _ = writeln!(out, "#[allow(dead_code)]\npub fn is_sound_profile_{pident}(_html: &str) -> bool {{ false }}\n");
     }
@@ -267,22 +273,22 @@ fn emit_profile(ir: &AxumIr, spec: &SanitizerSpec, out: &mut String) {
         None => "None".to_string(),
     };
     let mut chain = String::new();
-    if has_att { let _ = write!(chain, ".with_attachments(trax_attachments_{pident})"); }
-    if has_sounds { let _ = write!(chain, ".with_sounds(trax_sounds_{pident})"); }
-    let _ = writeln!(out, "static TRAX_SANITIZER_{upper}: std::sync::LazyLock<TraxSanitizer> = std::sync::LazyLock::new(|| {{");
-    let _ = writeln!(out, "    TraxSanitizer::new(&[{}], &[{}], {}, {}){chain}", tags_lit.join(", "), attrs_lit.join(", "), spec.link_rel, auto_lit);
+    if has_att { let _ = write!(chain, ".with_attachments(sokuryu_attachments_{pident})"); }
+    if has_sounds { let _ = write!(chain, ".with_sounds(sokuryu_sounds_{pident})"); }
+    let _ = writeln!(out, "static SOKURYU_SANITIZER_{upper}: std::sync::LazyLock<SokuryuSanitizer> = std::sync::LazyLock::new(|| {{");
+    let _ = writeln!(out, "    SokuryuSanitizer::new(&[{}], &[{}], {}, {}){chain}", tags_lit.join(", "), attrs_lit.join(", "), spec.link_rel, auto_lit);
     out.push_str("});\n\n");
 
     let _ = writeln!(out, "#[allow(dead_code)]\npub fn sanitize_profile_{pident}_into(buf: &mut String, html: &str, host: &str, mentions_json: &str) {{");
     if mention_partial.is_some() {
-        out.push_str("    let mentions = trax_parse_mentions(mentions_json);\n");
-        let _ = writeln!(out, "    TRAX_SANITIZER_{upper}.clean_into(buf, html, host, &mentions);");
+        out.push_str("    let mentions = sokuryu_parse_mentions(mentions_json);\n");
+        let _ = writeln!(out, "    SOKURYU_SANITIZER_{upper}.clean_into(buf, html, host, &mentions);");
     } else if has_att {
         out.push_str("    let _ = mentions_json;\n");
-        let _ = writeln!(out, "    TRAX_SANITIZER_{upper}.clean_into(buf, html, host, &[]);");
+        let _ = writeln!(out, "    SOKURYU_SANITIZER_{upper}.clean_into(buf, html, host, &[]);");
     } else {
         out.push_str("    let _ = (host, mentions_json);\n");
-        let _ = writeln!(out, "    TRAX_SANITIZER_{upper}.clean_into(buf, html, \"\", &[]);");
+        let _ = writeln!(out, "    SOKURYU_SANITIZER_{upper}.clean_into(buf, html, \"\", &[]);");
     }
     out.push_str("}\n\n");
 
@@ -293,11 +299,11 @@ fn emit_profile(ir: &AxumIr, spec: &SanitizerSpec, out: &mut String) {
 
     let _ = writeln!(out, "#[allow(dead_code)]\npub fn editable_profile_{pident}_into(buf: &mut String, html: &str, host: &str, mentions_json: &str) {{");
     if has_att {
-        out.push_str("    let mentions = trax_parse_mentions(mentions_json);\n");
-        let _ = writeln!(out, "    trax_editable_attribute(buf, html, host, {og_opt}, {mention_opt}, &mentions);");
+        out.push_str("    let mentions = sokuryu_parse_mentions(mentions_json);\n");
+        let _ = writeln!(out, "    sokuryu_editable_attribute(buf, html, host, {og_opt}, {mention_opt}, &mentions);");
     } else {
         out.push_str("    let _ = (host, mentions_json);\n");
-        out.push_str("    trax_editable_simple(buf, html);\n");
+        out.push_str("    sokuryu_editable_simple(buf, html);\n");
     }
     out.push_str("}\n\n");
 }

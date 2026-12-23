@@ -56,6 +56,7 @@ pub fn run_run(
     }
 
     let mut cmd = Command::new("cargo");
+    crate::runtime::dev_cmd::configure_cargo_dev_env(&mut cmd, !debug);
     cmd.arg("run");
     if !debug {
         cmd.arg("--release");

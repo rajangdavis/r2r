@@ -32,7 +32,7 @@ impl ExprTy {
             _ => Self::Unknown,
         }
     }
-    pub fn from_binding(ty: BindingTy) -> Self { Self::from_type(&ty.to_core_type()) }
+    pub fn from_binding(ty: &BindingTy) -> Self { Self::from_type(&ty.to_core_type()) }
     pub fn is_copy(&self) -> bool { matches!(self, Self::I64 | Self::I32 | Self::F64 | Self::Bool | Self::Unit) }
 }
 

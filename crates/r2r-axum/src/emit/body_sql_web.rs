@@ -101,6 +101,9 @@ pub(crate) fn lower_cond_expr(
     node: &ruby_prism::Node<'_>,
     env: &BTreeMap<String, VarType>,
 ) -> Option<Expr> {
+    if let Some(stale) = crate::emit::body_web::body_fresh::lower_stale_sql_cond(ctx, node, env) {
+        return Some(stale);
+    }
     let expr = lower_expr(ctx, node, env)?;
     let code = match &expr.ty {
         VarType::Scalar(ScalarType::Bool) => expr.code.clone(),
@@ -157,15 +160,24 @@ pub(crate) fn lower_web_stmt(
             }
         }
     }
-    if call.receiver().is_none()
-        && call.block().is_none()
-        && call.name().as_slice() == b"reset_session"
-    {
-        ctx.uses_headers = true;
-        ctx.uses_session = true;
-        ctx.session_dirty = true;
-        ctx.uses_bag = true;
-        return Some(format!("{pad}__session.reset();"));
+    if call.receiver().is_none() && call.block().is_none() {
+        if call.name().as_slice() == b"reset_session" {
+            ctx.uses_headers = true;
+            ctx.uses_session = true;
+            ctx.session_dirty = true;
+            ctx.uses_bag = true;
+            return Some(format!("{pad}__session.reset();"));
+        }
+        if call.name().as_slice() == b"headers" {
+            let (pos, kw) = split_call_args(&call)?;
+            let pairs = crate::emit::cp5c_body::collect_header_pairs(&pos, &kw, &mut |n| lower_string_expr(ctx, n, env))?;
+            ctx.uses_bag = true;
+            let lines: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{pad}__web_bag.set_header({k}, {v});")).collect();
+            return Some(lines.join("\n"));
+        }
+        if call.name().as_slice() == b"etag" {
+            return crate::emit::body_web::body_fresh::lower_etag_stmt(ctx, node, env, indent);
+        }
     }
     None
 }
@@ -189,8 +201,18 @@ pub(crate) fn lower_web_response(
     }
     let resp = match name {
         "head" => {
-            let code = pos.first().and_then(parse_status_code).unwrap_or(204);
-            format!("axum::http::StatusCode::from_u16({code}).unwrap_or(axum::http::StatusCode::NO_CONTENT).into_response()")
+            let code_expr = match pos.first() {
+                None => "204".to_string(),
+                Some(arg) => match parse_status_code(arg) {
+                    Some(c) => c.to_string(),
+                    None => {
+                        let e = lower_expr(ctx, arg, env)?;
+                        if !matches!(e.ty, VarType::Scalar(ScalarType::I64 | ScalarType::I32) | VarType::U64) { return None; }
+                        format!("u16::try_from({}).unwrap_or(204)", crate::emit::body_sql_expr::coerce_to_scalar(&e, ScalarType::I64))
+                    }
+                },
+            };
+            format!("axum::http::StatusCode::from_u16({code_expr}).unwrap_or(axum::http::StatusCode::NO_CONTENT).into_response()")
         }
         "redirect_to" if pos.len() == 1 => {
             let url = lower_string_expr(ctx, &pos[0], env)?;
@@ -203,24 +225,42 @@ pub(crate) fn lower_web_response(
                     let _ = write!(pre, "__flash.set_next({}, {val}); ", rust_str(fkey));
                 }
             }
-            let core = format!("(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::FOUND), [(axum::http::header::LOCATION, {url})]).into_response()");
+            let core = format!("(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::FOUND), [(axum::http::header::LOCATION, {url})], [(axum::http::header::CONTENT_TYPE, \"text/html; charset=utf-8\")], ()).into_response()");
             if pre.is_empty() { core } else { format!("{{ {pre}{core} }}") }
         }
         "text" if pos.len() == 1 => {
             let body = lower_string_expr(ctx, &pos[0], env)?;
+            let status = match kw.get("status") { Some(n) => parse_status_code(n)?, None => 200 };
             let ct = match kw.get("content_type") { Some(n) => lower_string_expr(ctx, n, env)?, None => format!("{}.to_string()", rust_str("text/plain; charset=utf-8")) };
-            format!("(axum::http::StatusCode::OK, [(axum::http::header::CONTENT_TYPE, {ct})], {body}).into_response()")
+            format!("(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::OK), [(axum::http::header::CONTENT_TYPE, {ct})], {body}).into_response()")
+        }
+        "html" if pos.len() == 1 => {
+            let body = lower_string_expr(ctx, &pos[0], env)?;
+            let status = match kw.get("status") { Some(n) => parse_status_code(n)?, None => 200 };
+            let ct = match kw.get("content_type") { Some(n) => lower_string_expr(ctx, n, env)?, None => format!("{}.to_string()", rust_str("text/html; charset=utf-8")) };
+            format!("(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::OK), [(axum::http::header::CONTENT_TYPE, {ct})], {body}).into_response()")
         }
         "render" => {
             let status = kw.get("status").and_then(parse_status_code).unwrap_or(200);
             if let Some(ts_n) = kw.get("turbo_stream") {
                 body_http::lower_turbo_stream_render(status, &lower_string_expr(ctx, ts_n, env)?)
+            } else if let Some(xml_n) = kw.get("xml") {
+                let body = lower_string_expr(ctx, xml_n, env)?;
+                let ct = match kw.get("content_type") { Some(c) => Some(lower_string_expr(ctx, c, env)?), None => None };
+                crate::emit::body_web::body_format::lower_xml_render(&format!("{status}_u16"), body, ct)
             } else if kw.contains_key("headers") && kw.contains_key("plain") {
                 let body = lower_string_expr(ctx, kw.get("plain")?, env)?;
                 format!("(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::OK), [(axum::http::header::CONTENT_TYPE, \"text/plain; charset=utf-8\")], {body}).into_response()")
-            } else if kw.contains_key("headers") && kw.contains_key("json") {
+            } else if kw.contains_key("json") && (kw.contains_key("content_type") || kw.contains_key("headers")) {
                 let payload = lower_json_expr(ctx, kw.get("json")?, env)?;
-                format!("(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::OK), axum::Json({payload})).into_response()")
+                if let Some(ct_n) = kw.get("content_type") {
+                    let ct = lower_string_expr(ctx, ct_n, env)?;
+                    format!("(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::OK), [(axum::http::header::CONTENT_TYPE, {ct})], serde_json::to_string(&({payload})).unwrap_or_default()).into_response()")
+                } else {
+                    format!("(axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::OK), axum::Json({payload})).into_response()")
+                }
+            } else if !kw.contains_key("json") && (kw.contains_key("from") || kw.contains_key("partial") || kw.contains_key("content_type")) {
+                lower_sql_view_render_ext(ctx, &pos, &kw, status, env)?
             } else {
                 return None;
             }
@@ -233,6 +273,68 @@ pub(crate) fn lower_web_response(
         resp
     };
     Some(format!("{pad}{final_resp}"))
+}
+
+fn lower_sql_view_render_ext(
+    ctx: &mut SqlLowerCtx<'_>,
+    pos: &[ruby_prism::Node<'_>],
+    kw: &BTreeMap<String, ruby_prism::Node<'_>>,
+    status: u16,
+    env: &BTreeMap<String, VarType>,
+) -> Option<String> {
+    if !ctx.ir.has_views() { return None; }
+    let is_partial = kw.contains_key("partial");
+    let view_node = kw.get("partial").or_else(|| kw.get("html")).or_else(|| pos.first())?;
+    let view_name = prism_util::as_symbol_or_string(view_node)?;
+    let layout_opt = if is_partial {
+        "None".to_string()
+    } else {
+        match kw.get("layout") {
+            None => "None".to_string(),
+            Some(n) if prism_util::as_bool(n) == Some(false) => "Some(\"\")".to_string(),
+            Some(n) => format!("Some({})", rust_str(&prism_util::as_symbol_or_string(n)?)),
+        }
+    };
+    let from_expr = match kw.get("from") {
+        Some(fnode) => Some(lower_expr(ctx, fnode, env)?),
+        None => None,
+    };
+    let mut explicit_pairs = Vec::new();
+    if let Some(lnode) = kw.get("locals") {
+        let elems: Vec<_> = if let Some(h) = lnode.as_hash_node() { h.elements().iter().collect() }
+        else if let Some(kh) = lnode.as_keyword_hash_node() { kh.elements().iter().collect() }
+        else { return None; };
+        for e in elems {
+            let a = e.as_assoc_node()?;
+            let key = prism_util::as_symbol_or_string(&a.key())?;
+            let val = lower_string_expr(ctx, &a.value(), env)?;
+            explicit_pairs.push((key, val));
+        }
+    }
+    let ident = r2r_html::sanitize_ident(&view_name);
+    let call_html = match (is_partial, ctx.ir.html.find_partial(&view_name).is_some(), ctx.ir.html.find_view(&view_name).is_some()) {
+        (true, true, _) => format!("crate::views::render_partial_map_{ident}(&locals)"),
+        (true, false, _) => format!("crate::views::render_partial({}, &locals).unwrap_or_default()", rust_str(&view_name)),
+        (false, _, true) => format!("crate::views::render_view_{ident}({layout_opt}, &locals)"),
+        (false, true, false) => format!("crate::views::render_partial_map_{ident}(&locals)"),
+        (false, false, false) => format!("crate::views::render_view({}, {layout_opt}, &locals).unwrap_or_default()", rust_str(&view_name)),
+    };
+    let resp_tail = match kw.get("content_type") {
+        Some(ct_n) => format!("let html = {call_html}; (axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::OK), [(axum::http::header::CONTENT_TYPE, {})], html).into_response()", lower_string_expr(ctx, ct_n, env)?),
+        None => format!("let html = {call_html}; (axum::http::StatusCode::from_u16({status}).unwrap_or(axum::http::StatusCode::OK), axum::response::Html(html)).into_response()"),
+    };
+    if let Some(ref e) = from_expr {
+        if let VarType::Record(ref rec_name) = e.ty {
+            if let Some(rec) = ctx.ir.sql.records.iter().find(|r| r.name == *rec_name) {
+                if let Some(blk) = body_http::build_record_locals_block(&e.code, rec, &explicit_pairs, &resp_tail) {
+                    return Some(blk);
+                }
+            }
+        }
+    }
+    let inserts: Vec<String> = explicit_pairs.iter().map(|(k, v)| format!("locals.insert({}, {v});", rust_str(k))).collect();
+    let from_val = from_expr.map(|e| format!("serde_json::to_value(&({})).unwrap_or(serde_json::Value::Null)", e.code));
+    Some(body_http::build_locals_block(from_val.as_deref(), &inserts, &resp_tail))
 }
 
 /// Build the Axum extractor list, splitting mixed path/header + query/form/json params.
@@ -249,7 +351,7 @@ pub(crate) fn build_extractors(ctx: &SqlLowerCtx<'_>) -> Option<Vec<String>> {
     let need_path = !ctx.path_params.is_empty() && (!ctx.used_path_params.is_empty() || (chk && has_src(ParamSource::Path)));
     if need_path {
         let path_types: Vec<&'static str> = ctx.path_params.iter().map(|p| {
-            ctx.pspec.and_then(|ps| ps.fields.iter().find(|f| f.name == *p && f.source == ParamSource::Path)).map(|f| f.ty.as_rust()).unwrap_or("String")
+            crate::emit::body_sql_ext::effective_path_param_type(ctx, p).as_rust()
         }).collect();
         if ctx.path_params.len() == 1 {
             extractors.push(format!("axum::extract::Path(path_{}): axum::extract::Path<{}>", ctx.path_params[0], path_types[0]));
@@ -330,7 +432,15 @@ pub(crate) fn assemble_handler(
     ctx: &SqlLowerCtx<'_>,
     body_code: &str,
 ) -> Option<String> {
-    let extractors = build_extractors(ctx)?;
+    let mut extractors = build_extractors(ctx)?;
+    if body_code.contains("uri.query()") && !extractors.iter().any(|e| e.starts_with("uri:")) {
+        let pos = usize::from(ctx.uses_db);
+        extractors.insert(pos, "uri: axum::http::Uri".to_string());
+    }
+    if (body_code.contains("method == axum::http::Method::") || body_code.contains("&method")) && !extractors.iter().any(|e| e.starts_with("method:")) {
+        let pos = usize::from(ctx.uses_db);
+        extractors.insert(pos, "method: axum::http::Method".to_string());
+    }
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -374,3 +484,96 @@ pub(crate) fn assemble_handler(
     out.push_str("}\n");
     Some(out)
 }
+/// Lower ternary or `if ... else ... end` expression in value position.
+pub(crate) fn try_lower_if_expr(
+    ctx: &mut SqlLowerCtx<'_>,
+    if_node: &ruby_prism::IfNode<'_>,
+    env: &BTreeMap<String, VarType>,
+) -> Option<Expr> {
+    let cond = lower_cond_expr(ctx, &if_node.predicate(), env)?;
+    let mut t_it = if_node.statements()?.body().iter();
+    let t_node = t_it.next()?;
+    if t_it.next().is_some() { return None; }
+    let mut e_it = if_node.subsequent()?.as_else_node()?.statements()?.body().iter();
+    let e_node = e_it.next()?;
+    if e_it.next().is_some() { return None; }
+    let te = lower_expr(ctx, &t_node, env)?;
+    let ee = lower_expr(ctx, &e_node, env)?;
+    let (tc, ec, ty) = if te.ty == VarType::Scalar(ScalarType::String) || ee.ty == VarType::Scalar(ScalarType::String) {
+        (crate::emit::body_sql_expr::coerce_to_scalar(&te, ScalarType::String), crate::emit::body_sql_expr::coerce_to_scalar(&ee, ScalarType::String), VarType::Scalar(ScalarType::String))
+    } else if te.ty == ee.ty {
+        (te.code, ee.code, te.ty)
+    } else {
+        return None;
+    };
+    Some(Expr {
+        code: format!("(if {} {{ {tc} }} else {{ {ec} }})", crate::emit::body_sql_expr::strip_outer_parens(&cond.code)),
+        ty,
+        is_str_lit: false,
+    })
+}
+
+/// Lower `.first`/`.last` on record/model/scalar lists and safe-navigation `&.field` on optional rows.
+pub(crate) fn try_lower_list_or_safe_nav(
+    ctx: &SqlLowerCtx<'_>,
+    recv: &Expr,
+    op: &str,
+    safe_nav: bool,
+) -> Option<Expr> {
+    if !safe_nav && matches!(op, "first" | "last") {
+        let ty = match &recv.ty {
+            VarType::ListRecord(r) => VarType::OptRecord(r.clone()),
+            VarType::ListModelRow { model, assoc } => VarType::OptModelRow { model: model.clone(), assoc: assoc.clone() },
+            VarType::ListScalar(s) => VarType::OptScalar(*s),
+            _ => return None,
+        };
+        return Some(Expr { code: format!("{}.{op}().cloned()", recv.code), ty, is_str_lit: false });
+    }
+    if !safe_nav { return None; }
+    let (field_ty, optional) = match &recv.ty {
+        VarType::OptRecord(rec_name) => {
+            let rec = ctx.ir.sql.records.iter().find(|r| r.name == *rec_name)?;
+            let f = rec.fields.iter().find(|f| f.name == op)?;
+            (f.ty, f.optional)
+        }
+        VarType::OptModelRow { model, .. } => {
+            let m = ctx.ir.sql.models.iter().find(|m| m.name == *model)?;
+            let tbl = r2r_sql::model_table(m, ctx.ir.sql.schema.as_ref())?;
+            let f = r2r_sql::table_to_record_fields(tbl).into_iter().find(|f| f.name == op)?;
+            (f.ty, f.optional)
+        }
+        _ => return None,
+    };
+    let fid = r2r_sql::rust_field_ident(op);
+    let access = if field_ty == ScalarType::String { format!("__v.{fid}.clone()") } else { format!("__v.{fid}") };
+    let meth = if optional { "and_then" } else { "map" };
+    Some(Expr {
+        code: format!("{}.as_ref().{meth}(|__v| {access})", recv.code),
+        ty: VarType::OptScalar(field_ty),
+        is_str_lit: false,
+    })
+}
+
+/// Lower single- or multi-statement `.map { |m| ... }` block body returning a JSON value.
+pub(crate) fn lower_map_block_body(
+    ctx: &mut SqlLowerCtx<'_>,
+    stmts: &[ruby_prism::Node<'_>],
+    env: &mut BTreeMap<String, VarType>,
+) -> Option<String> {
+    let last = stmts.last()?;
+    if stmts.len() == 1 {
+        return lower_json_expr(ctx, last, env);
+    }
+    let mut lets = Vec::new();
+    for s in &stmts[..stmts.len() - 1] {
+        let w = s.as_local_variable_write_node()?;
+        let vname = std::str::from_utf8(w.name().as_slice()).ok()?.to_string();
+        let val = lower_expr(ctx, &w.value(), env)?;
+        let ident = crate::emit::body::safe_local_ident(&vname);
+        lets.push(format!("let {ident} = {};", val.code));
+        env.insert(vname, val.ty);
+    }
+    let tail = lower_json_expr(ctx, last, env)?;
+    Some(format!("{{ {} {tail} }}", lets.join(" ")))
+}
+

@@ -3,6 +3,7 @@
 pub mod analyzer;
 pub mod cron;
 pub mod emit;
+pub mod http_date;
 pub mod iana_zones;
 pub mod ir;
 pub mod reader;

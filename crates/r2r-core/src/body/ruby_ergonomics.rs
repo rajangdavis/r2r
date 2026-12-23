@@ -27,6 +27,7 @@ pub fn rust_string_literal(s: &str) -> String {
 
 #[derive(Default)]
 struct MutScan {
+    scoped: bool,
     params: BTreeSet<String>,
     counts: BTreeMap<String, u32>,
     forced: BTreeSet<String>,
@@ -111,7 +112,56 @@ impl MutScan {
     }
 }
 
+impl MutScan {
+    fn spawn_child(&self) -> Self {
+        let mut outer = self.params.clone();
+        outer.extend(self.counts.keys().cloned());
+        Self {
+            scoped: true,
+            params: outer,
+            receiver_mutating: self.receiver_mutating.clone(),
+            arg_mutating: self.arg_mutating.clone(),
+            ..Self::default()
+        }
+    }
+
+    fn merge_child(&mut self, child: Self) {
+        for (name, c) in child.counts {
+            if self.counts.contains_key(&name) || self.params.contains(&name) {
+                *self.counts.entry(name).or_insert(0) += c;
+            }
+        }
+        for name in child.forced {
+            if self.counts.contains_key(&name) || self.params.contains(&name) {
+                self.forced.insert(name);
+            }
+        }
+    }
+}
+
 impl<'pr> Visit<'pr> for MutScan {
+    fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+        if !self.scoped { ruby_prism::visit_block_node(self, node); return; }
+        if let Some(body) = node.body() { let mut c = self.spawn_child(); c.visit(&body); self.merge_child(c); }
+    }
+    fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
+        if !self.scoped { ruby_prism::visit_if_node(self, node); return; }
+        self.visit(&node.predicate());
+        if let Some(st) = node.statements() { let mut c = self.spawn_child(); c.visit(&st.as_node()); self.merge_child(c); }
+        if let Some(sub) = node.subsequent() { let mut c = self.spawn_child(); c.visit(&sub); self.merge_child(c); }
+    }
+    fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
+        if !self.scoped { ruby_prism::visit_unless_node(self, node); return; }
+        self.visit(&node.predicate());
+        if let Some(st) = node.statements() { let mut c = self.spawn_child(); c.visit(&st.as_node()); self.merge_child(c); }
+        if let Some(ec) = node.else_clause() { let mut c = self.spawn_child(); c.visit(&ec.as_node()); self.merge_child(c); }
+    }
+    fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
+        if !self.scoped { ruby_prism::visit_case_node(self, node); return; }
+        if let Some(pred) = node.predicate() { self.visit(&pred); }
+        for cond in node.conditions().iter() { let mut c = self.spawn_child(); c.visit(&cond); self.merge_child(c); }
+        if let Some(ec) = node.else_clause() { let mut c = self.spawn_child(); c.visit(&ec.as_node()); self.merge_child(c); }
+    }
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         self.observe(&node);
     }
@@ -127,6 +177,7 @@ pub(super) fn scan_mut_locals_with_methods(
     arg_mutating: &BTreeMap<String, BTreeSet<usize>>,
 ) -> BTreeSet<String> {
     let mut scan = MutScan {
+        scoped: true,
         params: params.clone(),
         receiver_mutating: receiver_mutating.clone(),
         arg_mutating: arg_mutating.clone(),

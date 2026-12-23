@@ -274,6 +274,7 @@ pub fn analyze(ir: &ZeroCoreIr) -> Result<(), CompileError> {
         }
     }
 
+    crate::secret_check::validate_secret_ir(ir, &mut diags);
     crate::reader_frame::validate_frames(ir, &mut diags);
 
     if diags.is_empty() {

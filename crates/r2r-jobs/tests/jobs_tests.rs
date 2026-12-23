@@ -184,7 +184,7 @@ end
 
 #[test]
 fn compiles_crons_backoff_body_and_durable_sqlite_runtime() {
-    let src = r##"jobs "trax_app", version: "0.3.0" do
+    let src = r##"jobs "sokuryu_app", version: "0.3.0" do
   set :rust, :none
   set :backend, :sqlite
   set :mail_transport, :smtp
@@ -206,10 +206,10 @@ fn compiles_crons_backoff_body_and_durable_sqlite_runtime() {
 end
 "##;
     let domain = JobsDomain;
-    let mut profiler = Profiler::new("trax_app.rbst", src.len());
+    let mut profiler = Profiler::new("sokuryu_app.rbst", src.len());
     let (table, files) = domain
-        .compile_emit("trax_app.rbst", src, &mut profiler)
-        .expect("trax jobs with cron + smtp + body must compile");
+        .compile_emit("sokuryu_app.rbst", src, &mut profiler)
+        .expect("sokuryu jobs with cron + smtp + body must compile");
 
     // Reflection records crons and mail transport.
     let cron_ep = table.entrypoints.iter().find(|e| e.name == "NightlyCleanup").expect("cron reflected");
@@ -226,7 +226,7 @@ end
     assert!(jobs_rs.contains("pub struct DurableJobStore"));
     assert!(jobs_rs.contains("BEGIN IMMEDIATE"));
     assert!(jobs_rs.contains("pub fn spawn_worker_loop"));
-    assert!(jobs_rs.contains("TRAX_JOB_POLL_MS"));
+    assert!(jobs_rs.contains("SOKURYU_JOB_POLL_MS"));
     assert!(jobs_rs.contains("pub const CRON_SCHEDULES"));
     assert!(jobs_rs.contains("NightlyCleanup"));
     assert!(jobs_rs.contains("pub struct CronExpr"));
@@ -252,7 +252,7 @@ end
 
     InvariantSuite::default_universal()
         .run(&table, &files, &CompilePolicy::default())
-        .expect("trax sqlite jobs unit passes universal invariants");
+        .expect("sokuryu sqlite jobs unit passes universal invariants");
 }
 
 #[test]
@@ -363,8 +363,9 @@ fn jobs_ir_new_helper_and_cargo_deps_work_across_backends() {
     assert_eq!(ir.mail_transport, r2r_jobs::MailTransport::Dev);
     assert!(ir.crons.is_empty());
     let mem_deps = r2r_jobs::cargo_jobs_deps(&ir);
-    assert_eq!(mem_deps.len(), 1);
+    assert_eq!(mem_deps.len(), 2);
     assert_eq!(mem_deps[0].0, "tokio");
+    assert_eq!(mem_deps[1].0, "zeroize");
 
     ir.backend = JobsBackend::Sqlite;
     assert!(r2r_jobs::cargo_jobs_deps(&ir).iter().any(|(k, _)| *k == "rusqlite"));

@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Differential parity and canonical digest stability tests for the converged
 //! `r2r-zero-dsl` -> `r2r-ir` -> Tier-1 Rust emission path (`emit_via_ir`).
 

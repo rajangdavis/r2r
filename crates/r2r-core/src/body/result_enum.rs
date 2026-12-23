@@ -330,7 +330,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         let loc = call.location();
         let const_name = String::from_utf8_lossy(cr.name().as_slice()).into_owned();
 
-        if matches!(const_name.as_str(), "Fs" | "Path" | "Env" | "Crypto" | "Time" | "Base64" | "Stdin" | "Io") {
+        if matches!(const_name.as_str(), "Fs" | "File" | "Path" | "Env" | "Crypto" | "Time" | "Base64" | "Stdin" | "Io" | "Par") {
             return self.lower_stdlib_call(call, &const_name, name, env).map(Some);
         }
         if matches!(const_name.as_str(), "Proc" | "Json" | "JSON") {
@@ -338,6 +338,9 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         }
         if const_name == "Sqlite" {
             return self.lower_sqlite_call(call, name, env).map(Some);
+        }
+        if matches!(const_name.as_str(), "SecretString" | "SecretBytes") {
+            return self.lower_secret_const_call(call, &const_name, name, env).map(Some);
         }
 
         if const_name == "Math" {

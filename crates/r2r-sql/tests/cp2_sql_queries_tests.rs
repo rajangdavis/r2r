@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::{check_unmodified_db_with_serde_proc_macro, SQLX_STUB};
 use r2r_core::types::ScalarType;
@@ -283,7 +283,7 @@ name = "cp2_live_sqlite"
 version = "0.1.0"
 edition = "2021"
 [dependencies]
-rusqlite = { version = "0.42", features = ["bundled"] }
+rusqlite = { version = "0.42", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 "##;
 

@@ -15,14 +15,17 @@ pub const TUI_BINDING_CONFIG: BindingParseConfig = BindingParseConfig {
     allow_effects: false,
     allow_const_writes: false,
     nilable_hint: "; there is no nil in ratatui_dsl",
+    allow_async: false,
+    allow_state: false,
+    allow_rich_types: false,
 };
 
 fn binding_ty_to_tui(ty: BindingTy) -> Ty {
     match ty {
-        BindingTy::String | BindingTy::StringList => Ty::String,
         BindingTy::I64 => Ty::I64,
         BindingTy::F64 => Ty::F64,
         BindingTy::Bool => Ty::Bool,
+        _ => Ty::String,
     }
 }
 

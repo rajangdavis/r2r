@@ -1,9 +1,8 @@
 //! Compile-time wiring, dep-bloat, binary-file rejection, and live `-Dwarnings --locked --offline` CP5a oracle tests.
-#![forbid(unsafe_code)]
 
 use r2r_axum::{compile, emit};
 use std::path::PathBuf;
-mod common;
+use crate::common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);

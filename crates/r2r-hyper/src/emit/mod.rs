@@ -1,6 +1,11 @@
+pub mod http_client;
 pub mod listener;
 pub mod tls;
 
+pub use http_client::{
+    cargo_http_client_deps, cargo_http_client_deps_with_fips, emit_http_client_rs,
+    emit_http_client_rs_with_fips,
+};
 pub use listener::emit_listener_rs;
 pub use tls::{cargo_tls_deps, emit_tls_rs};
 

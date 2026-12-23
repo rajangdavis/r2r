@@ -25,10 +25,6 @@ jobs:
         run: cargo build --release --locked -p r2r-cli --bin r2r
       - name: Doctor check
         run: ./target/release/r2r doctor
-      - name: Verify LSP protocol laws & Kani harnesses
-        run: |
-          ./target/release/r2r law crates/r2r-cli/laws/lsp_protocol.rbst
-          ./target/release/r2r verify crates/r2r-cli/laws/lsp_protocol.rbst --kani
       - name: LSP stdio handshake smoke test
         shell: bash
         run: |
@@ -76,3 +72,88 @@ jobs:
         run: cargo install cargo-audit --locked
       - name: Audit Cargo.lock
         run: cargo audit
+
+  kani-proofs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-verifier-0.61-${{ runner.os }}
+      - name: Install or verify Kani toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier --version 0.61.0
+            cargo kani setup
+          fi
+      - name: Prove r2r-zero Kani harnesses
+        run: cargo kani -p r2r-zero --locked
+      - name: Prove lsp_codec Kani harnesses
+        run: cargo kani -p r2r-cli --no-default-features --features web --bin r2r --locked
+      - name: Build r2r CLI for emitted-crate Kani proof
+        run: cargo build --release --locked -p r2r-cli --no-default-features --features web --bin r2r
+      - name: Prove emitted zero_dsl Kani harnesses
+        run: |
+          rm -rf /tmp/r2r-kani-emitted /tmp/r2r-kani-monotonic_cursor /tmp/r2r-kani-token_compare
+          ./target/release/r2r build test/fixtures/zero_dsl/bounded_counter.rbst -o /tmp/r2r-kani-emitted
+          ./target/release/r2r verify /tmp/r2r-kani-emitted --kani --strict
+          for fixture in monotonic_cursor token_compare; do
+            ./target/release/r2r build "test/fixtures/zero_dsl/${fixture}.rbst" -o "/tmp/r2r-kani-${fixture}"
+            ./target/release/r2r verify "/tmp/r2r-kani-${fixture}" --kani --strict
+          done
+
+  post-llvm-ct:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install LLVM objdump and Valgrind
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends llvm valgrind
+      - name: Build release r2r CLI for CT receipt audit
+        run: cargo build --release --locked -p r2r-cli --no-default-features --features web --bin r2r
+      - name: Run post-LLVM constant-time verification
+        env:
+          RUSTFLAGS: "-Dwarnings"
+          R2R_REQUIRE_OBJDUMP: "1"
+          R2R_REQUIRE_VALGRIND: "1"
+          R2R_CT_ARTIFACT_DIR: "${{ github.workspace }}/target/ct-artifacts"
+        run: make ct-verify
+      - name: Audit emitted consumer ELF binaries with r2r ct-verify
+        run: |
+          ./target/release/r2r ct-verify target/ct-artifacts/target_a_elf --require-dse --receipt target/ct-artifacts/target_a_receipt.json
+          ./target/release/r2r ct-verify target/ct-artifacts/target_b_elf --receipt target/ct-artifacts/target_b_receipt.json
+      - name: Run Binsec/Rel constant-time verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          BINSEC_IMAGE="binsec/binsec:0.10.0"
+          test -f target/ct-artifacts/target_a_elf
+          test -f target/ct-artifacts/target_b_elf
+          ran_a=0
+          for ini in target/ct-artifacts/target_a_*.ini; do
+            base="$(basename "$ini")"
+            docker run --rm -v "${PWD}/target/ct-artifacts:/work:ro" "${BINSEC_IMAGE}" \
+              binsec -checkct -sse-script "/work/${base}" /work/target_a_elf
+            ran_a=$((ran_a + 1))
+          done
+          test "$ran_a" -gt 0
+          ran_b=0
+          for ini in target/ct-artifacts/target_b_*.ini; do
+            base="$(basename "$ini")"
+            docker run --rm -v "${PWD}/target/ct-artifacts:/work:ro" "${BINSEC_IMAGE}" \
+              binsec -checkct -sse-script "/work/${base}" /work/target_b_elf
+            ran_b=$((ran_b + 1))
+          done
+          test "$ran_b" -gt 0

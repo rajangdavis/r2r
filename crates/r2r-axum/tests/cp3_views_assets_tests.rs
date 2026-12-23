@@ -2,7 +2,7 @@
 
 use r2r_axum::{compile, emit_files};
 use std::path::PathBuf;
-mod common;
+use crate::common;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -350,7 +350,7 @@ mod cp3_e2e {
         let html = body_text(res).await;
         assert!(html.contains("<script type=\"importmap\""), "missing importmap tag: {html}");
         assert!(html.contains("\"application\":\"__JS_URL__\""), "missing digested application pin: {html}");
-        assert!(html.contains("<img src=\"__SVG_URL__\" width=\"24\" height=\"24\" aria-hidden=\"true\" data-controller=\"logo\">"), "image_tag mismatch: {html}");
+        assert!(html.contains("<img width=\"24\" height=\"24\" aria-hidden=\"true\" data-controller=\"logo\" src=\"__SVG_URL__\" />"), "image_tag mismatch: {html}");
         assert!(html.contains("[1:F:room-alpha][2::room-beta][3:L:room-gamma]"), "loop/parent scope mismatch: {html}");
     }
 

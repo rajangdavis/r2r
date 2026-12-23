@@ -394,6 +394,7 @@ pub(super) fn lower_command_call_mcp<'a>(
 
     let str_list_ty = Type::list(Type::string());
     let argv_expr = lowerer.lower_expr(pos[1], env, Some(&str_list_ty))?;
+    lowerer.reject_secret_expr(&pos[1].location(), &argv_expr.ty, "command")?;
     if !matches!(&argv_expr.ty, Type::List(inner) if **inner == Type::string()) {
         return Err(lowerer.bad(
             &pos[1].location(),
@@ -416,6 +417,7 @@ pub(super) fn lower_command_call_mcp<'a>(
         match k.as_str() {
             "cwd" => {
                 let e = lowerer.lower_expr(&vnode, env, Some(&Type::string()))?;
+                lowerer.reject_secret_expr(&vnode.location(), &e.ty, "command")?;
                 cwd_code = match &e.ty {
                     Type::Scalar(ScalarType::String) => format!("Some({})", e.as_str_ref()),
                     Type::Opt(inner) if **inner == Type::string() => format!("{}.as_deref()", e.wrap()),
@@ -425,6 +427,7 @@ pub(super) fn lower_command_call_mcp<'a>(
             }
             "env" => {
                 let e = lowerer.lower_expr(&vnode, env, Some(&str_list_ty))?;
+                lowerer.reject_secret_expr(&vnode.location(), &e.ty, "command")?;
                 if !matches!(&e.ty, Type::List(inner) if **inner == Type::string()) {
                     return Err(lowerer.bad(&vnode.location(), "E-COMMAND", format!("`env:` expects `Vec<String>`, got `{}`", e.ty.rust_type())));
                 }
@@ -441,6 +444,7 @@ pub(super) fn lower_command_call_mcp<'a>(
             }
             "redact" => {
                 let e = lowerer.lower_expr(&vnode, env, Some(&str_list_ty))?;
+                lowerer.reject_secret_expr(&vnode.location(), &e.ty, "command")?;
                 if !matches!(&e.ty, Type::List(inner) if **inner == Type::string()) {
                     return Err(lowerer.bad(&vnode.location(), "E-COMMAND", format!("`redact:` expects `Vec<String>`, got `{}`", e.ty.rust_type())));
                 }
@@ -448,6 +452,7 @@ pub(super) fn lower_command_call_mcp<'a>(
             }
             "stdin" => {
                 let e = lowerer.lower_expr(&vnode, env, Some(&Type::string()))?;
+                lowerer.reject_secret_expr(&vnode.location(), &e.ty, "command")?;
                 stdin_code = match &e.ty {
                     Type::Scalar(ScalarType::String) => format!("Some({})", e.as_str_ref()),
                     Type::Opt(inner) if **inner == Type::string() => format!("{}.as_deref()", e.wrap()),
@@ -485,6 +490,7 @@ pub(crate) fn lower_command_call_ext(
     ctx: &mut BodyExtCtx<'_>,
     call: &ExtCall<'_>,
 ) -> Result<(String, Type), CompileError> {
+    crate::reader::secret_check::reject_ext_secret_args(ctx, call)?;
     if call.args.len() != 2 {
         return Err(ctx.bad(
             call.byte_start,

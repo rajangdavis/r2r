@@ -6,7 +6,7 @@
 //! uniqueness, runs `canvas` prepaint callbacks, and dispatches live pointer
 //! and keyboard events through `Context::listener`.
 
-mod common;
+use crate::common;
 
 use r2r_core::runtime_check::{run_tests_with_stubs, StubCrate};
 use r2r_gpui::compile;

@@ -1,10 +1,13 @@
 use crate::emit_helpers::{
-    as_str_ref, build_importmap_html, emit_for_lines_header, emit_image_tag, emit_sanitized_bytes,
+    as_str_ref, as_str_slice, build_importmap_html, emit_for_lines_header, emit_image_tag, emit_sanitized_bytes,
     loop_meta_bool_expr, loop_meta_str_expr, rust_byte_slice_lit,
 };
 use crate::emit_tags::{emit_block_tag_close, emit_block_tag_open, emit_signed_helper, estimate_block_tag_bytes, scan_loop_meta_usage_full};
-use crate::emit_locales::emit_translate_call_bytes;
-use crate::ir::{nodes_have_csrf, nodes_have_translate, sanitize_ident, AttrSegment, BlockTagAttr, BlockTagKind, HtmlIr, TagAttrValue, TemplateNode, ViewSpec};
+use crate::emit_actionview::{build_cache_key_expr, emit_cache_wrapper, emit_turbo_frame_close, emit_turbo_frame_open, emit_turbo_stream_from, emit_view_helper};
+use crate::emit_form::emit_form_field;
+use crate::emit_locales::{emit_localize_call_bytes, emit_translate_call_bytes};
+use crate::emit_slots::{collect_slots_ast, partial_has_content_for};
+use crate::ir::{nodes_have_csrf, nodes_have_localize, nodes_have_translate, sanitize_ident, AttrSegment, BlockTagAttr, BlockTagKind, HtmlIr, TagAttrValue, TemplateNode, ViewSpec};
 use crate::template_block_tags::signed_helper_var;
 use crate::locales::resolve_translation_key;
 use crate::template::{collect_referenced_vars, is_literal_arg, split_parent_prefix, unquote_literal, var_root};
@@ -42,21 +45,6 @@ fn push_flat(out: &mut Vec<TemplateNode>, node: TemplateNode) {
     } else { out.push(node); }
 }
 
-fn collect_view_slots(nodes: &[TemplateNode], slots: &mut BTreeMap<String, Vec<TemplateNode>>) {
-    for node in nodes {
-        match node {
-            TemplateNode::ContentFor { slot, body, .. } => { slots.insert(slot.clone(), body.clone()); }
-            TemplateNode::If { then_branch, else_branch, .. } | TemplateNode::IfEq { then_branch, else_branch, .. }
-            | TemplateNode::IfSound { then_branch, else_branch, .. } | TemplateNode::IfAllEmoji { then_branch, else_branch, .. } => {
-                collect_view_slots(then_branch, slots);
-                collect_view_slots(else_branch, slots);
-            }
-            TemplateNode::BlockTag { body, .. } => collect_view_slots(body, slots),
-            _ => {}
-        }
-    }
-}
-
 fn flatten_pair(
     a: &[TemplateNode], b: &[TemplateNode], yield_nodes: Option<&[TemplateNode]>,
     slots: &BTreeMap<String, Vec<TemplateNode>>, scope: (&str, &str), yield_scope: Option<(&str, &str)>, in_for: bool,
@@ -76,13 +64,13 @@ fn flatten_nodes(
             TemplateNode::Yield { .. } if !in_for => if let Some(inner) = yield_nodes { flatten_nodes(inner, None, slots, yield_scope.unwrap_or(scope), None, false, out); },
             TemplateNode::YieldSlot { slot, .. } if !in_for => if let Some(s) = slots.get(slot) { flatten_nodes(s, None, slots, yield_scope.unwrap_or(scope), None, false, out); },
             TemplateNode::ContentFor { .. } if !in_for => {}
-            TemplateNode::If { cond, then_branch, else_branch, line } => {
+            TemplateNode::If { cond, empty_check, then_branch, else_branch, line } => {
                 let (t, e) = flatten_pair(then_branch, else_branch, yield_nodes, slots, scope, yield_scope, in_for);
-                push_flat(out, TemplateNode::If { cond: cond.clone(), then_branch: t, else_branch: e, line: *line });
+                push_flat(out, TemplateNode::If { cond: cond.clone(), empty_check: *empty_check, then_branch: t, else_branch: e, line: *line });
             }
-            TemplateNode::IfEq { var, literal, negated, then_branch, else_branch, line } => {
+            TemplateNode::IfEq { var, literal, negated, rhs_is_var, then_branch, else_branch, line } => {
                 let (t, e) = flatten_pair(then_branch, else_branch, yield_nodes, slots, scope, yield_scope, in_for);
-                push_flat(out, TemplateNode::IfEq { var: var.clone(), literal: literal.clone(), negated: *negated, then_branch: t, else_branch: e, line: *line });
+                push_flat(out, TemplateNode::IfEq { var: var.clone(), literal: literal.clone(), negated: *negated, rhs_is_var: *rhs_is_var, then_branch: t, else_branch: e, line: *line });
             }
             TemplateNode::IfSound { var, profile, then_branch, else_branch, line } => {
                 let (t, e) = flatten_pair(then_branch, else_branch, yield_nodes, slots, scope, yield_scope, in_for);
@@ -100,10 +88,18 @@ fn flatten_nodes(
             TemplateNode::Translate { key, args, line } => {
                 push_flat(out, TemplateNode::Translate { key: resolve_translation_key(scope.0, scope.1, key), args: args.clone(), line: *line });
             }
-            TemplateNode::BlockTag { kind, path, attrs, method, multipart, accept_charset, body, line } => {
+            TemplateNode::BlockTag { kind, path, attrs, method, multipart, accept_charset, form_ctx, body, line } => {
                 let mut b = Vec::new();
                 flatten_nodes(body, yield_nodes, slots, scope, yield_scope, in_for, &mut b);
-                push_flat(out, TemplateNode::BlockTag { kind: *kind, path: path.clone(), attrs: attrs.clone(), method: method.clone(), multipart: *multipart, accept_charset: accept_charset.clone(), body: b, line: *line });
+                push_flat(out, TemplateNode::BlockTag { kind: *kind, path: path.clone(), attrs: attrs.clone(), method: method.clone(), multipart: *multipart, accept_charset: accept_charset.clone(), form_ctx: form_ctx.clone(), body: b, line: *line });
+            }
+            TemplateNode::TurboFrameTag { id_expr, id_is_dom_id, dom_id_prefix, attrs, body, line } => {
+                let mut b = Vec::new(); flatten_nodes(body, yield_nodes, slots, scope, yield_scope, in_for, &mut b);
+                push_flat(out, TemplateNode::TurboFrameTag { id_expr: id_expr.clone(), id_is_dom_id: *id_is_dom_id, dom_id_prefix: dom_id_prefix.clone(), attrs: attrs.clone(), body: b, line: *line });
+            }
+            TemplateNode::CacheBlock { key, expires_in, skip_digest, body, line } => {
+                let mut b = Vec::new(); flatten_nodes(body, yield_nodes, slots, scope, yield_scope, in_for, &mut b);
+                push_flat(out, TemplateNode::CacheBlock { key: key.clone(), expires_in: *expires_in, skip_digest: *skip_digest, body: b, line: *line });
             }
             other => push_flat(out, other.clone()),
         }
@@ -112,7 +108,7 @@ fn flatten_nodes(
 
 fn flatten_view(ir: &HtmlIr, view: &ViewSpec) -> Vec<TemplateNode> {
     let mut slots = BTreeMap::new();
-    collect_view_slots(&view.nodes, &mut slots);
+    collect_slots_ast(ir, &view.nodes, &mut slots);
     let mut out = Vec::new();
     match ir.resolved_layout(view) {
         Some(layout) => flatten_nodes(&layout.nodes, Some(&view.nodes), &slots, ("layout", &layout.name), Some(("view", &view.name)), false, &mut out),
@@ -141,8 +137,13 @@ fn visit_node_vars<F: FnMut(&str, &[String])>(nodes: &[TemplateNode], stack: &[S
                 visit_node_vars(then_branch, stack, f);
                 visit_node_vars(else_branch, stack, f);
             }
-            TemplateNode::IfEq { var, then_branch, else_branch, .. }
-            | TemplateNode::IfSound { var, then_branch, else_branch, .. }
+            TemplateNode::IfEq { var, literal, rhs_is_var, then_branch, else_branch, .. } => {
+                f(var, stack);
+                if *rhs_is_var { f(literal, stack); }
+                visit_node_vars(then_branch, stack, f);
+                visit_node_vars(else_branch, stack, f);
+            }
+            TemplateNode::IfSound { var, then_branch, else_branch, .. }
             | TemplateNode::IfAllEmoji { var, then_branch, else_branch, .. } => {
                 f(var, stack);
                 visit_node_vars(then_branch, stack, f);
@@ -158,12 +159,16 @@ fn visit_node_vars<F: FnMut(&str, &[String])>(nodes: &[TemplateNode], stack: &[S
                 for (_, val) in args { if !is_literal_arg(val) { f(val, stack); } }
             }
             TemplateNode::SignedHelper { kind, .. } => if let Some(v) = signed_helper_var(kind) { f(v, stack); },
-            TemplateNode::BlockTag { kind, path, attrs, body, .. } => {
-                let skip_path = *kind == BlockTagKind::FormWith && attrs.iter().any(|a| matches!(a, BlockTagAttr::Static { name, .. } if name == "action"));
-                if !skip_path { for s in path { if let AttrSegment::Expr(n) = s { visit_node_vars(std::slice::from_ref(n), stack, f); } } }
+            TemplateNode::BlockTag { kind, path, attrs, form_ctx, body, .. } => {
+                if let Some(fc) = form_ctx { if let Some(m) = &fc.model { f(m, stack); } if let Some(e) = &fc.errors_var { f(e, stack); } }
+                if !(*kind == BlockTagKind::FormWith && attrs.iter().any(|a| matches!(a, BlockTagAttr::Static { name, .. } if name == "action"))) { for s in path { if let AttrSegment::Expr(n) = s { visit_node_vars(std::slice::from_ref(n), stack, f); } } }
                 for a in attrs { if let BlockTagAttr::Static { segments, .. } = a { for s in segments { if let AttrSegment::Expr(n) = s { visit_node_vars(std::slice::from_ref(n), stack, f); } } } }
                 visit_node_vars(body, stack, f);
             }
+            TemplateNode::TurboFrameTag { attrs, body, .. } => { crate::template_actionview::visit_actionview_stream_vars(node, |v| f(v, stack)); for a in attrs { if let BlockTagAttr::Static { segments, .. } = a { for s in segments { if let AttrSegment::Expr(n) = s { visit_node_vars(std::slice::from_ref(n), stack, f); } } } } visit_node_vars(body, stack, f); }
+            TemplateNode::FormField { attrs, .. } => { crate::template_actionview::visit_actionview_stream_vars(node, |v| f(v, stack)); for a in attrs { if let BlockTagAttr::Static { segments, .. } = a { for s in segments { if let AttrSegment::Expr(n) = s { visit_node_vars(std::slice::from_ref(n), stack, f); } } } } }
+            TemplateNode::CacheBlock { body, .. } => { crate::template_actionview::visit_actionview_stream_vars(node, |v| f(v, stack)); visit_node_vars(body, stack, f); }
+            TemplateNode::ViewHelper { .. } | TemplateNode::Localize { .. } | TemplateNode::TurboStreamFrom { .. } => crate::template_actionview::visit_actionview_stream_vars(node, |v| f(v, stack)),
             _ => {}
         }
     }
@@ -181,15 +186,16 @@ fn count_free_var_refs(nodes: &[TemplateNode], target: &str) -> usize {
     count
 }
 
-fn contains_forbidden_in_body(nodes: &[TemplateNode], list_var: &str, top_level: bool) -> bool {
+fn contains_forbidden_in_body(ir: &HtmlIr, nodes: &[TemplateNode], list_var: &str, top_level: bool) -> bool {
     if top_level && scan_loop_meta_usage_full(nodes).any() { return true; }
     nodes.iter().any(|node| match node {
         TemplateNode::Yield { .. } | TemplateNode::YieldSlot { .. } | TemplateNode::ContentFor { .. } => true,
-        TemplateNode::For { list, body, .. } => var_root(list) == list_var || contains_forbidden_in_body(body, list_var, false),
-        TemplateNode::BlockTag { body, .. } => contains_forbidden_in_body(body, list_var, false),
+        TemplateNode::PartialCall { name, .. } => partial_has_content_for(ir, name),
+        TemplateNode::For { list, body, .. } => var_root(list) == list_var || contains_forbidden_in_body(ir, body, list_var, false),
+        TemplateNode::BlockTag { body, .. } | TemplateNode::TurboFrameTag { body, .. } | TemplateNode::CacheBlock { body, .. } => contains_forbidden_in_body(ir, body, list_var, false),
         TemplateNode::If { then_branch, else_branch, .. } | TemplateNode::IfEq { then_branch, else_branch, .. }
         | TemplateNode::IfSound { then_branch, else_branch, .. } | TemplateNode::IfAllEmoji { then_branch, else_branch, .. } => {
-            contains_forbidden_in_body(then_branch, list_var, false) || contains_forbidden_in_body(else_branch, list_var, false)
+            contains_forbidden_in_body(ir, then_branch, list_var, false) || contains_forbidden_in_body(ir, else_branch, list_var, false)
         }
         _ => false,
     })
@@ -233,7 +239,8 @@ fn estimate_bytes(nodes: &[TemplateNode], dynamic_est: usize) -> usize {
             TemplateNode::EscapedVar { .. } | TemplateNode::RawVar { .. } | TemplateNode::SanitizedVar { .. }
             | TemplateNode::SanitizedProfileVar { .. } | TemplateNode::EditableProfileVar { .. }
             | TemplateNode::AssetPath { .. } | TemplateNode::ImageTag { .. } | TemplateNode::ImportmapTags { .. }
-            | TemplateNode::Translate { .. } | TemplateNode::CsrfToken { .. } | TemplateNode::PartialCall { .. } | TemplateNode::SignedHelper { .. } => total += dynamic_est,
+            | TemplateNode::Translate { .. } | TemplateNode::Localize { .. } | TemplateNode::CsrfToken { .. } | TemplateNode::PartialCall { .. } | TemplateNode::SignedHelper { .. } | TemplateNode::FormField { .. } | TemplateNode::ViewHelper { .. } | TemplateNode::TurboStreamFrom { .. } => total += dynamic_est,
+            TemplateNode::TurboFrameTag { body, .. } | TemplateNode::CacheBlock { body, .. } => total += 32 + estimate_bytes(body, dynamic_est),
             TemplateNode::BlockTag { kind, path, attrs, body, .. } => total += estimate_block_tag_bytes(*kind, path, attrs) + estimate_bytes(body, dynamic_est),
             TemplateNode::If { then_branch, else_branch, .. } | TemplateNode::IfEq { then_branch, else_branch, .. }
             | TemplateNode::IfSound { then_branch, else_branch, .. } | TemplateNode::IfAllEmoji { then_branch, else_branch, .. } => {
@@ -252,7 +259,7 @@ fn analyze_view_stream(ir: &HtmlIr, view: &ViewSpec) -> Option<AnalyzedStream> {
     if for_indices.len() != 1 { return None; }
     let for_idx = for_indices[0];
     let TemplateNode::For { item, list, body, .. } = &flattened[for_idx] else { return None; };
-    if list.contains('.') || count_free_var_refs(&flattened, list) != 1 || contains_forbidden_in_body(body, list, true) { return None; }
+    if list.contains('.') || count_free_var_refs(&flattened, list) != 1 || contains_forbidden_in_body(ir, body, list, true) { return None; }
     let (prefix, suffix) = (flattened[..for_idx].to_vec(), flattened[for_idx + 1..].to_vec());
     let mut scan = AccessScan::default();
     scan_accesses(&prefix, None, &mut scan);
@@ -261,7 +268,7 @@ fn analyze_view_stream(ir: &HtmlIr, view: &ViewSpec) -> Option<AnalyzedStream> {
     if scan.has_other_dotted || (scan.uses_bare_item && !scan.item_fields.is_empty()) { return None; }
     let mut scalar_set = collect_referenced_vars(&flattened);
     scalar_set.remove(list);
-    if nodes_have_translate(&flattened) { scalar_set.insert("__locale".to_string()); }
+    if nodes_have_translate(&flattened) || nodes_have_localize(&flattened) { scalar_set.insert("__locale".to_string()); }
     if nodes_have_csrf(&flattened) { scalar_set.insert("__csrf_token".to_string()); }
     let scalar_locals: Vec<String> = scalar_set.into_iter().collect();
     let item_fields: Vec<String> = scan.item_fields.into_iter().collect();
@@ -348,19 +355,27 @@ fn emit_stream_partial_call(
         }).collect();
         lines.push(format!("{pad}{}.push_bytes(partial_{pident}({}).as_bytes());", ctx.out_var, call_args.join(", ")));
     } else {
-        lines.push(format!("{pad}{{"));
-        lines.push(format!("{pad}    let mut _p_locals: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();"));
-        for (k, raw) in args {
-            let val_expr = if is_literal_arg(raw) {
-                match unquote_literal(raw) { Some(u) => format!("{u:?}.to_string()"), None => format!("{:?}.to_string()", raw.trim()) }
+        let mut owned_binds = Vec::new();
+        let mut entries = Vec::with_capacity(args.len() + 2);
+        for (idx, (k, raw)) in args.iter().enumerate() {
+            if is_literal_arg(raw) {
+                let lit = unquote_literal(raw).unwrap_or_else(|| raw.trim().to_string());
+                entries.push(format!("({k:?}, {lit:?})"));
             } else {
                 let (expr, owned) = resolve_stream_var(raw, ctx, nested_loops, used);
-                if owned { expr } else { format!("{expr}.to_string()") }
-            };
-            lines.push(format!("{pad}    _p_locals.insert({k:?}, {val_expr});"));
+                if owned {
+                    owned_binds.push(format!("{pad}    let _p_arg_{idx} = {expr};"));
+                    entries.push(format!("({k:?}, _p_arg_{idx}.as_str())"));
+                } else {
+                    entries.push(format!("({k:?}, {expr})"));
+                }
+            }
         }
-        if ctx.has_locale_local { used.insert("__locale".to_string()); lines.push(format!("{pad}    _p_locals.insert(\"__locale\", __locale.to_string());")); }
-        if ctx.has_csrf_local { used.insert("__csrf_token".to_string()); lines.push(format!("{pad}    _p_locals.insert(\"__csrf_token\", __csrf_token.to_string());")); }
+        if ctx.has_locale_local { used.insert("__locale".to_string()); entries.push("(\"__locale\", __locale)".to_string()); }
+        if ctx.has_csrf_local { used.insert("__csrf_token".to_string()); entries.push("(\"__csrf_token\", __csrf_token)".to_string()); }
+        lines.push(format!("{pad}{{"));
+        lines.extend(owned_binds);
+        lines.push(format!("{pad}    let _p_locals = SliceLocals(&[{}]);", entries.join(", ")));
         lines.push(format!("{pad}    {}.push_bytes(render_partial_map_{pident}(&_p_locals).as_bytes());", ctx.out_var));
         lines.push(format!("{pad}}}"));
     }
@@ -424,7 +439,7 @@ fn emit_stream_nodes(
             }
             TemplateNode::AssetPath { logical, .. } => {
                 *wrote_out = true;
-                lines.push(format!("{pad}{}.push_bytes(asset_path({logical:?}).as_bytes());", ctx.out_var));
+                lines.push(format!("{pad}{}.push_bytes(asset_path_cow({logical:?}).as_bytes());", ctx.out_var));
             }
             TemplateNode::ImageTag { logical, attrs, .. } => {
                 *wrote_out = true;
@@ -434,17 +449,21 @@ fn emit_stream_nodes(
                 *wrote_out = true;
                 lines.push(format!("{pad}{}.push_bytes({});", ctx.out_var, rust_byte_slice_lit(&build_importmap_html(&ctx.ir.options))));
             }
-            TemplateNode::If { cond, then_branch, else_branch, .. } => {
+            TemplateNode::If { cond, empty_check, then_branch, else_branch, .. } => {
                 let ce = if cond.starts_with("loop.") {
                     loop_meta_bool_expr(cond, nested_loops.len().saturating_sub(1)).unwrap_or_else(|| "false".into())
-                } else { let (e, _) = resolve_stream_var(cond, ctx, nested_loops, used); format!("!{e}.is_empty()") };
+                } else {
+                    let (e, _) = resolve_stream_var(cond, ctx, nested_loops, used);
+                    if *empty_check { format!("{e}.is_empty()") } else { format!("!({e}.is_empty() || {e} == \"false\")") }
+                };
                 emit_stream_if(&ce, then_branch, else_branch, ctx, nested_loops, indent, &pad, lines, used, wrote_out);
             }
-            TemplateNode::IfEq { var, literal, negated, then_branch, else_branch, .. } => {
+            TemplateNode::IfEq { var, literal, negated, rhs_is_var, then_branch, else_branch, .. } => {
                 let (expr, owned) = resolve_stream_var(var, ctx, nested_loops, used);
+                let lhs_s = as_str_slice(expr, owned);
+                let rhs_s = if *rhs_is_var { let (re, ro) = resolve_stream_var(literal, ctx, nested_loops, used); as_str_slice(re, ro) } else { format!("{literal:?}") };
                 let op = if *negated { "!=" } else { "==" };
-                let cmp = if owned { format!("{expr}.as_str() {op} {literal:?}") } else { format!("{expr} {op} {literal:?}") };
-                emit_stream_if(&cmp, then_branch, else_branch, ctx, nested_loops, indent, &pad, lines, used, wrote_out);
+                emit_stream_if(&format!("{lhs_s} {op} {rhs_s}"), then_branch, else_branch, ctx, nested_loops, indent, &pad, lines, used, wrote_out);
             }
             TemplateNode::IfSound { var, profile, then_branch, else_branch, .. } => {
                 let ce = if ctx.ir.options.use_external_sanitizer {
@@ -477,31 +496,47 @@ fn emit_stream_nodes(
             }
             TemplateNode::PartialCall { name, args, .. } => emit_stream_partial_call(name, args, ctx, nested_loops, &pad, lines, used, wrote_out),
             TemplateNode::Translate { key, args, .. } => {
-                let mut arg_exprs = BTreeMap::new();
+                let (mut arg_exprs, mut count_i64) = (BTreeMap::new(), None);
                 for (k, raw) in args {
-                    let expr = if is_literal_arg(raw) {
-                        match unquote_literal(raw) { Some(u) => format!("{u:?}"), None => format!("{:?}", raw.trim()) }
-                    } else { let (e, o) = resolve_stream_var(raw, ctx, nested_loops, used); as_str_ref(e, o) };
+                    let expr = if is_literal_arg(raw) { unquote_literal(raw).map_or_else(|| format!("{:?}", raw.trim()), |u| format!("{u:?}")) } else { let (e, o) = resolve_stream_var(raw, ctx, nested_loops, used); as_str_ref(e, o) };
+                    if k == "count" { count_i64 = Some(if let Ok(n) = raw.trim().parse::<i64>() { format!("{n}i64") } else { format!("({expr}).trim().parse::<i64>().unwrap_or(0)") }); }
                     arg_exprs.insert(k.clone(), expr);
                 }
                 let loc_expr = if ctx.has_locale_local { used.insert("__locale".to_string()); "__locale_val" } else { "Locale::DEFAULT" };
                 *wrote_out = true;
-                lines.push(format!("{pad}{}", emit_translate_call_bytes(ctx.ir, key, ctx.out_var, loc_expr, &arg_exprs)));
+                lines.push(format!("{pad}{}", emit_translate_call_bytes(ctx.ir, key, ctx.out_var, loc_expr, &arg_exprs, count_i64.as_deref())));
             }
-            TemplateNode::CsrfToken { .. } => if ctx.has_csrf_local {
-                used.insert("__csrf_token".to_string());
+            TemplateNode::Localize { expr, format, .. } => {
+                let val = if is_literal_arg(expr) { unquote_literal(expr).map_or_else(|| format!("{:?}", expr.trim()), |u| format!("{u:?}")) } else { let (e, o) = resolve_stream_var(expr, ctx, nested_loops, used); as_str_ref(e, o) };
+                let loc_expr = if ctx.has_locale_local { used.insert("__locale".to_string()); "__locale_val" } else { "Locale::DEFAULT" };
                 *wrote_out = true;
-                lines.push(format!("{pad}write_escaped_html_bytes({}, __csrf_token);", ctx.out_var));
-            },
-            TemplateNode::SignedHelper { kind, .. } => {
-                *wrote_out = true;
-                emit_signed_helper(ctx.ir, kind, ctx.out_var, &pad, true, lines, |v, as_i64| { let (e, o) = resolve_stream_var(v, ctx, nested_loops, used); if as_i64 { (format!("({e}).parse::<i64>().unwrap_or(0)"), false) } else { (e, o) } });
+                lines.push(format!("{pad}{}", emit_localize_call_bytes(ctx.out_var, loc_expr, &val, format)));
             }
-            TemplateNode::BlockTag { kind, path, attrs, method, multipart, accept_charset, body, .. } => {
+            TemplateNode::CsrfToken { .. } => if ctx.has_csrf_local { used.insert("__csrf_token".to_string()); *wrote_out = true; lines.push(format!("{pad}write_escaped_html_bytes({}, __csrf_token);", ctx.out_var)); },
+            TemplateNode::SignedHelper { kind, .. } => { *wrote_out = true; emit_signed_helper(ctx.ir, kind, ctx.out_var, &pad, true, lines, |v, i| { let (e, o) = resolve_stream_var(v, ctx, nested_loops, used); if i { (format!("({e}).parse::<i64>().unwrap_or(0)"), false) } else { (e, o) } }); }
+            TemplateNode::BlockTag { kind, path, attrs, method, multipart, accept_charset, form_ctx, body, .. } => {
                 *wrote_out = true;
-                emit_block_tag_open(ctx.ir, *kind, path, attrs, method.as_deref(), *multipart, accept_charset.as_deref(), ctx.out_var, &pad, true, lines, |v, as_i64| { let (e, o) = resolve_stream_var(v, ctx, nested_loops, used); if as_i64 { (format!("({e}).parse::<i64>().unwrap_or(0)"), false) } else { (e, o) } });
-                emit_stream_nodes(body, ctx, nested_loops, indent, lines, used, wrote_out);
-                emit_block_tag_close(*kind, ctx.out_var, &pad, true, lines);
+                let csrf = if form_ctx.is_some() && ctx.has_csrf_local { used.insert("__csrf_token".to_string()); Some("__csrf_token") } else { None };
+                emit_block_tag_open(ctx.ir, *kind, path, attrs, method.as_deref(), *multipart, accept_charset.as_deref(), form_ctx.as_ref(), csrf, ctx.out_var, &pad, true, lines, |v, i| { let (e, o) = resolve_stream_var(v, ctx, nested_loops, used); if i { (format!("({e}).parse::<i64>().unwrap_or(0)"), false) } else { (e, o) } });
+                emit_stream_nodes(body, ctx, nested_loops, indent, lines, used, wrote_out); emit_block_tag_close(*kind, ctx.out_var, &pad, true, lines);
+            }
+            TemplateNode::FormField { kind, field, scope: fscope, model, errors_var, arg, options, attrs, .. } => {
+                *wrote_out = true;
+                let ej = if let Some(v) = errors_var.as_deref().filter(|x| ctx.scalar_locals.iter().any(|s| s == x)) { used.insert(v.to_string()); v.to_string() } else { "\"\"".into() };
+                emit_form_field(ctx.ir, *kind, field, fscope.as_deref(), model.as_deref(), &ej, arg.as_deref(), options, attrs, ctx.out_var, &pad, true, lines, |v, _| resolve_stream_var(v, ctx, nested_loops, used));
+            }
+            TemplateNode::ViewHelper { kind, args, kwargs, .. } => { *wrote_out = true; let dv = (*kind == crate::ir::ViewHelperKind::DomId && !is_literal_arg(&args[0])).then(|| { let (e, o) = resolve_stream_var(&format!("{}.id", args[0]), ctx, nested_loops, used); as_str_ref(e, o) }); emit_view_helper(*kind, args, kwargs, dv.as_deref(), ctx.out_var, &pad, true, lines, |v, _| resolve_stream_var(v, ctx, nested_loops, used)); }
+            TemplateNode::TurboFrameTag { id_expr, id_is_dom_id, dom_id_prefix, attrs, body, .. } => {
+                *wrote_out = true; let dv = (*id_is_dom_id && !is_literal_arg(id_expr)).then(|| { let (e, o) = resolve_stream_var(&format!("{id_expr}.id"), ctx, nested_loops, used); as_str_ref(e, o) }); emit_turbo_frame_open(ctx.ir, id_expr, *id_is_dom_id, dom_id_prefix.as_deref(), dv.as_deref(), attrs, ctx.out_var, &pad, true, lines, |v, _| resolve_stream_var(v, ctx, nested_loops, used));
+                emit_stream_nodes(body, ctx, nested_loops, indent, lines, used, wrote_out); emit_turbo_frame_close(ctx.out_var, &pad, true, lines);
+            }
+            TemplateNode::TurboStreamFrom { channel, .. } => { *wrote_out = true; emit_turbo_stream_from(channel, ctx.out_var, &pad, true, lines, |v, _| resolve_stream_var(v, ctx, nested_loops, used)); }
+            TemplateNode::CacheBlock { key, expires_in, skip_digest, body, .. } => {
+                *wrote_out = true; let kexpr = build_cache_key_expr("stream", key, *skip_digest, body, |v, _| resolve_stream_var(v, ctx, nested_loops, used));
+                let (mut cl, mut bw) = (Vec::new(), false);
+                let cctx = StreamEmitCtx { out_var: "__cache_buf", ..*ctx };
+                emit_stream_nodes(body, &cctx, nested_loops, indent + 8, &mut cl, used, &mut bw);
+                emit_cache_wrapper(&kexpr, *expires_in, ctx.out_var, &pad, true, bw, cl, lines);
             }
             TemplateNode::Literal(_) | TemplateNode::Yield { .. } | TemplateNode::YieldSlot { .. }
             | TemplateNode::ContentFor { .. } | TemplateNode::Args { .. } => {}
@@ -515,7 +550,7 @@ fn emit_stream_fn(ir: &HtmlIr, fn_name: &str, scalar_locals: &[String], item_spe
     let has_csrf_local = scalar_locals.iter().any(|s| s == "__csrf_token");
     let ctx = StreamEmitCtx { ir, out_var: base_out, scalar_locals, item_var: item_spec.map(|(v, _)| v), item_fields: item_spec.map(|(_, f)| f).unwrap_or(&[]), has_locale_local, has_csrf_local };
     let (mut body_lines, mut used, mut wrote_out) = (Vec::new(), BTreeSet::new(), false);
-    if has_locale_local && nodes_have_translate(nodes) {
+    if has_locale_local && (nodes_have_translate(nodes) || nodes_have_localize(nodes)) {
         body_lines.push("    let __locale_val = Locale::from_str_opt(__locale).unwrap_or(Locale::DEFAULT);".to_string());
     }
     emit_stream_nodes(nodes, &ctx, &[], 4, &mut body_lines, &mut used, &mut wrote_out);

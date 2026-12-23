@@ -85,7 +85,8 @@ pub fn emit_request_json(crate_name: &str, roots: &[String]) -> String {
     serde_json::to_string_pretty(&request).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// Emit a Profile v1 Spec.lean whose scalar predicate returns `1` on success.
+/// Test-only scaffolding: emit a Profile v1 Spec.lean for a fixed `expectedReturn = 1` scalar harness (not a universal proof; real deductive extraction is `CT-5b`).
+#[doc(hidden)]
 pub fn emit_scalar_spec_lean(spec_fn_name: &str) -> String {
     format!(
 r#"module
@@ -114,8 +115,8 @@ end
 "#)
 }
 
-/// Emit a Profile v1 Proof.lean discharging `spec_fn_name` over the captured
-/// single-body root with the given execution fuel.
+/// Test-only scaffolding: emit a Profile v1 Proof.lean discharging `spec_fn_name` over a fixed scalar body (not a universal proof; real deductive extraction is `CT-5b`).
+#[doc(hidden)]
 pub fn emit_scalar_proof_lean(spec_fn_name: &str, fuel: usize) -> String {
     format!(
 r#"module

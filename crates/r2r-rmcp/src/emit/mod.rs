@@ -12,6 +12,7 @@ pub mod handlers;
 pub mod modules;
 pub mod otel;
 pub mod resources;
+pub mod secret_rt;
 pub mod server;
 pub mod settings;
 pub mod sql;
@@ -51,6 +52,10 @@ pub fn files(ir: &McpIr) -> BTreeMap<String, String> {
     if let Some(ref es) = ir.event_stream {
         out.insert("src/events.rs".to_string(), events::emit_events_rs(es));
     }
+    let (uses_ct_eq, uses_secret) = (secret_rt::ir_uses_ct_eq(ir), secret_rt::ir_uses_secret_types(ir));
+    if uses_ct_eq || uses_secret {
+        out.insert("src/secret_rt.rs".to_string(), secret_rt::emit_secret_rt(uses_ct_eq, uses_secret));
+    }
     for rf in &ir.rust_files {
         if let Some(ref src) = rf.source {
             out.insert(format!("src/{}.rs", rf.module_name), src.clone());
@@ -82,6 +87,10 @@ pub fn part_files(ir: &McpIr) -> BTreeMap<String, String> {
     }
     if let Some(ref es) = ir.event_stream {
         out.insert("events.rs".to_string(), events::emit_events_rs(es));
+    }
+    let (uses_ct_eq, uses_secret) = (secret_rt::ir_uses_ct_eq(ir), secret_rt::ir_uses_secret_types(ir));
+    if uses_ct_eq || uses_secret {
+        out.insert("secret_rt.rs".to_string(), secret_rt::emit_secret_rt(uses_ct_eq, uses_secret));
     }
     for rf in &ir.rust_files {
         if let Some(ref src) = rf.source {

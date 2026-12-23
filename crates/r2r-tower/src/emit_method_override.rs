@@ -7,6 +7,39 @@ pub struct MethodOverrideService<S> {
     inner: S,
 }
 
+/// Future returned by [`MethodOverrideService`], avoiding heap boxing on pass-through paths.
+pub enum MethodOverrideFuture<F> {
+    Pass(F),
+    Override(
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<axum::response::Response, std::convert::Infallible>,
+                    > + Send,
+            >,
+        >,
+    ),
+}
+
+impl<F> std::future::Future for MethodOverrideFuture<F>
+where
+    F: std::future::Future<
+            Output = Result<axum::response::Response, std::convert::Infallible>,
+        > + Unpin,
+{
+    type Output = Result<axum::response::Response, std::convert::Infallible>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match self.get_mut() {
+            Self::Pass(fut) => std::pin::Pin::new(fut).poll(cx),
+            Self::Override(fut) => fut.as_mut().poll(cx),
+        }
+    }
+}
+
 /// Wrap an `axum::Router` with outer pre-routing middleware layers.
 pub fn apply_outer_layers(router: axum::Router) -> MethodOverrideService<axum::Router> {
     MethodOverrideService { inner: router }
@@ -25,6 +58,20 @@ fn parse_override_method(raw: &str) -> Option<axum::http::Method> {
     }
 }
 
+fn mo_contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn mo_contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    !needle_lower.is_empty()
+        && haystack.len() >= needle_lower.len()
+        && haystack
+            .windows(needle_lower.len())
+            .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
 impl<S> tower::Service<axum::http::Request<axum::body::Body>> for MethodOverrideService<S>
 where
     S: tower::Service<
@@ -34,13 +81,11 @@ where
         > + Clone
         + Send
         + 'static,
-    S::Future: Send + 'static,
+    S::Future: Send + Unpin + 'static,
 {
     type Response = axum::response::Response;
     type Error = std::convert::Infallible;
-    type Future = std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
-    >;
+    type Future = MethodOverrideFuture<S::Future>;
 
     fn poll_ready(
         &mut self,
@@ -51,7 +96,7 @@ where
 
     fn call(&mut self, mut req: axum::http::Request<axum::body::Body>) -> Self::Future {
         if req.method() != axum::http::Method::POST {
-            return Box::pin(tower::Service::call(&mut self.inner, req));
+            return MethodOverrideFuture::Pass(tower::Service::call(&mut self.inner, req));
         }
 
         if let Some(override_method) = req
@@ -61,26 +106,23 @@ where
             .and_then(parse_override_method)
         {
             *req.method_mut() = override_method;
-            return Box::pin(tower::Service::call(&mut self.inner, req));
+            return MethodOverrideFuture::Pass(tower::Service::call(&mut self.inner, req));
         }
 
-        let ct_owned = req
+        let ct = req
             .headers()
             .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let is_form = ct_owned.as_deref().map(is_form_urlencoded).unwrap_or(false);
-        let is_mp = ct_owned
-            .as_deref()
-            .map(is_multipart_form_data)
-            .unwrap_or(false);
+            .and_then(|v| v.to_str().ok());
+        let is_form = ct.map(is_form_urlencoded).unwrap_or(false);
+        let is_mp = !is_form && ct.map(is_multipart_form_data).unwrap_or(false);
         if !is_form && !is_mp {
-            return Box::pin(tower::Service::call(&mut self.inner, req));
+            return MethodOverrideFuture::Pass(tower::Service::call(&mut self.inner, req));
         }
+        let ct_owned = if is_mp { ct.map(str::to_string) } else { None };
 
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
-        Box::pin(async move {
+        MethodOverrideFuture::Override(Box::pin(async move {
             let (mut parts, body) = req.into_parts();
             let bytes: bytes::Bytes = match axum::body::to_bytes(body, 2 * 1024 * 1024).await {
                 Ok(b) => b,
@@ -93,9 +135,19 @@ where
                 }
             };
             let raw_override = if is_form {
-                extract_form_field(&bytes, "_method")
+                if mo_contains_bytes(&bytes, b"_method")
+                    || mo_contains_ascii_ci(&bytes, b"%5fmethod")
+                {
+                    extract_form_field(&bytes, "_method")
+                } else {
+                    None
+                }
             } else if let Some(ct) = ct_owned.as_deref() {
-                extract_multipart_field(&bytes, ct, "_method")
+                if mo_contains_bytes(&bytes, b"_method") {
+                    extract_multipart_field(&bytes, ct, "_method")
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -104,7 +156,7 @@ where
             }
             let rebuilt = axum::http::Request::from_parts(parts, axum::body::Body::from(bytes));
             tower::Service::call(&mut inner, rebuilt).await
-        })
+        }))
     }
 }
 "##);

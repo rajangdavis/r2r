@@ -1,39 +1,13 @@
 use crate::emit_model::emit_models_and_serializers;
 use crate::emit_model_sql::{emit_model_query_defs, synthesize_model_queries};
 use crate::emit_stream::{emit_byte_sink_and_json_helpers, emit_record_ref_struct};
-use crate::ir::{SqlAdapter, SqlIr};
+use crate::ir::{QueryArgSpec, SqlAdapter, SqlIr};
 use crate::schema::emit_ddl;
 use r2r_core::type_defs::{emit_newtype_rust, emit_tagged_enum_rust};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-pub(crate) fn to_pascal(s: &str) -> String {
-    s.split('_')
-        .filter(|p| !p.is_empty())
-        .map(|part| {
-            let mut c = part.chars();
-            match c.next() {
-                None => String::new(),
-                Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(),
-            }
-        })
-        .collect()
-}
-
-pub(crate) fn to_snake(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
-    for (i, ch) in s.chars().enumerate() {
-        if ch.is_ascii_uppercase() {
-            if i > 0 {
-                out.push('_');
-            }
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
+pub(crate) use r2r_record::util::{rust_str_lit, to_pascal, to_snake};
 
 fn sanitize_crate_name(name: &str) -> String {
     let mut out = String::new();
@@ -51,17 +25,17 @@ fn sanitize_crate_name(name: &str) -> String {
     }
 }
 
-pub(crate) fn rust_str_lit(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
-}
-
 /// Return the external Cargo dependencies required for the configured SQL adapter.
 pub fn cargo_sql_deps(ir: &SqlIr) -> Vec<(&'static str, &'static str)> {
-    match ir.database.as_ref().map(|d| d.adapter) {
-        Some(SqlAdapter::Sqlite) => vec![(
-            "rusqlite",
-            r#"{ version = "0.42", features = ["bundled"] }"#,
-        )],
+    let mut deps = match ir.database.as_ref().map(|d| d.adapter) {
+        Some(SqlAdapter::Sqlite) => {
+            let features = if crate::emit_sqlite_udf::uses_action_text_attachable_ids(ir) {
+                r#"{ version = "0.42", features = ["bundled", "hooks", "functions"] }"#
+            } else {
+                r#"{ version = "0.42", features = ["bundled", "hooks"] }"#
+            };
+            vec![("rusqlite", features)]
+        }
         Some(SqlAdapter::Mysql) => vec![(
             "sqlx",
             r#"{ version = "0.9", default-features = false, features = ["mysql", "runtime-tokio", "tls-rustls-ring-webpki"] }"#,
@@ -71,7 +45,15 @@ pub fn cargo_sql_deps(ir: &SqlIr) -> Vec<(&'static str, &'static str)> {
             r#"{ version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }"#,
         )],
         None => Vec::new(),
+    };
+    if crate::model_r2b::sql_has_encrypts(ir) || crate::model_r2b::sql_has_token_generators(ir) {
+        deps.push(("zeroize", "\"1\""));
+        deps.push(("subtle", "\"2\""));
     }
+    if crate::sql_has_digests(ir) {
+        deps.push(("sha2", r#"{ version = "0.11", default-features = false }"#));
+    }
+    deps
 }
 
 pub(crate) fn emit_otel_sync_open(out: &mut String, ret_ty: &str, enable_otel: bool) {
@@ -144,6 +126,48 @@ fn __otel_db_finish<T>(
     );
 }
 
+fn emit_redacted_debug_impl<'a>(
+    struct_name: &str,
+    fields: impl Iterator<Item = (&'a str, bool)>,
+    extra: impl Iterator<Item = &'a str>,
+    out: &mut String,
+) {
+    let _ = writeln!(out, "impl std::fmt::Debug for {struct_name} {{");
+    let _ = writeln!(out, "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{");
+    let _ = writeln!(out, "        f.debug_struct(\"{struct_name}\")");
+    for (name, redacted) in fields {
+        if redacted {
+            let _ = writeln!(out, "            .field(\"{name}\", &\"[REDACTED]\")");
+        } else {
+            let _ = writeln!(out, "            .field(\"{name}\", &self.{name})");
+        }
+    }
+    for name in extra {
+        let _ = writeln!(out, "            .field(\"{name}\", &self.{name})");
+    }
+    let _ = writeln!(out, "            .finish()\n    }}\n}}\n");
+}
+
+fn emit_params_struct(struct_name: &str, args: &[QueryArgSpec], has_f64: bool, out: &mut String) {
+    let redact = args.iter().any(|a| r2r_record::is_any_password_col_name(&a.name));
+    let derive = match (redact, has_f64) {
+        (false, true) => "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]",
+        (false, false) => "#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]",
+        (true, true) => "#[derive(Clone, PartialEq, Serialize, Deserialize)]",
+        (true, false) => "#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]",
+    };
+    let _ = writeln!(out, "{derive}");
+    let _ = writeln!(out, "pub struct {struct_name} {{");
+    for arg in args {
+        let _ = writeln!(out, "    pub {}: {},", arg.name, arg.ty.as_rust());
+    }
+    let _ = writeln!(out, "}}\n");
+    if redact {
+        let iter = args.iter().map(|a| (a.name.as_str(), r2r_record::is_any_password_col_name(&a.name)));
+        emit_redacted_debug_impl(struct_name, iter, std::iter::empty(), out);
+    }
+}
+
 /// Emit `src/db.rs` containing typed records, SQL constants, parameter structs,
 /// `QUERY_SPECS` metadata, schema DDL, embedded migrations, and adapter runtime.
 pub fn emit_db_rs(ir: &SqlIr) -> String {
@@ -168,20 +192,40 @@ pub fn emit_db_rs_with_otel(ir: &SqlIr, enable_otel: bool) -> String {
 
     emit_byte_sink_and_json_helpers(&mut out);
 
+    let mut used_stdlib = BTreeSet::new();
     for rec in &ir.records {
-        let derive = if rec.contains_f64() {
-            "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]"
-        } else {
-            "#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]"
+        let redact = rec.fields.iter().any(|f| r2r_record::is_any_password_col_name(&f.name));
+        let derive = match (redact, rec.contains_f64_in(&ir.records), rec.methods.is_empty()) {
+            (false, true, true) => "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]",
+            (false, false, true) => "#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]",
+            (false, true, false) => "#[derive(Debug, Clone, PartialEq, Deserialize)]",
+            (false, false, false) => "#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]",
+            (true, true, true) => "#[derive(Clone, PartialEq, Serialize, Deserialize)]",
+            (true, false, true) => "#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]",
+            (true, true, false) => "#[derive(Clone, PartialEq, Deserialize)]",
+            (true, false, false) => "#[derive(Clone, PartialEq, Eq, Deserialize)]",
         };
         let _ = writeln!(out, "{derive}");
         let _ = writeln!(out, "pub struct {} {{", rec.name);
         for f in &rec.fields {
             let _ = writeln!(out, "    pub {}: {},", f.name, f.rust_type());
         }
-        let _ = writeln!(out, "}}");
-        let _ = writeln!(out);
+        for h in &rec.hydrated_fields {
+            let _ = writeln!(out, "    pub {}: Vec<{}>,", h.name, h.item_record);
+        }
+        let _ = writeln!(out, "}}\n");
+        if redact {
+            let f_iter = rec.fields.iter().map(|f| (f.name.as_str(), r2r_record::is_any_password_col_name(&f.name)));
+            let h_iter = rec.hydrated_fields.iter().map(|h| h.name.as_str());
+            emit_redacted_debug_impl(&rec.name, f_iter, h_iter, &mut out);
+        }
+        if !rec.methods.is_empty() {
+            crate::record_ext::emit_record_methods_and_serialize(rec, &ir.records, &mut used_stdlib, &mut out);
+        }
         emit_record_ref_struct(&rec.name, &rec.fields, &mut out);
+    }
+    if !used_stdlib.is_empty() {
+        out.push_str(&r2r_core::body::emit_stdlib_runtime(&used_stdlib));
     }
 
     emit_models_and_serializers(ir, &mut out);
@@ -191,35 +235,13 @@ pub fn emit_db_rs_with_otel(ir: &SqlIr, enable_otel: bool) -> String {
     for q in &ir.queries {
         let const_name = format!("SQL_{}", q.name.to_ascii_uppercase());
         let _ = writeln!(out, "pub const {const_name}: &str = {};", rust_str_lit(q.sql.trim()));
-        let derive = if q.contains_f64() {
-            "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]"
-        } else {
-            "#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]"
-        };
-        let _ = writeln!(out, "{derive}");
-        let _ = writeln!(out, "pub struct {}Params {{", to_pascal(&q.name));
-        for arg in &q.args {
-            let _ = writeln!(out, "    pub {}: {},", arg.name, arg.ty.as_rust());
-        }
-        let _ = writeln!(out, "}}");
-        let _ = writeln!(out);
+        emit_params_struct(&format!("{}Params", to_pascal(&q.name)), &q.args, q.contains_f64(), &mut out);
     }
 
     for ex in &ir.executes {
         let const_name = format!("SQL_{}", ex.name.to_ascii_uppercase());
         let _ = writeln!(out, "pub const {const_name}: &str = {};", rust_str_lit(ex.sql.trim()));
-        let derive = if ex.contains_f64() {
-            "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]"
-        } else {
-            "#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]"
-        };
-        let _ = writeln!(out, "{derive}");
-        let _ = writeln!(out, "pub struct {}Params {{", to_pascal(&ex.name));
-        for arg in &ex.args {
-            let _ = writeln!(out, "    pub {}: {},", arg.name, arg.ty.as_rust());
-        }
-        let _ = writeln!(out, "}}");
-        let _ = writeln!(out);
+        emit_params_struct(&format!("{}Params", to_pascal(&ex.name)), &ex.args, ex.contains_f64(), &mut out);
     }
 
     let _ = writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]");
@@ -304,11 +326,26 @@ pub fn emit_db_rs_with_otel(ir: &SqlIr, enable_otel: bool) -> String {
         ddl.push_str(crate::emit_attachments::emit_attachments_ddl(ddl_adapter));
     }
 
+    let (reading_env_var, reading_default_path, reading_default_url, reading_default_pool) = match &ir.database {
+        Some(db) => (
+            db.reading_env.as_deref().unwrap_or(""),
+            if db.adapter == SqlAdapter::Sqlite { db.reading_path.as_deref().unwrap_or("") } else { "" },
+            if matches!(db.adapter, SqlAdapter::Mysql | SqlAdapter::Postgres) { db.reading_url.as_deref().unwrap_or("") } else { "" },
+            db.reading_pool.unwrap_or(default_pool),
+        ),
+        None => ("", "", "", default_pool),
+    };
+    let has_read_replica = crate::sql_has_read_replica(ir);
     let _ = writeln!(out, "pub const DB_ADAPTER: &str = {};", rust_str_lit(adapter_str));
     let _ = writeln!(out, "pub const DB_ENV_VAR: &str = {};", rust_str_lit(env_var));
     let _ = writeln!(out, "pub const DB_DEFAULT_PATH: &str = {};", rust_str_lit(default_path));
     let _ = writeln!(out, "pub const DB_DEFAULT_URL: &str = {};", rust_str_lit(default_url));
     let _ = writeln!(out, "pub const DB_DEFAULT_POOL: u32 = {default_pool};");
+    let _ = writeln!(out, "pub const DB_READING_ENV_VAR: &str = {};", rust_str_lit(reading_env_var));
+    let _ = writeln!(out, "pub const DB_READING_DEFAULT_PATH: &str = {};", rust_str_lit(reading_default_path));
+    let _ = writeln!(out, "pub const DB_READING_DEFAULT_URL: &str = {};", rust_str_lit(reading_default_url));
+    let _ = writeln!(out, "pub const DB_READING_DEFAULT_POOL: u32 = {reading_default_pool};");
+    let _ = writeln!(out, "pub const DB_HAS_READ_REPLICA: bool = {has_read_replica};");
     if mig_dir.is_empty() {
         let _ = writeln!(out, "pub const MIGRATIONS_DIR: Option<&str> = None;");
     } else {
@@ -322,6 +359,67 @@ pub fn emit_db_rs_with_otel(ir: &SqlIr, enable_otel: bool) -> String {
     let _ = writeln!(out, "];");
     let _ = writeln!(out);
 
+    let _ = writeln!(out, "#[allow(dead_code)]");
+    let _ = writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]");
+    let _ = writeln!(out, "pub enum DbRole {{ Writing, Reading }}");
+    let _ = writeln!(out);
+    if ir.database.is_some() {
+        out.push_str(r##"std::thread_local! {
+    static DB_ACTIVE_ROLE: std::cell::Cell<Option<DbRole>> = const { std::cell::Cell::new(None) };
+    static DB_PREVENT_WRITES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[allow(dead_code)]
+pub fn current_db_role() -> DbRole {
+    DB_ACTIVE_ROLE.with(|r| r.get()).unwrap_or(DbRole::Writing)
+}
+
+#[allow(dead_code)]
+pub fn current_db_role_or(default: DbRole) -> DbRole {
+    DB_ACTIVE_ROLE.with(|r| r.get()).unwrap_or(default)
+}
+
+#[allow(dead_code)]
+pub async fn with_db_role_opts<F, T>(role: DbRole, prevent_writes: bool, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    struct DbRoleGuard(Option<DbRole>, Option<bool>);
+    impl Drop for DbRoleGuard {
+        fn drop(&mut self) {
+            DB_ACTIVE_ROLE.with(|c| c.set(self.0));
+            DB_PREVENT_WRITES.with(|c| c.set(self.1));
+        }
+    }
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(|cx| {
+        let prev_role = DB_ACTIVE_ROLE.with(|c| c.replace(Some(role)));
+        let prev_pw = DB_PREVENT_WRITES.with(|c| c.replace(Some(prevent_writes)));
+        let _guard = DbRoleGuard(prev_role, prev_pw);
+        fut.as_mut().poll(cx)
+    })
+    .await
+}
+
+#[allow(dead_code)]
+pub async fn with_db_role<F, T>(role: DbRole, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    with_db_role_opts(role, role == DbRole::Reading, fut).await
+}
+
+#[allow(dead_code)]
+pub fn guard_write_role(role: DbRole) -> Result<(), String> {
+    let prevent = DB_PREVENT_WRITES.with(|p| p.get()).unwrap_or(role == DbRole::Reading);
+    if prevent {
+        return Err("ReadOnlyError: cannot execute write query while connected_to(role: :reading) or prevent_writes is active".to_string());
+    }
+    Ok(())
+}
+
+"##);
+    }
     if enable_otel {
         emit_otel_db_helper(&mut out);
     }

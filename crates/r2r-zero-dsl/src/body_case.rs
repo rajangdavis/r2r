@@ -3,9 +3,10 @@
 use crate::body::{body_err_code, parse_i128_node, strip_outer_parens, Lowerer};
 use crate::body_expr::ExprOut;
 use crate::ir::to_pascal_case;
+use crate::secret_check::{check_secret_cond, BodyEnv};
 use r2r_core::prism_util::as_bool;
 use r2r_core::CompileError;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CaseClass {
@@ -35,12 +36,13 @@ impl<'a> Lowerer<'a> {
     pub(crate) fn lower_case_expr(
         &mut self,
         node: &ruby_prism::CaseNode<'_>,
-        env: &BTreeMap<String, Option<String>>,
+        env: &BodyEnv,
     ) -> Result<ExprOut, CompileError> {
         let Some(pred_node) = node.predicate() else {
             return Err(self.case_err(&node.location(), "`case` requires a subject expression"));
         };
         let subj = self.lower_expr(&pred_node, env)?;
+        check_secret_cond(self.ctx, &pred_node.location(), subj.is_secret, "case")?;
         let cond_nodes: Vec<_> = node.conditions().iter().collect();
         if cond_nodes.is_empty() {
             return Err(self.case_err(&node.location(), "`case` requires at least one `when` clause"));
@@ -53,6 +55,8 @@ impl<'a> Lowerer<'a> {
         let (mut saw_true, mut saw_false) = (false, false);
         let mut kinds: BTreeSet<bool> = BTreeSet::new();
         let mut arms: Vec<(Vec<String>, String)> = Vec::with_capacity(cond_nodes.len());
+        let mut any_secret = false;
+        let mut out_len: Option<usize> = None;
 
         for cond_node in &cond_nodes {
             let Some(when_node) = cond_node.as_when_node() else {
@@ -102,7 +106,9 @@ impl<'a> Lowerer<'a> {
             };
             self.declared_locals = saved_locals.clone();
             let mut arm_env = env.clone();
-            let body = self.lower_stmts_value(&stmts, &mut arm_env)?;
+            let (body, arm_sec, arm_len) = self.lower_stmts_value_meta(&stmts, &mut arm_env)?;
+            any_secret |= arm_sec;
+            out_len = out_len.or(arm_len);
             kinds.extend(tail_kind(&stmts));
             arms.push((patterns, format!("{{ {body} }}")));
         }
@@ -135,7 +141,9 @@ impl<'a> Lowerer<'a> {
             };
             self.declared_locals = saved_locals.clone();
             let mut else_env = env.clone();
-            let body = self.lower_stmts_value(&stmts, &mut else_env)?;
+            let (body, else_sec, else_len) = self.lower_stmts_value_meta(&stmts, &mut else_env)?;
+            any_secret |= else_sec;
+            out_len = out_len.or(else_len);
             kinds.extend(tail_kind(&stmts));
             Some(format!("{{ {body} }}"))
         } else {
@@ -170,7 +178,7 @@ impl<'a> Lowerer<'a> {
             rendered.push(format!("_ => {body}"));
         }
         let scrutinee = strip_outer_parens(&subj.code).to_string();
-        Ok(ExprOut::plain(format!("match {scrutinee} {{ {} }}", rendered.join(", ")), false))
+        Ok(ExprOut { code: format!("match {scrutinee} {{ {} }}", rendered.join(", ")), state_ty: None, is_option: false, atomic: false, is_secret: any_secret, bytes_len: out_len })
     }
 
     fn lower_case_pattern(

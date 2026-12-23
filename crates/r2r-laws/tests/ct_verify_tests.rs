@@ -1,0 +1,511 @@
+use r2r_laws::ct_verify::{
+    emit_binsec_target_a_ini, emit_binsec_target_b_ini, emit_valgrind_client_request_rs,
+    env_flag_enabled,
+    extract_symbol_block, mutate_inject_ct_early_return, mutate_strip_zeroize_wipe,
+    verify_anti_dse_zeroize, verify_branchless_ct, Arch, CtBranchPolicy,
+};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(label: &str) -> TempDir {
+    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("r2r_ct_verify_{label}_{}_{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    TempDir(dir)
+}
+
+fn loop_policy() -> CtBranchPolicy {
+    CtBranchPolicy {
+        max_forward_cond_branches: 0,
+        max_backward_cond_branches: 1,
+        forbid_cond_branch_inside_loop: true,
+    }
+}
+
+#[test]
+fn x86_64_intel_and_att_branchless_ct_and_early_return_rejection() {
+    let intel_ok = concat!(
+        "0000000000001000 <ct_eq_32>:\n",
+        "    1000: 31 c0                 xor eax, eax\n",
+        "    1002: 31 c9                 xor ecx, ecx\n",
+        "    1004: 0f b6 14 0f           movzx edx, byte ptr [rdi+rcx]\n",
+        "    1008: 32 14 0e              xor dl, byte ptr [rsi+rcx]\n",
+        "    100b: 09 d0                 or eax, edx\n",
+        "    100d: 48 ff c1              inc rcx\n",
+        "    1010: 48 83 f9 20           cmp rcx, 32\n",
+        "    1014: 75 ee                 jne 1004 <ct_eq_32+0x4>\n",
+        "    1016: 85 c0                 test eax, eax\n",
+        "    1018: 0f 94 c0              sete al\n",
+        "    101b: c3                    ret\n",
+    );
+    assert_eq!(Arch::detect_from_disasm(intel_ok), Some(Arch::X86_64));
+    let r = verify_branchless_ct(intel_ok, "ct_eq_32", Arch::X86_64, loop_policy()).unwrap();
+    assert_eq!(r.instruction_count, 11);
+    assert_eq!(r.backward_cond_branches, 1);
+    assert_eq!(r.forward_cond_branches, 0);
+    assert_eq!(r.in_loop_cond_branches, 0);
+    assert_eq!(r.var_time_div_insns, 0);
+
+    let att_ok = concat!(
+        "0000000000002000 <_ct_eq_32>:\n",
+        "    2000: 31 c0                 xorl %eax, %eax\n",
+        "    2002: 31 c9                 xorl %ecx, %ecx\n",
+        "    2004: 0f b6 14 0f           movzbl (%rdi,%rcx), %edx\n",
+        "    2008: 32 14 0e              xorb (%rsi,%rcx), %dl\n",
+        "    200b: 09 d0                 orl %edx, %eax\n",
+        "    200d: 48 ff c1              incq %rcx\n",
+        "    2010: 48 83 f9 20           cmpq $32, %rcx\n",
+        "    2014: 75 ee                 jne 2004 <_ct_eq_32+0x4>\n",
+        "    2016: c3                    retq\n",
+    );
+    assert_eq!(Arch::detect_from_disasm(att_ok), Some(Arch::X86_64));
+    let r_att = verify_branchless_ct(att_ok, "ct_eq_32", Arch::X86_64, loop_policy()).unwrap();
+    assert_eq!(r_att.backward_cond_branches, 1);
+    assert_eq!(r_att.in_loop_cond_branches, 0);
+
+    let in_loop_leak = concat!(
+        "0000000000001000 <ct_eq_32>:\n",
+        "    1000: 31 c9                 xor ecx, ecx\n",
+        "    1004: 8a 14 0f              mov dl, byte ptr [rdi+rcx]\n",
+        "    1007: 3a 14 0e              cmp dl, byte ptr [rsi+rcx]\n",
+        "    100a: 75 0c                 jne 1018 <ct_eq_32+0x18>\n",
+        "    100c: 48 ff c1              inc rcx\n",
+        "    100f: 48 83 f9 20           cmp rcx, 32\n",
+        "    1013: 75 ef                 jne 1004 <ct_eq_32+0x4>\n",
+        "    1015: b0 01                 mov al, 1\n",
+        "    1017: c3                    ret\n",
+        "    1018: 31 c0                 xor eax, eax\n",
+        "    101a: c3                    ret\n",
+    );
+    let err = verify_branchless_ct(in_loop_leak, "ct_eq_32", Arch::X86_64, loop_policy()).unwrap_err();
+    assert!(err.contains("inside loop"), "{err}");
+
+    let unrolled_leak = concat!(
+        "0000000000003000 <ct_eq_32>:\n",
+        "    3000: 8a 07                 mov al, byte ptr [rdi]\n",
+        "    3002: 3a 06                 cmp al, byte ptr [rsi]\n",
+        "    3004: 75 04                 jne 300a <ct_eq_32+0xa>\n",
+        "    3006: b0 01                 mov al, 1\n",
+        "    3008: c3                    ret\n",
+        "    300a: 31 c0                 xor eax, eax\n",
+        "    300c: c3                    ret\n",
+    );
+    let err_unrolled = verify_branchless_ct(unrolled_leak, "ct_eq_32", Arch::X86_64, loop_policy()).unwrap_err();
+    assert!(err_unrolled.contains("forward conditional branch"), "{err_unrolled}");
+
+    assert!(verify_branchless_ct(intel_ok, "missing_sym", Arch::X86_64, loop_policy()).is_err());
+    assert!(extract_symbol_block("0000 <empty_fn>:\n", "empty_fn").is_err());
+}
+
+#[test]
+fn aarch64_branchless_ct_and_dse_verification() {
+    let arm_ok = concat!(
+        "0000000000001000 <ct_eq_32>:\n",
+        "    1000: 52800008      mov w8, #0x0\n",
+        "    1004: d2800009      mov x9, #0x0\n",
+        "    1008: 3869680a      ldrb w10, [x0, x9]\n",
+        "    100c: 3869682b      ldrb w11, [x1, x9]\n",
+        "    1010: 4a0b014a      eor w10, w10, w11\n",
+        "    1014: 2a0a0108      orr w8, w8, w10\n",
+        "    1018: 91000529      add x9, x9, #0x1\n",
+        "    101c: f100813f      subs xzr, x9, #0x20\n",
+        "    1020: 54ffff41      b.ne 0x1008 <ct_eq_32+0x8>\n",
+        "    1024: 7100011f      cmp w8, #0x0\n",
+        "    1028: 1a9f17e0      cset w0, eq\n",
+        "    102c: d65f03c0      ret\n",
+    );
+    assert_eq!(Arch::detect_from_disasm(arm_ok), Some(Arch::AArch64));
+    let r = verify_branchless_ct(arm_ok, "ct_eq_32", Arch::AArch64, loop_policy()).unwrap();
+    assert_eq!(r.backward_cond_branches, 1);
+    assert_eq!(r.in_loop_cond_branches, 0);
+    assert_eq!(r.var_time_div_insns, 0);
+
+    let arm_cbnz_leak = concat!(
+        "0000000000001000 <ct_eq_32>:\n",
+        "    1000: d2800009      mov x9, #0x0\n",
+        "    1004: 3869680a      ldrb w10, [x0, x9]\n",
+        "    1008: 3869682b      ldrb w11, [x1, x9]\n",
+        "    100c: 4a0b014a      eor w10, w10, w11\n",
+        "    1010: 350000aa      cbnz w10, 0x1024 <ct_eq_32+0x24>\n",
+        "    1014: 91000529      add x9, x9, #0x1\n",
+        "    1018: f100813f      subs xzr, x9, #0x20\n",
+        "    101c: 54ffff41      b.ne 0x1004 <ct_eq_32+0x4>\n",
+        "    1020: d65f03c0      ret\n",
+        "    1024: 52800000      mov w0, #0x0\n",
+        "    1028: d65f03c0      ret\n",
+    );
+    assert!(verify_branchless_ct(arm_cbnz_leak, "ct_eq_32", Arch::AArch64, loop_policy()).is_err());
+
+    let arm_drop_wzr = concat!(
+        "0000000000004000 <secret_drop>:\n",
+        "    4000: 3900001f      strb wzr, [x0]\n",
+        "    4004: d65f03c0      ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_drop_wzr, "secret_drop", Arch::AArch64).is_ok());
+
+    let arm_drop_call = concat!(
+        "0000000000004100 <secret_drop>:\n",
+        "    4100: 94000010      bl 0x4140 <core_zeroize_bytes>\n",
+        "    4104: d65f03c0      ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_drop_call, "secret_drop", Arch::AArch64).is_ok());
+
+    let arm_drop_dse = concat!(
+        "0000000000004200 <secret_drop>:\n",
+        "    4200: d65f03c0      ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_drop_dse, "secret_drop", Arch::AArch64).is_err());
+
+    let arm_unrelated_vec_spill = concat!(
+        "0000000000004300 <secret_drop>:\n",
+        "    4300: 4f000400      movi v0.16b, #0x0\n",
+        "    4304: 3d8003e8      str q8, [sp]\n",
+        "    4308: d65f03c0      ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_unrelated_vec_spill, "secret_drop", Arch::AArch64).is_err());
+
+    let arm_zero_vec_store = concat!(
+        "0000000000004340 <secret_drop>:\n",
+        "    4340: 4f000400      movi v0.16b, #0x0\n",
+        "    4344: 3d800000      str q0, [x0]\n",
+        "    4348: d65f03c0      ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_zero_vec_store, "secret_drop", Arch::AArch64).is_ok());
+
+    let arm_tbz_no_hash = concat!(
+        "0000000000001000 <ct_eq_32>:\n",
+        "    1000: 36380040      tbz w0, 7, 1008 <ct_eq_32+0x8>\n",
+        "    1004: d65f03c0      ret\n",
+        "    1008: d65f03c0      ret\n",
+    );
+    assert!(verify_branchless_ct(arm_tbz_no_hash, "ct_eq_32", Arch::AArch64, loop_policy()).is_err());
+}
+
+#[test]
+fn x86_64_anti_dse_zeroize_evidence_and_wiped_rejection() {
+    let stos = concat!(
+        "0000000000005000 <secret_drop>:\n",
+        "    5000: 31 c0                 xor eax, eax\n",
+        "    5002: b9 20 00 00 00        mov ecx, 0x20\n",
+        "    5007: f3 aa                 rep stosb\n",
+        "    5009: c3                    ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(stos, "secret_drop", Arch::X86_64).is_ok());
+
+    let imm_intel = concat!(
+        "0000000000005100 <secret_drop>:\n",
+        "    5100: c6 07 00              mov byte ptr [rdi], 0\n",
+        "    5103: c3                    ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(imm_intel, "secret_drop", Arch::X86_64).is_ok());
+
+    let imm_att = concat!(
+        "0000000000005180 <secret_drop>:\n",
+        "    5180: c6 07 00              movb $0, (%rdi)\n",
+        "    5183: c3                    retq\n",
+    );
+    assert!(verify_anti_dse_zeroize(imm_att, "secret_drop", Arch::X86_64).is_ok());
+
+    let simd = concat!(
+        "0000000000005200 <secret_drop>:\n",
+        "    5200: 0f 57 c0              xorps xmm0, xmm0\n",
+        "    5203: 0f 11 07              movups xmmword ptr [rdi], xmm0\n",
+        "    5206: c3                    ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(simd, "secret_drop", Arch::X86_64).is_ok());
+
+    let call = concat!(
+        "0000000000005300 <secret_drop>:\n",
+        "    5300: e8 10 00 00 00        callq 5315 <zeroize::volatile_set>\n",
+        "    5305: c3                    retq\n",
+    );
+    assert!(verify_anti_dse_zeroize(call, "secret_drop", Arch::X86_64).is_ok());
+
+    let gpr_zero_store = concat!(
+        "0000000000005380 <secret_drop>:\n",
+        "    5380: 31 c0                 xor eax, eax\n",
+        "    5382: 48 89 07              mov qword ptr [rdi], rax\n",
+        "    5385: c3                    ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(gpr_zero_store, "secret_drop", Arch::X86_64).is_ok());
+
+    let dse_wiped = concat!(
+        "0000000000005400 <secret_drop>:\n",
+        "    5400: c3                    ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(dse_wiped, "secret_drop", Arch::X86_64).is_err());
+
+    let x86_unrelated_spill = concat!(
+        "0000000000005500 <secret_drop>:\n",
+        "    5500: 31 c0                 xor eax, eax\n",
+        "    5502: 48 89 5c 24 08        mov qword ptr [rsp+8], rbx\n",
+        "    5507: c3                    ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(x86_unrelated_spill, "secret_drop", Arch::X86_64).is_err());
+
+    let x86_clobbered_reg = concat!(
+        "0000000000005600 <secret_drop>:\n",
+        "    5600: 31 c0                 xor eax, eax\n",
+        "    5602: b8 01 00 00 00        mov eax, 1\n",
+        "    5607: 48 89 07              mov qword ptr [rdi], rax\n",
+        "    560a: c3                    ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(x86_clobbered_reg, "secret_drop", Arch::X86_64).is_err());
+}
+
+#[test]
+fn valgrind_client_request_compiles_cleanly_under_rustc_d_warnings() {
+    let dir = temp_dir("vg_oracle");
+    let rs = dir.0.join("vg_req.rs");
+    let rlib = dir.0.join("libvg_req.rlib");
+    let src = emit_valgrind_client_request_rs();
+    assert!(src.contains("0x4d43_0001usize"));
+    assert!(src.contains("0x4d43_0002usize"));
+    assert!(src.contains("make_mem_undefined"));
+    assert!(src.contains("make_mem_defined"));
+    std::fs::write(&rs, src).expect("write vg_req.rs");
+    let out = Command::new("rustc")
+        .args(["--crate-type", "lib", "--edition", "2021", "-D", "warnings", "-o"])
+        .arg(&rlib)
+        .arg(&rs)
+        .output()
+        .expect("run rustc");
+    assert!(
+        out.status.success(),
+        "vg_req.rs failed rustc -D warnings:\n{}\n{src}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn binsec_ini_and_planted_fault_mutators_and_env_flag() {
+    let ini = emit_binsec_target_a_ini("ct_target_a_eq_32", 32);
+    assert!(ini.contains("starting from <ct_target_a_eq_32>"));
+    assert!(ini.contains("rdi<64> := 0x0010_0000"));
+    assert!(ini.contains("rsi<64> := 0x0010_1000"));
+    assert!(ini.contains("secret global @[0x0010_0000, 32], @[0x0010_1000, 32]"));
+    assert!(ini.contains("halt at 0xdead_beef"));
+    assert!(!ini.contains("secret rdi"));
+
+    let src = "fn ct_eq(a: &[u8], b: &[u8]) -> bool { let acc = 0u8; zeroize(a); acc == 0 }";
+    let m1 = mutate_inject_ct_early_return(src, "let acc = 0u8;", "if a[0] != b[0] { return false; }").unwrap();
+    assert_ne!(m1, src);
+    assert!(mutate_inject_ct_early_return(src, "not_present", "x").is_err());
+    assert!(mutate_inject_ct_early_return(src, "", "x").is_err());
+    assert!(mutate_inject_ct_early_return(src, "let acc = 0u8;", "let acc = 0u8;").is_err());
+
+    let m2 = mutate_strip_zeroize_wipe(src, "zeroize(a);", "").unwrap();
+    assert_ne!(m2, src);
+    assert!(mutate_strip_zeroize_wipe(src, "missing_wipe", "").is_err());
+
+    assert!(!env_flag_enabled("R2R_CT_VERIFY_NONEXISTENT_FLAG_XYZ"));
+}
+
+#[test]
+fn var_time_div_rejected_on_x86_64_and_aarch64() {
+    for (name, insn) in [("div", "div ecx"), ("idiv", "idiv ecx"), ("divq", "divq %rcx")] {
+        let asm = format!(
+            "0000000000001000 <ct_fn>:\n    1000: 48 f7 f1    {insn}\n    1003: c3          ret\n"
+        );
+        let err = verify_branchless_ct(&asm, "ct_fn", Arch::X86_64, loop_policy()).unwrap_err();
+        assert!(err.contains("variable-latency division"), "{name}: {err}");
+    }
+    for (name, insn) in [("udiv", "udiv w0, w1, w2"), ("sdiv", "sdiv x0, x1, x2")] {
+        let asm = format!(
+            "0000000000001000 <ct_fn>:\n    1000: 1ac20820    {insn}\n    1004: d65f03c0    ret\n"
+        );
+        let err = verify_branchless_ct(&asm, "ct_fn", Arch::AArch64, loop_policy()).unwrap_err();
+        assert!(err.contains("variable-latency division"), "{name}: {err}");
+    }
+}
+
+#[test]
+fn anti_dse_rejects_ctor_only_zero_init_bare_fence_unverified_memset_and_aarch64_vec_clobber() {
+    let ctor_init_only_x86 = concat!(
+        "0000000000006000 <sha256_drop_wiped>:\n",
+        "    6000: 0f 57 c0              xorps xmm0, xmm0\n",
+        "    6003: 0f 11 07              movups xmmword ptr [rdi], xmm0\n",
+        "    6006: 48 c7 47 10 01 00 00 00 mov qword ptr [rdi+0x10], 1\n",
+        "    600e: c3                    ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(ctor_init_only_x86, "sha256_drop_wiped", Arch::X86_64).is_err());
+
+    let trailing_volatile_x86 = concat!(
+        "0000000000006040 <sha256_drop_real>:\n",
+        "    6040: 0f 57 c0              xorps xmm0, xmm0\n",
+        "    6043: 0f 11 07              movups xmmword ptr [rdi], xmm0\n",
+        "    6046: 48 c7 47 10 01 00 00 00 mov qword ptr [rdi+0x10], 1\n",
+        "    604e: c6 07 00              mov byte ptr [rdi], 0\n",
+        "    6051: c3                    ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(trailing_volatile_x86, "sha256_drop_real", Arch::X86_64).is_ok());
+
+    let bare_fence = concat!(
+        "0000000000006100 <bare_fence>:\n",
+        "    6100: e8 10 00 00 00        callq 6115 <core::sync::atomic::compiler_fence>\n",
+        "    6105: c3                    retq\n",
+    );
+    assert!(verify_anti_dse_zeroize(bare_fence, "bare_fence", Arch::X86_64).is_err());
+
+    let memset_nonzero_fill = concat!(
+        "0000000000006140 <memset_a5>:\n",
+        "    6140: be a5 00 00 00        mov esi, 0xa5\n",
+        "    6145: e8 10 00 00 00        callq 615a <memset@plt>\n",
+        "    614a: c3                    retq\n",
+    );
+    assert!(verify_anti_dse_zeroize(memset_nonzero_fill, "memset_a5", Arch::X86_64).is_err());
+
+    let memset_zero_fill = concat!(
+        "0000000000006180 <memset_zero>:\n",
+        "    6180: 31 f6                 xor esi, esi\n",
+        "    6182: e8 10 00 00 00        callq 6197 <memset@plt>\n",
+        "    6187: c3                    retq\n",
+    );
+    assert!(verify_anti_dse_zeroize(memset_zero_fill, "memset_zero", Arch::X86_64).is_ok());
+
+    let arm_clobbered_vec = concat!(
+        "0000000000006200 <arm_clobber>:\n",
+        "    6200: 4f000400      movi v0.16b, #0x0\n",
+        "    6204: 3dc00020      ldr q0, [x1]\n",
+        "    6208: 3d800000      str q0, [x0]\n",
+        "    620c: d65f03c0      ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_clobbered_vec, "arm_clobber", Arch::AArch64).is_err());
+}
+
+#[test]
+fn branchless_ct_rejects_unchecked_calls_indirect_jumps_loop_fdiv_and_handles_backward_jmp_loops() {
+    let unchecked_call = concat!(
+        "0000000000007000 <ct_fn>:\n",
+        "    7000: e8 10 00 00 00        callq 7015 <libc_memcmp>\n",
+        "    7005: c3                    ret\n",
+    );
+    assert!(verify_branchless_ct(unchecked_call, "ct_fn", Arch::X86_64, loop_policy()).is_err());
+
+    let indirect_jmp = concat!(
+        "0000000000007100 <ct_fn>:\n",
+        "    7100: ff e0                 jmp rax\n",
+    );
+    assert!(verify_branchless_ct(indirect_jmp, "ct_fn", Arch::X86_64, loop_policy()).is_err());
+
+    let arm_indirect_br = concat!(
+        "0000000000007140 <ct_fn>:\n",
+        "    7140: d61f0120      br x9\n",
+    );
+    assert!(verify_branchless_ct(arm_indirect_br, "ct_fn", Arch::AArch64, loop_policy()).is_err());
+
+    let loop_insn = concat!(
+        "0000000000007200 <ct_fn>:\n",
+        "    7200: 90                    nop\n",
+        "    7201: e2 fd                 loop 7200 <ct_fn>\n",
+        "    7203: c3                    ret\n",
+    );
+    assert!(verify_branchless_ct(loop_insn, "ct_fn", Arch::X86_64, loop_policy()).is_err());
+
+    let fp_div = concat!(
+        "0000000000007240 <ct_fn>:\n",
+        "    7240: f2 0f 5e c1           divsd xmm0, xmm1\n",
+        "    7244: c3                    ret\n",
+    );
+    assert!(verify_branchless_ct(fp_div, "ct_fn", Arch::X86_64, loop_policy()).is_err());
+
+    let table_load_outside_loop = concat!(
+        "0000000000007280 <ct_fn>:\n",
+        "    7280: 8b 04 8b              mov eax, dword ptr [rbx+rcx*4]\n",
+        "    7283: c3                    ret\n",
+    );
+    assert!(verify_branchless_ct(table_load_outside_loop, "ct_fn", Arch::X86_64, loop_policy()).is_err());
+
+    let clean_jmp_loop = concat!(
+        "0000000000007300 <ct_fn>:\n",
+        "    7300: 31 c9                 xor ecx, ecx\n",
+        "    7302: 48 83 f9 20           cmp rcx, 32\n",
+        "    7306: 74 0d                 je 7315 <ct_fn+0x15>\n",
+        "    7308: 0f b6 14 0f           movzx edx, byte ptr [rdi+rcx]\n",
+        "    730c: 32 14 0e              xor dl, byte ptr [rsi+rcx]\n",
+        "    730f: 09 d0                 or eax, edx\n",
+        "    7311: 48 ff c1              inc rcx\n",
+        "    7314: eb ec                 jmp 7302 <ct_fn+0x2>\n",
+        "    7315: c3                    ret\n",
+    );
+    let r = verify_branchless_ct(clean_jmp_loop, "ct_fn", Arch::X86_64, loop_policy()).unwrap();
+    assert_eq!(r.backward_cond_branches, 1);
+    assert_eq!(r.forward_cond_branches, 0);
+    assert_eq!(r.in_loop_cond_branches, 0);
+
+    let leak_inside_jmp_loop = concat!(
+        "0000000000007400 <ct_fn>:\n",
+        "    7400: 31 c9                 xor ecx, ecx\n",
+        "    7402: 48 83 f9 20           cmp rcx, 32\n",
+        "    7406: 74 11                 je 7419 <ct_fn+0x19>\n",
+        "    7408: 8a 14 0f              mov dl, byte ptr [rdi+rcx]\n",
+        "    740b: 3a 14 0e              cmp dl, byte ptr [rsi+rcx]\n",
+        "    740e: 75 09                 jne 7419 <ct_fn+0x19>\n",
+        "    7410: 48 ff c1              inc rcx\n",
+        "    7413: eb ed                 jmp 7402 <ct_fn+0x2>\n",
+        "    7419: c3                    ret\n",
+    );
+    assert!(verify_branchless_ct(leak_inside_jmp_loop, "ct_fn", Arch::X86_64, loop_policy()).is_err());
+}
+
+#[test]
+fn binsec_target_a_and_target_b_ini_taint_only_secret_buffers() {
+    let hex_ini = emit_binsec_target_a_ini("ct_target_a_format_hex32", 32);
+    assert!(hex_ini.contains("secret global @[0x0010_0000, 32]"));
+    assert!(!hex_ini.contains("@[0x0010_1000"));
+
+    let slice_ini = emit_binsec_target_a_ini("ct_target_a_eq_slice", 32);
+    assert!(slice_ini.contains("rdx<64> := 32"));
+    assert!(slice_ini.contains("secret global @[0x0010_0000, 32], @[0x0010_1000, 32]"));
+
+    let b_auth = emit_binsec_target_b_ini("ct_target_b_auth_ct_eq", 32);
+    assert!(b_auth.contains("starting from <ct_target_b_auth_ct_eq>"));
+    assert!(b_auth.contains("secret global @[0x0010_0000, 32], @[0x0010_1000, 32]"));
+
+    let b_csrf = emit_binsec_target_b_ini("ct_target_b_csrf_ct_eq", 32);
+    assert!(b_csrf.contains("rsi<64> := 32"));
+    assert!(b_csrf.contains("rdx<64> := 0x0010_1000"));
+    assert!(b_csrf.contains("rcx<64> := 32"));
+
+    let b_hex = emit_binsec_target_b_ini("ct_target_b_hex_decode_32", 64);
+    assert!(b_hex.contains("secret global @[0x0010_0000, 64]"));
+    assert!(!b_hex.contains("@[0x0010_1000"));
+}
+
+#[test]
+fn branchless_ct_rejects_non_rip_indirect_call_and_allows_rip_got_barrier() {
+    let non_rip_call = concat!(
+        "0000000000007500 <ct_fn>:\n",
+        "    7500: ff d0                 call *%rax\n",
+        "    7502: c3                    ret\n",
+    );
+    assert!(verify_branchless_ct(non_rip_call, "ct_fn", Arch::X86_64, loop_policy()).is_err());
+
+    let rip_got_subtle_barrier = concat!(
+        "0000000000007540 <ct_fn>:\n",
+        "    7540: 4c 8b 25 7b 85 00 00  mov 0x857b(%rip),%r12 # 7b520 <_DYNAMIC+0x528>\n",
+        "    7547: 41 ff d4              call *%r12\n",
+        "    754a: c3                    ret\n",
+    );
+    assert!(verify_branchless_ct(rip_got_subtle_barrier, "ct_fn", Arch::X86_64, loop_policy()).is_ok());
+
+    let rip_got_non_barrier = concat!(
+        "0000000000007580 <ct_fn>:\n",
+        "    7580: 48 8b 05 10 10 00 00  mov 0x1010(%rip),%rax # 8597 <libc_memcmp@GOTPCREL>\n",
+        "    7587: ff d0                 call *%rax\n",
+        "    7589: c3                    ret\n",
+    );
+    assert!(verify_branchless_ct(rip_got_non_barrier, "ct_fn", Arch::X86_64, loop_policy()).is_err());
+}

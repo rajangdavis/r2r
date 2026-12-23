@@ -7,15 +7,20 @@ use std::collections::BTreeMap;
 
 const PROC_METHODS: &[&str] = &[
     "run", "run!", "status", "status!", "run_in", "run_in!", "run_with_env", "run_with_env!",
-    "status_with_env", "status_with_env!",
+    "run_with_clean_env", "run_with_clean_env!",
+    "status_with_env", "status_with_env!", "exec_interactive", "exec_interactive!",
+    "run_stdin", "run_stdin!",
 ];
 const PROC_OUTPUT_METHODS: &[&str] = &["status", "stdout", "stderr", "ok?"];
 const JSON_METHODS: &[&str] = &[
     "escape", "str", "int", "bool", "opt_str", "kv", "array", "object", "parse", "valid?",
+    "compact", "compact!", "extract_path", "extract_path!", "extract_paths", "extract_paths!",
+    "extract_length", "extract_length!", "scan_paths!",
 ];
 const JSON_VALUE_METHODS: &[&str] = &[
-    "get", "at", "[]", "str", "as_str", "int", "as_i64", "bool", "as_bool",
-    "array", "keys", "present?", "valid?", "empty?", "to_s",
+    "get", "at", "[]", "dig", "str", "as_str", "int", "as_i64", "as_f64", "bool", "as_bool",
+    "array", "keys", "length", "type_name", "string?", "int?", "float?", "bool?", "null?",
+    "array?", "object?", "present?", "valid?", "empty?", "each", "to_s", "to_json", "to_json_sorted", "to_pretty",
 ];
 
 fn proc_output_ty() -> Type {
@@ -103,6 +108,19 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                     proc_output_ty(),
                 ))
             }
+            "run_with_clean_env" => {
+                let args = self.stdlib_pos_args(call, &label, 3)?;
+                let cmd = self.lower_str_arg(&args[0], env, &label)?;
+                let argv = self.lower_str_list_arg(&args[1], env, &label)?;
+                let pairs = self.lower_str_list_arg(&args[2], env, &label)?;
+                self.mark_effect(EffectMask::PROC);
+                self.require_runtime("proc_output");
+                Ok(self.finish_stdlib_fallible(
+                    is_bang,
+                    format!("r2r_proc_run_with_clean_env({cmd}, {argv}, {pairs})"),
+                    proc_output_ty(),
+                ))
+            }
             "status_with_env" => {
                 let args = self.stdlib_pos_args(call, &label, 3)?;
                 let cmd = self.lower_str_arg(&args[0], env, &label)?;
@@ -114,6 +132,31 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                     is_bang,
                     format!("r2r_proc_status_with_env({cmd}, {argv}, {pairs})"),
                     Type::i32(),
+                ))
+            }
+            "exec_interactive" => {
+                let args = self.stdlib_pos_args(call, &label, 2)?;
+                let cmd = self.lower_str_arg(&args[0], env, &label)?;
+                let argv = self.lower_str_list_arg(&args[1], env, &label)?;
+                self.mark_effect(EffectMask::PROC);
+                self.require_runtime("proc_cli");
+                Ok(self.finish_stdlib_fallible(
+                    is_bang,
+                    format!("r2r_proc_exec_interactive({cmd}, {argv})"),
+                    Type::i64(),
+                ))
+            }
+            "run_stdin" => {
+                let args = self.stdlib_pos_args(call, &label, 3)?;
+                let cmd = self.lower_str_arg(&args[0], env, &label)?;
+                let argv = self.lower_str_list_arg(&args[1], env, &label)?;
+                let stdin_data = self.lower_str_arg(&args[2], env, &label)?;
+                self.mark_effect(EffectMask::PROC);
+                self.require_runtime("proc_cli");
+                Ok(self.finish_stdlib_fallible(
+                    is_bang,
+                    format!("r2r_proc_run_stdin({cmd}, {argv}, {stdin_data})"),
+                    Type::string(),
                 ))
             }
             _ => Err(self.bad_suggest(
@@ -251,6 +294,66 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 self.require_runtime("json_read");
                 Ok(LoweredExpr::new(format!("R2rJson::parse({raw})"), json_value_ty(), true))
             }
+            "compact" | "compact!" => {
+                let args = self.stdlib_pos_args(call, &label, 1)?;
+                let raw = self.lower_str_arg(&args[0], env, &label)?;
+                self.require_runtime("json_read");
+                self.require_runtime("json_fast");
+                Ok(self.finish_stdlib_fallible(name.ends_with('!'), format!("r2r_json_compact({raw})"), Type::string()))
+            }
+            "extract_path" | "extract_path!" => {
+                let loc = call.location();
+                if let Some(blk) = call.block() {
+                    return Err(self.bad(&blk.location(), format!("`{label}` does not accept a block")));
+                }
+                let (args, kw) = crate::body::calls::split_call_args(self, call)?;
+                if !kw.is_empty() {
+                    return Err(self.bad(&loc, format!("`{label}` does not accept keyword arguments")));
+                }
+                if args.len() != 3 && args.len() != 5 {
+                    return Err(self.bad(&loc, format!("`{label}` expects 3 or 5 argument(s), got {}", args.len())));
+                }
+                let raw = self.lower_str_arg(&args[0], env, &label)?;
+                let keys = self.lower_str_list_arg(&args[1], env, &label)?;
+                let raw_flag = self.lower_expr(&args[2], env, Some(&Type::bool()))?;
+                if raw_flag.ty != Type::bool() {
+                    return Err(self.bad(&args[2].location(), format!("`{label}` expects `bool` for 3rd argument, got `{}`", raw_flag.ty.rust_type())));
+                }
+                self.require_runtime("json_read");
+                self.require_runtime("json_fast");
+                let code = if args.len() == 5 {
+                    let cmp = self.lower_expr(&args[3], env, Some(&Type::bool()))?;
+                    if cmp.ty != Type::bool() {
+                        return Err(self.bad(&args[3].location(), format!("`{label}` expects `bool` for 4th argument, got `{}`", cmp.ty.rust_type())));
+                    }
+                    let sk = self.lower_expr(&args[4], env, Some(&Type::bool()))?;
+                    if sk.ty != Type::bool() {
+                        return Err(self.bad(&args[4].location(), format!("`{label}` expects `bool` for 5th argument, got `{}`", sk.ty.rust_type())));
+                    }
+                    format!("r2r_json_extract_path_fmt({raw}, {keys}, {}, {}, {})", raw_flag.wrap(), cmp.wrap(), sk.wrap())
+                } else {
+                    format!("r2r_json_extract_path({raw}, {keys}, {})", raw_flag.wrap())
+                };
+                Ok(self.finish_stdlib_fallible(name.ends_with('!'), code, Type::string()))
+            }
+            "extract_length" | "extract_length!" => {
+                let args = self.stdlib_pos_args(call, &label, 2)?;
+                let raw = self.lower_str_arg(&args[0], env, &label)?;
+                let keys = self.lower_str_list_arg(&args[1], env, &label)?;
+                self.require_runtime("json_read");
+                self.require_runtime("json_fast");
+                self.require_runtime("json_scan");
+                Ok(self.finish_stdlib_fallible(name.ends_with('!'), format!("r2r_json_extract_length({raw}, {keys})"), Type::i64()))
+            }
+            "scan_paths!" => self.lower_json_scan_paths(call, env),
+            "extract_paths" | "extract_paths!" => {
+                let args = self.stdlib_pos_args(call, &label, 2)?;
+                let raw = self.lower_str_arg(&args[0], env, &label)?;
+                let paths = self.lower_str_list_arg(&args[1], env, &label)?;
+                self.require_runtime("json_read");
+                self.require_runtime("json_fast");
+                Ok(self.finish_stdlib_fallible(name.ends_with('!'), format!("r2r_json_extract_paths({raw}, {paths})"), Type::list(Type::string())))
+            }
             _ => Err(self.bad_suggest(
                 &call.location(),
                 format!("unknown method `{name}` on `{const_name}`"),
@@ -269,6 +372,10 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         env: &BTreeMap<String, Type>,
     ) -> Result<LoweredExpr, CompileError> {
         let loc = call.location();
+        if name == "each" {
+            self.require_runtime("json_read");
+            return self.lower_json_each(call, recv, args, env);
+        }
         self.require_no_block(call, name)?;
         self.require_runtime("json_read");
         let r = recv.wrap();
@@ -355,9 +462,45 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 self.require_arity(&loc, name, args, 0)?;
                 Ok(LoweredExpr::new(format!("{r}.is_empty()"), Type::bool(), true))
             }
-            "to_s" => {
+            "dig" => {
+                self.require_arity(&loc, name, args, 1)?;
+                let keys = self.lower_str_list_arg(&args[0], env, "R2rJson#dig")?;
+                Ok(LoweredExpr::new(format!("{r}.dig({keys})"), json_value_ty(), true))
+            }
+            "as_f64" => {
                 self.require_arity(&loc, name, args, 0)?;
-                Ok(LoweredExpr::new(format!("{r}.to_json_string()"), Type::string(), true))
+                Ok(LoweredExpr::new(format!("{r}.as_f64_val()"), Type::f64(), true))
+            }
+            "length" => {
+                self.require_arity(&loc, name, args, 0)?;
+                Ok(LoweredExpr::new(format!("{r}.len()"), Type::i64(), true))
+            }
+            "type_name" => {
+                self.require_arity(&loc, name, args, 0)?;
+                Ok(LoweredExpr::new(format!("{r}.type_name()"), Type::string(), true))
+            }
+            "string?" => { self.require_arity(&loc, name, args, 0)?; Ok(LoweredExpr::new(format!("{r}.is_string()"), Type::bool(), true)) }
+            "int?" => { self.require_arity(&loc, name, args, 0)?; Ok(LoweredExpr::new(format!("{r}.is_int()"), Type::bool(), true)) }
+            "float?" => { self.require_arity(&loc, name, args, 0)?; Ok(LoweredExpr::new(format!("{r}.is_float()"), Type::bool(), true)) }
+            "bool?" => { self.require_arity(&loc, name, args, 0)?; Ok(LoweredExpr::new(format!("{r}.is_bool()"), Type::bool(), true)) }
+            "null?" => { self.require_arity(&loc, name, args, 0)?; Ok(LoweredExpr::new(format!("{r}.is_null()"), Type::bool(), true)) }
+            "array?" => { self.require_arity(&loc, name, args, 0)?; Ok(LoweredExpr::new(format!("{r}.is_array()"), Type::bool(), true)) }
+            "object?" => { self.require_arity(&loc, name, args, 0)?; Ok(LoweredExpr::new(format!("{r}.is_object()"), Type::bool(), true)) }
+            "to_s" => { self.require_arity(&loc, name, args, 0)?; Ok(LoweredExpr::new(format!("{r}.to_json_string()"), Type::string(), true)) }
+            "to_json" => { self.require_arity(&loc, name, args, 0)?; Ok(LoweredExpr::new(format!("{r}.to_json_literal()"), Type::string(), true)) }
+            "to_json_sorted" => { self.require_arity(&loc, name, args, 0)?; Ok(LoweredExpr::new(format!("{r}.to_json_sorted()"), Type::string(), true)) }
+            "to_pretty" => {
+                if args.is_empty() {
+                    Ok(LoweredExpr::new(format!("{r}.to_pretty_json(false)"), Type::string(), true))
+                } else if args.len() == 1 {
+                    let sk = self.lower_expr(&args[0], env, Some(&Type::bool()))?;
+                    if sk.ty != Type::bool() {
+                        return Err(self.bad(&args[0].location(), format!("`R2rJson#to_pretty` expects `bool`, got `{}`", sk.ty.rust_type())));
+                    }
+                    Ok(LoweredExpr::new(format!("{r}.to_pretty_json({})", sk.wrap()), Type::string(), true))
+                } else {
+                    Err(self.bad(&loc, format!("`R2rJson#to_pretty` expects 0 or 1 argument(s), got {}", args.len())))
+                }
             }
             _ => Err(self.bad_suggest(
                 &loc,
@@ -366,5 +509,44 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 JSON_VALUE_METHODS.iter().copied(),
             )),
         }
+    }
+
+    fn lower_json_each(
+        &mut self,
+        call: &ruby_prism::CallNode<'a>,
+        recv: LoweredExpr,
+        args: &[ruby_prism::Node<'a>],
+        env: &BTreeMap<String, Type>,
+    ) -> Result<LoweredExpr, CompileError> {
+        let loc = call.location();
+        self.require_arity(&loc, "each", args, 0)?;
+        let Some(blk) = call.block().and_then(|b| b.as_block_node()) else {
+            return Err(self.bad(&loc, "`R2rJson#each` requires a block, e.g. `|item|`"));
+        };
+        let param = self.extract_single_block_param(&blk, "R2rJson#each")?;
+        let Some(stmts) = blk.body().and_then(|b| b.as_statements_node()) else {
+            return Err(self.bad(&blk.location(), "empty `R2rJson#each` block"));
+        };
+        let written = crate::body::ruby_ergonomics::scan_written_names(&stmts);
+        let mut inner_env = env.clone();
+        if param != "_" {
+            inner_env.insert(param.clone(), json_value_ty());
+        }
+        self.loop_depth += 1;
+        let body_res = self.lower_void_block_stmts(&stmts, &mut inner_env);
+        self.loop_depth -= 1;
+        let body_code = body_res?;
+        let (el_var, bind_code) = if param == "_" {
+            ("_", String::new())
+        } else {
+            let ident = crate::types::rust_local_ident(&param);
+            let mut_kw = if written.contains(&param) { "mut " } else { "" };
+            ("__r2r_el", format!("let {mut_kw}{ident} = R2rJson::from_val(__r2r_el.clone()); "))
+        };
+        let code = format!(
+            "{{ let __r2r_json_arr = &({}); for {el_var} in __r2r_json_arr.each_slice() {{ {bind_code}{body_code} }} }}",
+            recv.wrap()
+        );
+        Ok(LoweredExpr::new(code, Type::Unit, true))
     }
 }

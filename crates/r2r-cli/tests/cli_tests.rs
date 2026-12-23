@@ -286,10 +286,10 @@ fn native_doctor_packs_new_domains_and_version() {
     // Version
     let (code, out, err) = run_r2r(&["version"], &no_rb, &[]);
     assert_eq!(code, 0, "stderr={err}");
-    assert_eq!(out, "r2r 0.1.1 (native)\n");
+    assert_eq!(out, "r2r 0.2.0 (native)\n");
     let (code, flag_out, flag_err) = run_r2r(&["--version"], &no_rb, &[]);
     assert_eq!(code, 0, "stderr={flag_err}");
-    assert!(flag_out.contains("0.1.1"), "flag_out={flag_out}");
+    assert!(flag_out.contains("0.2.0"), "flag_out={flag_out}");
 }
 
 #[test]
@@ -507,7 +507,7 @@ fn lsp_stdio_flag_handshake_and_version() {
     }
     assert_eq!(frames.len(), 2, "expected init + shutdown frames: {frames:?}");
     assert_eq!(frames[0]["result"]["serverInfo"]["name"], "r2r-lsp");
-    assert_eq!(frames[0]["result"]["serverInfo"]["version"], "0.1.1");
+    assert_eq!(frames[0]["result"]["serverInfo"]["version"], "0.2.0");
     assert_eq!(frames[1]["id"], 2);
 }
 
@@ -549,4 +549,39 @@ fn new_scaffolds_valid_web_siblings_server_and_compose() {
     fs::write(compose_dir.join("core.rbst"), "core \"demo_core\", version: \"0.1.0\" do\n  step :ping, returns: :string, effects: [:pure] do\n    param :msg, :string\n  end\nend\n").unwrap();
     let (ccode, cout, cerr) = run_r2r(&["check", compose_path.to_str().unwrap()], &no_rb, &[]);
     assert_eq!(ccode, 0, "r2r check compose failed: out={cout} stderr={cerr}");
+}
+
+#[test]
+fn native_dev_help_non_cargo_refusal_and_once_build() {
+    let no_rb = [("R2R_NO_RUBY_FALLBACK", "1")];
+    let (code, help_out, help_err) = run_r2r(&["dev", "--help"], &no_rb, &[]);
+    assert_eq!(code, 0, "dev --help failed: stderr={help_err}");
+    for needle in ["<FILE>", "--out", "--release"] {
+        assert!(help_out.contains(needle), "missing `{needle}` in `r2r dev --help`:\n{help_out}");
+    }
+
+    let dir = temp_dir("dev-glsl-refusal");
+    let shader = dir.join("pulse.rbst");
+    fs::write(&shader, "shader \"pulse\" do\n  varying :v_uv, :vec2\n  fragment do\n    vec4(v_uv.x, v_uv.y, 0.5, 1.0)\n  end\nend\n").unwrap();
+    let (code, _out, err) = run_r2r(&["dev", shader.to_str().unwrap()], &no_rb, &[]);
+    assert_ne!(code, 0, "expected non-zero exit for non-Cargo glsl_dsl shader");
+    assert!(err.contains("requires a Cargo-emitting domain"), "unexpected stderr: {err}");
+
+    let dev_dir = temp_dir("dev-calc-once");
+    let calc_copy = dev_dir.join("calc_demo.rbst");
+    fs::copy(fixtures_root().join("clap_dsl/examples/calc.rbst"), &calc_copy).unwrap();
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("r2r-cli-emitted"));
+    let shared_target = base.join("emitted-smoke");
+    let dev_envs = [
+        ("R2R_NO_RUBY_FALLBACK", "1"),
+        ("R2R_DEV_ONCE", "1"),
+        ("CARGO_TARGET_DIR", shared_target.to_str().unwrap()),
+    ];
+    let (code, out, err) = run_r2r(&["dev", calc_copy.to_str().unwrap()], &dev_envs, &[]);
+    assert_eq!(code, 0, "r2r dev failed:\nstdout={out}\nstderr={err}");
+    assert!(out.contains("r2r dev ready:"), "expected ready line in stdout:\n{out}");
+    let bin = shared_target.join("debug").join(format!("calc{}", std::env::consts::EXE_SUFFIX));
+    assert!(bin.is_file(), "expected built binary at {}", bin.display());
 }

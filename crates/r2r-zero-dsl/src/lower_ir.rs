@@ -274,8 +274,8 @@ fn zero_const_to_ir(c: &ZeroConst) -> Option<IrConst> {
         (_, ZeroValue::Int(n)) => int_lit_for_type(*n, &ir_ty)?,
         (ZeroType::F32, ZeroValue::FloatBits(bits)) => IrLit::F32(f64::from_bits(*bits) as f32),
         (ZeroType::F64, ZeroValue::FloatBits(bits)) => IrLit::F64(f64::from_bits(*bits)),
-        (ZeroType::Bytes(_), ZeroValue::ZeroBytes(n)) => IrLit::Bytes(vec![0u8; *n]),
-        (ZeroType::Bytes(_), ZeroValue::Array(items)) => {
+        (ZeroType::Bytes(_) | ZeroType::SecretBytes(_), ZeroValue::ZeroBytes(n)) => IrLit::Bytes(vec![0u8; *n]),
+        (ZeroType::Bytes(_) | ZeroType::SecretBytes(_), ZeroValue::Array(items)) => {
             let bytes = items.iter().map(|it| match it {
                 ZeroValue::Int(v) => u8::try_from(*v).ok(),
                 _ => None,
@@ -358,7 +358,7 @@ pub(crate) fn zero_type_to_ir(ty: &ZeroType) -> IrType {
         ZeroType::Usize => IrType::Usize,
         ZeroType::F32 => IrType::F32,
         ZeroType::F64 => IrType::F64,
-        ZeroType::Bytes(n) => IrType::FixedArray(Box::new(IrType::U8), *n),
+        ZeroType::Bytes(n) | ZeroType::SecretBytes(n) => IrType::FixedArray(Box::new(IrType::U8), *n),
         ZeroType::Array(elem, n) => IrType::FixedArray(Box::new(zero_type_to_ir(elem)), *n),
         ZeroType::Named(name) => IrType::Named(name.clone()),
     }
@@ -427,7 +427,7 @@ pub(crate) fn default_expr_for_type(ty: &ZeroType, enums: &[ZeroEnum], bitflags:
         ZeroType::Usize => IrExpr::Lit(IrLit::Usize(0)),
         ZeroType::F32 => IrExpr::Lit(IrLit::F32(0.0)),
         ZeroType::F64 => IrExpr::Lit(IrLit::F64(0.0)),
-        ZeroType::Bytes(n) => IrExpr::ArrayRepeat { value: Box::new(IrExpr::Lit(IrLit::U8(0))), len: *n },
+        ZeroType::Bytes(n) | ZeroType::SecretBytes(n) => IrExpr::ArrayRepeat { value: Box::new(IrExpr::Lit(IrLit::U8(0))), len: *n },
         ZeroType::Array(elem, n) => IrExpr::ArrayRepeat { value: Box::new(default_expr_for_type(elem, enums, bitflags)), len: *n },
         ZeroType::Named(name) => {
             if let Some(first) = enums.iter().find(|e| e.name == *name).and_then(|e| e.variants.first()) {
@@ -456,7 +456,7 @@ pub(crate) fn zero_value_to_ir_expr(val: &ZeroValue, ty: &ZeroType, bitflags: &[
         ZeroValue::Array(items) => {
             let elem_ty = match ty {
                 ZeroType::Array(et, _) => et.as_ref(),
-                ZeroType::Bytes(_) => &ZeroType::U8,
+                ZeroType::Bytes(_) | ZeroType::SecretBytes(_) => &ZeroType::U8,
                 _ => ty,
             };
             IrExpr::ArrayLit(items.iter().map(|it| zero_value_to_ir_expr(it, elem_ty, bitflags)).collect())

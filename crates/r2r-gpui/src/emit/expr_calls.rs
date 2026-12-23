@@ -449,7 +449,7 @@ impl<'a> Compiler<'a> {
                             || default_value_rust(&p.ty.to_core_type(), None),
                             |a| {
                                 let (c, t) = self.lower_expr(a);
-                                coerce_expr(c, &t, &ExprTy::from_binding(p.ty))
+                                coerce_expr(c, &t, &ExprTy::from_binding(&p.ty))
                             },
                         );
                         if matches!(p.ty, BindingTy::String | BindingTy::StringList) { format!("&({raw})") } else { raw }
@@ -457,7 +457,7 @@ impl<'a> Compiler<'a> {
                     .collect();
                 return (
                     format!("crate::bindings::{}::{mname}({})", camel_to_snake(&b.module_name), lowered.join(", ")),
-                    bfn.returns.map_or(ExprTy::Unit, ExprTy::from_binding),
+                    bfn.returns.as_ref().map_or(ExprTy::Unit, ExprTy::from_binding),
                 );
             }
         }

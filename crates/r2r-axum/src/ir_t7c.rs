@@ -17,11 +17,11 @@ pub const DEFAULT_WEBHOOK_TOLERANCE_SECS: u64 = 300;
 /// Default outbound webhook request timeout in seconds.
 pub const DEFAULT_WEBHOOK_TIMEOUT_SECS: u64 = 10;
 /// Default webhook HMAC signature header name.
-pub const DEFAULT_SIGNATURE_HEADER: &str = "X-Trax-Signature";
+pub const DEFAULT_SIGNATURE_HEADER: &str = "X-Sokuryu-Signature";
 /// Default webhook timestamp header name.
-pub const DEFAULT_TIMESTAMP_HEADER: &str = "X-Trax-Timestamp";
+pub const DEFAULT_TIMESTAMP_HEADER: &str = "X-Sokuryu-Timestamp";
 /// Default outbound webhook event-name header.
-pub const DEFAULT_EVENT_HEADER: &str = "X-Trax-Event";
+pub const DEFAULT_EVENT_HEADER: &str = "X-Sokuryu-Event";
 /// Default VAPID public key environment variable.
 pub const DEFAULT_VAPID_PUBLIC_KEY_ENV: &str = "VAPID_PUBLIC_KEY";
 /// Default VAPID private key environment variable.

@@ -1,0 +1,77 @@
+core "token_compare", version: "0.1.0" do
+  set :profile, :no_std_core
+  set :rust, :none
+  const :MAX_ATTEMPTS, :u64, 5
+
+  state :TokenGate do
+    field :expected_digest, :bytes32
+    field :epoch, :u64, default: 0
+    field :attempts, :u64, default: 0, min: 0, max: 5
+    field :verified, :bool, default: false
+    invariant :attempts_within_limit do |s|
+      s.attempts <= MAX_ATTEMPTS
+    end
+  end
+
+  step :arm, state: :TokenGate, returns: :u64 do
+    param :digest, :bytes32
+    body do |g, digest|
+      g.expected_digest = digest
+      g.epoch = g.epoch.saturating_add(1)
+      g.attempts = 0
+      g.verified = false
+      g.epoch
+    end
+  end
+
+  step :verify_digest, state: :TokenGate, returns: :bool do
+    param :candidate, :bytes32
+    body do |g, candidate|
+      if g.attempts < MAX_ATTEMPTS
+        g.attempts = g.attempts.saturating_add(1)
+        matched = Crypto.ct_eq(g.expected_digest, candidate)
+        g.verified = matched
+        matched
+      else
+        false
+      end
+    end
+  end
+
+  fn :ct_eq_digest, returns: :bool do
+    param :a, :bytes32
+    param :b, :bytes32
+    body do |a, b|
+      Crypto.ct_eq(a, b)
+    end
+  end
+
+  fn :verify_token_preimage, returns: :bool do
+    param :token, :bytes32
+    param :expected_digest, :bytes32
+    body do |token, expected_digest|
+      digest = Crypto.sha256(token)
+      Crypto.ct_eq(digest, expected_digest)
+    end
+  end
+
+  law :arm_resets_gate_and_advances_epoch, cases: 32 do
+    forall :digest, :bytes32
+    body do |digest|
+      g = TokenGate.new
+      e1 = g.arm(digest)
+      e1 == 1 && g.attempts == 0 && !g.verified && g.attempts <= MAX_ATTEMPTS
+    end
+  end
+
+  law :arm_epoch_monotonic_across_rotations, cases: 32 do
+    forall :d1, :bytes32
+    forall :d2, :bytes32
+    body do |d1, d2|
+      g = TokenGate.new
+      e1 = g.arm(d1)
+      e2 = g.arm(d2)
+      e2 > e1 && g.attempts == 0 && g.attempts <= MAX_ATTEMPTS
+    end
+  end
+end

@@ -102,7 +102,7 @@ fn lower_action(ctx: &mut Ctx<'_>, call: &ruby_prism::CallNode<'_>) -> Option<Ac
             let (event, payload) = (lower_string(ctx, &pos[2])?, lower_string(ctx, &pos[3])?);
             let allow = pos.get(4).and_then(prism_util::as_bool).unwrap_or_else(|| ctx.ir.t7c.outbound_webhooks.iter().any(|w| w.allow_http_local));
             if allow {
-                return Some(Action::Deliver(format!("crate::webhooks::deliver_webhook(&({url}), &({secret}), &({event}), &({payload}), \"X-Trax-Signature\", \"X-Trax-Timestamp\", \"X-Trax-Event\", 10u64, true, None).await")));
+                return Some(Action::Deliver(format!("crate::webhooks::deliver_webhook(&({url}), &({secret}), &({event}), &({payload}), \"X-Sokuryu-Signature\", \"X-Sokuryu-Timestamp\", \"X-Sokuryu-Event\", 10u64, true, None).await")));
             }
             Some(Action::Deliver(format!("crate::webhooks::deliver_webhook_default(&({url}), &({secret}), &({event}), &({payload})).await")))
         }

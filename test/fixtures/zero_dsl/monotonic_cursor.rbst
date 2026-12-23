@@ -1,0 +1,59 @@
+core "monotonic_cursor", version: "0.1.0" do
+  set :profile, :no_std_core
+  set :rust, :none
+  const :MAX_CAPACITY, :u64, 4_096
+
+  state :Cursor do
+    field :epoch, :u64, default: 0
+    field :offset, :u64, default: 0, min: 0, max: 4_096
+    field :capacity, :u64, default: 4_096, min: 1, max: 4_096
+    invariant :offset_within_capacity do |s|
+      s.offset <= s.capacity
+    end
+  end
+
+  step :reserve, state: :Cursor, returns: :bool do
+    param :count, :u64, min: 1, max: 4_096
+    body do |c, count|
+      next_offset = c.offset.saturating_add(count)
+      if count > 0 && next_offset <= c.capacity
+        c.offset = next_offset
+        true
+      else
+        false
+      end
+    end
+  end
+
+  step :advance_epoch, state: :Cursor, returns: :u64 do
+    body do |c|
+      c.epoch = c.epoch.saturating_add(1)
+      c.offset = 0
+      c.epoch
+    end
+  end
+
+  law :reserve_monotonic_and_bounded, cases: 64 do
+    forall :first, :u64, min: 1, max: 2_048
+    forall :second, :u64, min: 1, max: 2_048
+    body do |first, second|
+      c = Cursor.new
+      ok1 = c.reserve(first)
+      after1 = c.offset
+      ok2 = c.reserve(second)
+      after2 = c.offset
+      ok1 && ok2 && after1 == first && after2 > after1 && c.offset <= c.capacity
+    end
+  end
+
+  law :advance_epoch_resets_and_increments, cases: 64 do
+    forall :count, :u64, min: 1, max: 4_096
+    body do |count|
+      c = Cursor.new
+      prev_epoch = c.epoch
+      _ok = c.reserve(count)
+      new_epoch = c.advance_epoch
+      new_epoch > prev_epoch && c.offset == 0 && c.offset <= c.capacity
+    end
+  end
+end

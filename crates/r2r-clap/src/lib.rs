@@ -1,9 +1,11 @@
+pub mod direct_cli;
 pub mod emit;
 pub mod emit_modules;
 pub mod fragments;
 pub mod lang2;
 pub mod laws;
 pub mod lockfile;
+pub mod http_client;
 pub mod reader;
 pub mod reader_methods;
 pub mod reflect;
@@ -73,6 +75,9 @@ impl Domain for ClapDomain {
             map.insert("src/main.rs".to_string(), emit::main_rs(&ir));
             if let Some(db_rs) = sql::emit_db_rs(&ir) {
                 map.insert("src/db.rs".to_string(), db_rs);
+            }
+            if let Some(http_client_rs) = http_client::emit_http_client_rs(&ir) {
+                map.insert("src/http_client.rs".to_string(), http_client_rs);
             }
             map
         });

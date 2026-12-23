@@ -435,6 +435,8 @@ pub struct PartArtifact {
     #[serde(default)]
     pub features: BTreeMap<String, Vec<String>>,
     pub assets: BTreeMap<String, String>,
+    #[serde(default)]
+    pub binary_assets: BTreeMap<String, Vec<u8>>,
     pub entry_fn: String,
     pub entry_from_fn: Option<String>,
     pub entry_async: bool,

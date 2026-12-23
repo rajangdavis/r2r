@@ -521,13 +521,15 @@ pub fn validate_t7c(path: &str, ir: &AxumIr) -> Result<(), CompileError> {
         }
     }
 
-    for body in body_sources(ir) {
-        for channel in broadcast_refs(body) {
-            if !channel_names.contains(channel.as_str()) {
-                return Err(line_err(
-                    path, 1,
-                    format!("broadcast references undeclared channel :{channel}"),
-                ));
+    if !ir.has_cable() {
+        for body in body_sources(ir) {
+            for channel in broadcast_refs(body) {
+                if !channel_names.contains(channel.as_str()) {
+                    return Err(line_err(
+                        path, 1,
+                        format!("broadcast references undeclared channel :{channel}"),
+                    ));
+                }
             }
         }
     }

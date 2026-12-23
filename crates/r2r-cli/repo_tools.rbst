@@ -1,11 +1,11 @@
 # typed: true
 # Zero-Ruby repository hygiene and release packaging CLI compiled by r2r-clap.
 
-cli "r2r-repo", version: "0.1.1", about: "Zero-Ruby r2r repository hygiene and release packaging CLI" do
+cli "r2r-repo", version: "0.2.0", about: "Zero-Ruby r2r repository hygiene and release packaging CLI" do
   set :rust, :none
 
   args :RenderPackagesArgs do
-    option :version, :string, optional: true, help: "Release SemVer (e.g. 0.1.1 or v0.1.1; optional when --verify-cli-version is used alone)"
+    option :version, :string, optional: true, help: "Release SemVer (e.g. 0.2.0 or v0.2.0; optional when --verify-cli-version is used alone)"
     option :checksums, :string, optional: true, help: "Path to SHA256SUMS file"
     option :source_sha256, :string, optional: true, help: "64-hex SHA-256 of GitHub tag source tarball"
     option :out, :string, optional: true, help: "Output directory for rendered packages"
@@ -339,7 +339,7 @@ cli "r2r-repo", version: "0.1.1", about: "Zero-Ruby r2r repository hygiene and r
         "\turl = #{repo_url}",
         "\tarch = x86_64",
         "\tarch = aarch64",
-        "\tlicense = AGPL-3.0-only",
+        "\tlicense = LicenseRef-MITNCO-1.0",
         "\tdepends = glibc",
         "\tdepends = gcc-libs",
         "\toptdepends = rust: compile emitted crates with cargo (r2r build)",
@@ -369,7 +369,7 @@ cli "r2r-repo", version: "0.1.1", about: "Zero-Ruby r2r repository hygiene and r
         "\turl = #{repo_url}",
         "\tarch = x86_64",
         "\tarch = aarch64",
-        "\tlicense = AGPL-3.0-only",
+        "\tlicense = LicenseRef-MITNCO-1.0",
         "\tmakedepends = cargo",
         "\tdepends = glibc",
         "\tdepends = gcc-libs",
@@ -741,12 +741,12 @@ cli "r2r-repo", version: "0.1.1", about: "Zero-Ruby r2r repository hygiene and r
   end
 
   law :semver_validation do
-    valid_semver?("0.1.1") && valid_semver?("v0.1.0-rc.1") &&
+    valid_semver?("0.2.0") && valid_semver?("v0.1.0-rc.1") &&
       !valid_semver?("") && !valid_semver?("0.1") && !valid_semver?("0.1.0-")
   end
 
   law :aur_pkgver_replaces_dashes do
-    aur_pkgver("0.1.0-rc.1") == "0.1.0.rc.1" && aur_pkgver("0.1.1") == "0.1.1"
+    aur_pkgver("0.1.0-rc.1") == "0.1.0.rc.1" && aur_pkgver("0.2.0") == "0.2.0"
   end
 
   law :sha256_hex_validation do
@@ -755,7 +755,7 @@ cli "r2r-repo", version: "0.1.1", about: "Zero-Ruby r2r repository hygiene and r
   end
 
   law :template_placeholder_rejection do
-    find_unexpanded_placeholder("version = \"0.1.1\"\n").nil? &&
+    find_unexpanded_placeholder("version = \"0.2.0\"\n").nil? &&
       find_unexpanded_placeholder("sha256 = \"{{SHA256_MISSING}}\"") == "{{SHA256_MISSING}}"
   end
 end

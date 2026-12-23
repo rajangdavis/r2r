@@ -32,39 +32,39 @@ pub fn emit_image_variant_rs() -> String {
 const IMAGE_VARIANT_TPL: &str = r##"//! Rails-compatible ActiveStorage `image_variant` runtime via `libvips.so.42`.
 #![allow(dead_code)]
 
-type TraxVipsImage = *mut std::ffi::c_void;
+type SokuryuVipsImage = *mut std::ffi::c_void;
 
-struct TraxVips {
+struct SokuryuVips {
     _library: libloading::Library,
-    new_from_file: unsafe extern "C" fn(*const std::ffi::c_char, ...) -> TraxVipsImage,
-    autorot: unsafe extern "C" fn(TraxVipsImage, *mut TraxVipsImage, ...) -> std::ffi::c_int,
-    thumbnail_image: unsafe extern "C" fn(TraxVipsImage, *mut TraxVipsImage, std::ffi::c_int, ...) -> std::ffi::c_int,
-    matrix: unsafe extern "C" fn(std::ffi::c_int, std::ffi::c_int, *const f64, std::ffi::c_int) -> TraxVipsImage,
-    set_double: unsafe extern "C" fn(TraxVipsImage, *const std::ffi::c_char, f64),
-    conv: unsafe extern "C" fn(TraxVipsImage, *mut TraxVipsImage, TraxVipsImage, ...) -> std::ffi::c_int,
-    write_to_file: unsafe extern "C" fn(TraxVipsImage, *const std::ffi::c_char, ...) -> std::ffi::c_int,
-    width: unsafe extern "C" fn(TraxVipsImage) -> std::ffi::c_int,
-    height: unsafe extern "C" fn(TraxVipsImage) -> std::ffi::c_int,
+    new_from_file: unsafe extern "C" fn(*const std::ffi::c_char, ...) -> SokuryuVipsImage,
+    autorot: unsafe extern "C" fn(SokuryuVipsImage, *mut SokuryuVipsImage, ...) -> std::ffi::c_int,
+    thumbnail_image: unsafe extern "C" fn(SokuryuVipsImage, *mut SokuryuVipsImage, std::ffi::c_int, ...) -> std::ffi::c_int,
+    matrix: unsafe extern "C" fn(std::ffi::c_int, std::ffi::c_int, *const f64, std::ffi::c_int) -> SokuryuVipsImage,
+    set_double: unsafe extern "C" fn(SokuryuVipsImage, *const std::ffi::c_char, f64),
+    conv: unsafe extern "C" fn(SokuryuVipsImage, *mut SokuryuVipsImage, SokuryuVipsImage, ...) -> std::ffi::c_int,
+    write_to_file: unsafe extern "C" fn(SokuryuVipsImage, *const std::ffi::c_char, ...) -> std::ffi::c_int,
+    width: unsafe extern "C" fn(SokuryuVipsImage) -> std::ffi::c_int,
+    height: unsafe extern "C" fn(SokuryuVipsImage) -> std::ffi::c_int,
     unref: unsafe extern "C" fn(*mut std::ffi::c_void),
     error_clear: unsafe extern "C" fn(),
 }
 
 // SAFETY: libvips is thread-safe once `vips_init` has run; the table holds immutable C function pointers.
 #[allow(unsafe_code)]
-unsafe impl Send for TraxVips {}
+unsafe impl Send for SokuryuVips {}
 // SAFETY: libvips is thread-safe once `vips_init` has run; the table holds immutable C function pointers.
 #[allow(unsafe_code)]
-unsafe impl Sync for TraxVips {}
+unsafe impl Sync for SokuryuVips {}
 
 #[allow(unsafe_code)]
-fn trax_vips() -> Option<&'static TraxVips> {
-    static VIPS: std::sync::OnceLock<Option<TraxVips>> = std::sync::OnceLock::new();
+fn sokuryu_vips() -> Option<&'static SokuryuVips> {
+    static VIPS: std::sync::OnceLock<Option<SokuryuVips>> = std::sync::OnceLock::new();
     VIPS.get_or_init(|| {
         // SAFETY: symbols match libvips and GObject C ABI (`vips/image.h`, `vips/resample.h`, `vips/convolution.h`, `vips/conversion.h`); `vips_init` runs once before any image call.
         unsafe {
             let library = libloading::Library::new("libvips.so.42").ok()?;
             let init: unsafe extern "C" fn(*const std::ffi::c_char) -> std::ffi::c_int = *library.get(b"vips_init\0").ok()?;
-            let vips = TraxVips {
+            let vips = SokuryuVips {
                 new_from_file: *library.get(b"vips_image_new_from_file\0").ok()?,
                 autorot: *library.get(b"vips_autorot\0").ok()?,
                 thumbnail_image: *library.get(b"vips_thumbnail_image\0").ok()?,
@@ -78,7 +78,7 @@ fn trax_vips() -> Option<&'static TraxVips> {
                 error_clear: *library.get(b"vips_error_clear\0").ok()?,
                 _library: library,
             };
-            if init(c"trax".as_ptr()) != 0 {
+            if init(c"sokuryu".as_ptr()) != 0 {
                 return None;
             }
             Some(vips)
@@ -88,7 +88,7 @@ fn trax_vips() -> Option<&'static TraxVips> {
 }
 
 #[allow(unsafe_code)]
-fn trax_vips_resize_to_limit(vips: &TraxVips, source: &str, destination: &str, width: i32, height: i32) -> Option<(i64, i64)> {
+fn sokuryu_vips_resize_to_limit(vips: &SokuryuVips, source: &str, destination: &str, width: i32, height: i32) -> Option<(i64, i64)> {
     let source = std::ffi::CString::new(source).ok()?;
     let destination = std::ffi::CString::new(destination).ok()?;
     let end: *const std::ffi::c_char = std::ptr::null();
@@ -99,14 +99,14 @@ fn trax_vips_resize_to_limit(vips: &TraxVips, source: &str, destination: &str, w
             (vips.error_clear)();
             return None;
         }
-        let mut rotated: TraxVipsImage = std::ptr::null_mut();
+        let mut rotated: SokuryuVipsImage = std::ptr::null_mut();
         let failed = (vips.autorot)(input, &mut rotated, end) != 0;
         (vips.unref)(input);
         if failed {
             (vips.error_clear)();
             return None;
         }
-        let mut thumbnail: TraxVipsImage = std::ptr::null_mut();
+        let mut thumbnail: SokuryuVipsImage = std::ptr::null_mut();
         let failed = (vips.thumbnail_image)(
             rotated,
             &mut thumbnail,
@@ -128,7 +128,7 @@ fn trax_vips_resize_to_limit(vips: &TraxVips, source: &str, destination: &str, w
         let mask = (vips.matrix)(3, 3, mask_values.as_ptr(), 9);
         (vips.set_double)(mask, c"scale".as_ptr(), 24.0);
         (vips.set_double)(mask, c"offset".as_ptr(), 0.0);
-        let mut sharpened: TraxVipsImage = std::ptr::null_mut();
+        let mut sharpened: SokuryuVipsImage = std::ptr::null_mut();
         let failed = (vips.conv)(thumbnail, &mut sharpened, mask, c"precision".as_ptr(), 0 as std::ffi::c_int, end) != 0;
         (vips.unref)(thumbnail);
         (vips.unref)(mask);
@@ -148,7 +148,7 @@ fn trax_vips_resize_to_limit(vips: &TraxVips, source: &str, destination: &str, w
 }
 
 /// Render an ActiveStorage variant resized to `[width, height]` with integer sharpening, returning `None` if libvips or format fails.
-pub async fn image_variant(path: &str, filename: &str, width: i64, height: i64) -> Option<crate::active_storage::TraxUpload> {
+pub async fn image_variant(path: &str, filename: &str, width: i64, height: i64) -> Option<crate::active_storage::SokuryuUpload> {
     let format = filename.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase())?;
     let content_type = match format.as_str() {
         "png" => "image/png",
@@ -160,16 +160,16 @@ pub async fn image_variant(path: &str, filename: &str, width: i64, height: i64) 
     let (source, filename) = (path.to_string(), filename.to_string());
     let (width, height) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
     tokio::task::spawn_blocking(move || {
-        let vips = trax_vips()?;
+        let vips = sokuryu_vips()?;
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let temporary = std::env::temp_dir().join(format!("trax_variant_{}_{serial}.{format}", std::process::id()));
+        let temporary = std::env::temp_dir().join(format!("sokuryu_variant_{}_{serial}.{format}", std::process::id()));
         let temporary_path = temporary.to_str()?.to_string();
-        let dimensions = trax_vips_resize_to_limit(vips, &source, &temporary_path, width, height);
+        let dimensions = sokuryu_vips_resize_to_limit(vips, &source, &temporary_path, width, height);
         let bytes = std::fs::read(&temporary).ok();
         let _ = std::fs::remove_file(&temporary);
         let ((variant_width, variant_height), bytes) = (dimensions?, bytes?);
-        Some(crate::active_storage::TraxUpload {
+        Some(crate::active_storage::SokuryuUpload {
             filename,
             content_type: content_type.to_string(),
             size: bytes.len() as i64,
@@ -201,7 +201,7 @@ mod tests {
         let files = crate::emit::files(&ir);
         let emitted = files.get("src/image_variant.rs").expect("image_variant.rs emitted");
         assert!(emitted.contains("pub async fn image_variant("));
-        assert!(emitted.contains("TraxVips"));
+        assert!(emitted.contains("SokuryuVips"));
         assert!(files.contains_key("src/active_storage.rs"));
         assert!(files["src/main.rs"].contains("mod image_variant;"));
     }

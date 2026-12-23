@@ -38,7 +38,7 @@ fn rust_str_lit(s: &str) -> String {
 /// dependency and zero `unsafe` code.
 pub fn emit_otel_rs(opts: &OtelEmitOpts) -> String {
     let svc = if opts.service_name.trim().is_empty() {
-        "trax-app"
+        "sokuryu-app"
     } else {
         opts.service_name.as_str()
     };
@@ -61,7 +61,7 @@ pub fn emit_trace_module_compat(
     }
     let svc = service_name
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("trax-app");
+        .unwrap_or("sokuryu-app");
     let mut out = String::with_capacity(6144);
     if !has_trace {
         emit_hex_and_rng(&mut out, true);

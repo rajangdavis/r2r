@@ -242,7 +242,7 @@ impl<'a> ExprLowerer<'a> {
         let name = String::from_utf8_lossy(cr.name().as_slice()).into_owned();
         if name == "None" { return Ok((IrExpr::OptionLit(None), expected.cloned())); }
         let c = self.ir.consts.iter().find(|c| c.name == name).ok_or_else(|| self.err(&cr.location(), format!("unknown constant `{name}`")))?;
-        let direct = matches!((&c.ty, &c.value), (ZeroType::Bool, ZeroValue::Bool(_)) | (_, ZeroValue::Int(_)) | (ZeroType::F32 | ZeroType::F64, ZeroValue::FloatBits(_)) | (ZeroType::Bytes(_), ZeroValue::ZeroBytes(_) | ZeroValue::Array(_)));
+        let direct = matches!((&c.ty, &c.value), (ZeroType::Bool, ZeroValue::Bool(_)) | (_, ZeroValue::Int(_)) | (ZeroType::F32 | ZeroType::F64, ZeroValue::FloatBits(_)) | (ZeroType::Bytes(_) | ZeroType::SecretBytes(_), ZeroValue::ZeroBytes(_) | ZeroValue::Array(_)));
         Ok((if direct { IrExpr::Var(name) } else { zero_value_to_ir_expr(&c.value, &c.ty, &self.ir.bitflags) }, Some(zero_type_to_ir(&c.ty))))
     }
 
@@ -322,6 +322,10 @@ impl<'a> ExprLowerer<'a> {
             if cname == "Crypto" {
                 return self.lower_crypto_call(call, &name, &args);
             }
+            if cname == "SecretBytes" && name == "new" && args.len() == 1 {
+                let u8_arr = IrType::FixedArray(Box::new(IrType::U8), 0);
+                return self.lower_expr(&args[0], expected.or(Some(&u8_arr)));
+            }
             if name == "from_bits" && args.len() == 1 && self.ir.bitflags.iter().any(|b| b.name == cname) {
                 let (bits, _) = self.lower_expr(&args[0], Some(&IrType::U64))?;
                 return Ok((bitflags_lit(&cname, bits), Some(IrType::Named(cname))));
@@ -394,7 +398,7 @@ impl<'a> ExprLowerer<'a> {
             "+@" => (recv.clone(), recv_ty.clone()),
             "wrapping_neg" => (un_expr(UnaryOp::Neg(ArithMode::Wrapping), recv.clone()), recv_ty.clone()),
             "len" => (mcall_expr(recv.clone(), "len", Vec::new()), Some(IrType::Usize)),
-            "is_empty" | "is_some" | "is_none" | "is_finite" | "is_nan" => (mcall_expr(recv.clone(), name, Vec::new()), Some(IrType::Bool)),
+            "is_empty" | "empty?" | "is_some" | "is_none" | "is_finite" | "is_nan" => (mcall_expr(recv.clone(), name, Vec::new()), Some(IrType::Bool)),
             "count_ones" | "leading_zeros" | "trailing_zeros" => (mcall_expr(recv.clone(), name, Vec::new()), Some(IrType::U32)),
             "abs" => (mcall_expr(recv.clone(), "abs", Vec::new()), recv_ty.clone()),
             "sin" | "cos" | "sqrt" | "tan" | "floor" | "ceil" | "round" | "trunc" | "ln" | "exp" => {

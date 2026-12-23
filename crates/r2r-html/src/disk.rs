@@ -1,4 +1,4 @@
-use crate::ir::{HtmlIr, LayoutChoice, LayoutSpec, LocalSpec, PartialSpec, ViewSpec};
+use crate::ir::{HtmlIr, LayoutChoice, LayoutSpec, LocalSpec, PartialSpec, TemplateNode, ViewSpec};
 use crate::template::{collect_referenced_vars, parse_template};
 use r2r_core::diagnostic::{CompileError, Diagnostic, Span};
 use r2r_core::types::Type;
@@ -129,7 +129,7 @@ pub fn load_views_from_dir(views_dir: &Path, ir: &mut HtmlIr) -> Result<(), Comp
         let nodes = parse_template(&display_path, &rel_no_ext, &src)?;
         let referenced_vars = collect_referenced_vars(&nodes);
 
-        if rel_no_ext.starts_with("layouts/") {
+        if rel_no_ext.starts_with("layouts/") || (!rel_no_ext.contains('/') && nodes_have_yield(&nodes)) {
             if ir.find_layout(&rel_no_ext).is_some() {
                 continue;
             }
@@ -187,5 +187,45 @@ pub fn load_views_from_dir(views_dir: &Path, ir: &mut HtmlIr) -> Result<(), Comp
             });
         }
     }
+    let mut needed_partials = BTreeSet::new();
+    for l in &ir.layouts { collect_partial_calls(&l.nodes, &mut needed_partials); }
+    for p in &ir.partials { collect_partial_calls(&p.nodes, &mut needed_partials); }
+    for v in &ir.views { collect_partial_calls(&v.nodes, &mut needed_partials); }
+    let extra: Vec<PartialSpec> = ir.views.iter()
+        .filter(|v| needed_partials.contains(&v.name) && ir.find_partial(&v.name).is_none())
+        .map(|v| PartialSpec { name: v.name.clone(), locals: v.locals.clone(), template: v.template.clone(), nodes: v.nodes.clone(), line: v.line })
+        .collect();
+    ir.partials.extend(extra);
     Ok(())
+}
+
+fn nodes_have_yield(nodes: &[TemplateNode]) -> bool {
+    nodes.iter().any(|n| match n {
+        TemplateNode::Yield { .. } | TemplateNode::YieldSlot { .. } => true,
+        TemplateNode::If { then_branch, else_branch, .. }
+        | TemplateNode::IfEq { then_branch, else_branch, .. }
+        | TemplateNode::IfSound { then_branch, else_branch, .. }
+        | TemplateNode::IfAllEmoji { then_branch, else_branch, .. } => {
+            nodes_have_yield(then_branch) || nodes_have_yield(else_branch)
+        }
+        TemplateNode::For { body, .. } | TemplateNode::ContentFor { body, .. } => nodes_have_yield(body),
+        _ => false,
+    })
+}
+
+fn collect_partial_calls(nodes: &[TemplateNode], out: &mut BTreeSet<String>) {
+    for n in nodes {
+        match n {
+            TemplateNode::PartialCall { name, .. } => { out.insert(name.clone()); }
+            TemplateNode::If { then_branch, else_branch, .. }
+            | TemplateNode::IfEq { then_branch, else_branch, .. }
+            | TemplateNode::IfSound { then_branch, else_branch, .. }
+            | TemplateNode::IfAllEmoji { then_branch, else_branch, .. } => {
+                collect_partial_calls(then_branch, out);
+                collect_partial_calls(else_branch, out);
+            }
+            TemplateNode::For { body, .. } | TemplateNode::ContentFor { body, .. } => collect_partial_calls(body, out),
+            _ => {}
+        }
+    }
 }

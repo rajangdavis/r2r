@@ -487,7 +487,7 @@ pub fn validate_sanitizers(path: &str, ir: &mut AxumIr) -> Result<(), CompileErr
     }
     for spec in &ir.sanitizers {
         for (mime, partial_name) in &spec.attachments {
-            if ir.html.find_partial(partial_name).is_none() {
+            if ir.html.find_partial(partial_name).is_none() && ir.html.find_view(partial_name).is_none() {
                 return Err(CompileError::from_diagnostic(Diagnostic::at(
                     path,
                     Span { line: spec.line, col: 1, end_line: spec.line, end_col: 1 },
@@ -500,7 +500,7 @@ pub fn validate_sanitizers(path: &str, ir: &mut AxumIr) -> Result<(), CompileErr
             }
         }
         for (kind, partial_name) in &spec.sound_partials {
-            if ir.html.find_partial(partial_name).is_none() {
+            if ir.html.find_partial(partial_name).is_none() && ir.html.find_view(partial_name).is_none() {
                 return Err(CompileError::from_diagnostic(Diagnostic::at(
                     path,
                     Span { line: spec.line, col: 1, end_line: spec.line, end_col: 1 },

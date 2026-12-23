@@ -75,52 +75,72 @@ pub fn build_reflection(ir: &ZeroCoreIr) -> ReflectionTable {
         });
     }
 
+    let reflected_effs = crate::secret_check::compute_reflected_effects(ir);
+
     let entrypoints = ir
         .steps
         .iter()
-        .map(|s| ReflectEntrypoint {
-            name: format!("{}::{}", s.state, s.name),
-            kind: "step".to_string(),
-            line: s.span.line,
-            input_type: Some(s.state.clone()),
-            return_type: s
-                .returns
-                .as_ref()
-                .map(|t| t.rust_type())
-                .unwrap_or_else(|| "()".to_string()),
-            effects: vec![Effect::Pure],
-            declared_effects: Some(vec![Effect::Pure]),
-            fallible: false,
-            uses_async: false,
+        .enumerate()
+        .map(|(idx, s)| {
+            let effects = reflected_effs.steps[idx].clone();
+            let declared_effects = if effects == vec![Effect::Pure] {
+                Some(vec![Effect::Pure])
+            } else {
+                None
+            };
+            ReflectEntrypoint {
+                name: format!("{}::{}", s.state, s.name),
+                kind: "step".to_string(),
+                line: s.span.line,
+                input_type: Some(s.state.clone()),
+                return_type: s
+                    .returns
+                    .as_ref()
+                    .map(|t| t.rust_type())
+                    .unwrap_or_else(|| "()".to_string()),
+                effects,
+                declared_effects,
+                fallible: false,
+                uses_async: false,
+            }
         })
         .collect();
 
     let helpers = ir
         .fns
         .iter()
-        .map(|f| ReflectHelper {
-            name: f.name.clone(),
-            line: f.span.line,
-            params: f
-                .params
-                .iter()
-                .map(|p| format!("{}: {}", p.name, p.ty.rust_type()))
-                .collect(),
-            return_type: f
-                .returns
-                .as_ref()
-                .map(|t| t.rust_type())
-                .unwrap_or_else(|| "()".to_string()),
-            fallible: false,
-            used_in_runtime: true,
-            used_in_laws: !ir.laws.is_empty(),
-            effects: vec![Effect::Pure],
-            declared_effects: Some(vec![Effect::Pure]),
+        .enumerate()
+        .map(|(idx, f)| {
+            let effects = reflected_effs.fns[idx].clone();
+            let declared_effects = if effects == vec![Effect::Pure] {
+                Some(vec![Effect::Pure])
+            } else {
+                None
+            };
+            ReflectHelper {
+                name: f.name.clone(),
+                line: f.span.line,
+                params: f
+                    .params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.ty.rust_type()))
+                    .collect(),
+                return_type: f
+                    .returns
+                    .as_ref()
+                    .map(|t| t.rust_type())
+                    .unwrap_or_else(|| "()".to_string()),
+                fallible: false,
+                used_in_runtime: true,
+                used_in_laws: !ir.laws.is_empty(),
+                effects,
+                declared_effects,
+            }
         })
         .collect();
 
     let mut laws = Vec::with_capacity(ir.laws.len());
-    for law in &ir.laws {
+    for (law_idx, law) in ir.laws.iter().enumerate() {
         let forall = if law.forall.is_empty() {
             None
         } else {
@@ -154,7 +174,7 @@ pub fn build_reflection(ir: &ZeroCoreIr) -> ReflectionTable {
             forall,
             cases: law.cases,
             is_property: !law.forall.is_empty(),
-            target_effects: vec![Effect::Pure],
+            target_effects: reflected_effs.laws[law_idx].clone(),
         });
     }
 

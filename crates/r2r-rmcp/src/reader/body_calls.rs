@@ -10,6 +10,7 @@ use crate::reader::body_lower::{
     UNRESOLVED_BINDING_TY,
 };
 use crate::reader::decl::bad_suggest;
+use crate::reader::secret_check::contains_secret_type;
 use r2r_core::diagnostic::CompileError;
 use r2r_core::reflect::Effect;
 use r2r_core::types::{helper_rust_ident, ScalarType, Type};
@@ -56,7 +57,7 @@ impl<'a> McpBodyLowerer<'a> {
             match name.as_str() {
                 "-@" => return Ok(LExpr::new(format!("(-{})", recv.wrap()), recv.ty, true)),
                 "+@" => return Ok(recv),
-                "!" => return Ok(LExpr::new(format!("(!{})", recv.wrap()), Type::bool(), true)),
+                "!" => { self.reject_secret_cond(&loc, &recv.ty, "!")?; return Ok(LExpr::new(format!("(!{})", recv.wrap()), Type::bool(), true)); }
                 _ => {}
             }
         }
@@ -68,6 +69,7 @@ impl<'a> McpBodyLowerer<'a> {
             )
         {
             let rhs = self.lower_expr(&raw_args[0], env, Some(&recv.ty))?;
+            self.check_secret_binary_op(&loc, &name, &recv.ty, &rhs.ty)?;
             return Ok(self.lower_binary_op(&name, recv, rhs));
         }
         self.lower_method_call(call, &name, recv, &raw_args, env, &loc)
@@ -93,7 +95,9 @@ impl<'a> McpBodyLowerer<'a> {
                 self.fallible = true;
                 self.effects.push(Effect::Fallible);
                 let msg = if let Some(first) = raw_args.first() {
-                    self.lower_expr(first, env, Some(&Type::string()))?.as_owned_string()
+                    let e = self.lower_expr(first, env, Some(&Type::string()))?;
+                    self.reject_secret_expr(&first.location(), &e.ty, "raise")?;
+                    e.as_owned_string()
                 } else {
                     "\"error\".to_string()".to_string()
                 };
@@ -107,6 +111,8 @@ impl<'a> McpBodyLowerer<'a> {
             "elicit" => self.lower_elicit_call(&raw_args, env),
             "json" => self.lower_json_call(call, &raw_args, env),
             "progress" => self.lower_progress(call, env),
+            "notify" | "log" => self.lower_mcp_log_or_notify(name, &raw_args, env),
+            "write_file" => self.lower_mcp_write_file(call, &raw_args, env),
             "cancelled?" => {
                 self.uses_context = true;
                 Ok(LExpr::new("__ctx.ct.is_cancelled()".to_string(), Type::bool(), true))
@@ -124,35 +130,32 @@ impl<'a> McpBodyLowerer<'a> {
             }
             "result" => self.lower_result_ctor(&raw_args, env),
             "text" | "text_content" | "image" | "blob" | "embedded_text" => {
-                let first = raw_args
-                    .first()
-                    .map(|n| self.lower_expr(n, env, Some(&Type::string())))
-                    .transpose()?
-                    .map(|e| e.as_owned_string())
-                    .unwrap_or_else(|| "String::new()".to_string());
+                let first = if let Some(n) = raw_args.first() {
+                    let e = self.lower_expr(n, env, Some(&Type::string()))?;
+                    self.reject_secret_expr(&n.location(), &e.ty, name)?;
+                    e.as_owned_string()
+                } else { "String::new()".to_string() };
                 Ok(LExpr::new(first, Type::string(), true))
             }
             "http_get" | "http_post" | "fetch" => {
                 self.uses_async = true;
                 self.fallible = true;
                 self.effects.push(Effect::Net);
-                let arg = raw_args
-                    .first()
-                    .map(|n| self.lower_expr(n, env, Some(&Type::string())))
-                    .transpose()?
-                    .map(|e| e.as_str_ref())
-                    .unwrap_or_else(|| "\"\"".to_string());
+                let arg = if let Some(n) = raw_args.first() {
+                    let e = self.lower_expr(n, env, Some(&Type::string()))?;
+                    self.reject_secret_expr(&n.location(), &e.ty, name)?;
+                    e.as_str_ref()
+                } else { "\"\"".to_string() };
                 Ok(LExpr::new(format!("mcp_http_fetch({arg}).await?"), Type::string(), true))
             }
             "read_file" => {
                 self.fallible = true;
                 self.effects.push(Effect::Io);
-                let arg = raw_args
-                    .first()
-                    .map(|n| self.lower_expr(n, env, Some(&Type::string())))
-                    .transpose()?
-                    .map(|e| e.as_str_ref())
-                    .unwrap_or_else(|| "\"\"".to_string());
+                let arg = if let Some(n) = raw_args.first() {
+                    let e = self.lower_expr(n, env, Some(&Type::string()))?;
+                    self.reject_secret_expr(&n.location(), &e.ty, name)?;
+                    e.as_str_ref()
+                } else { "\"\"".to_string() };
                 Ok(LExpr::new(
                     format!("std::fs::read_to_string({arg}).map_err(|e| e.to_string())?"),
                     Type::string(),
@@ -171,6 +174,7 @@ impl<'a> McpBodyLowerer<'a> {
                     let mut parts = Vec::with_capacity(sig.args.len());
                     for (arg_node, expected_ty) in raw_args.iter().zip(sig.args.iter()) {
                         let e = self.lower_expr(arg_node, env, Some(expected_ty))?;
+                        if !contains_secret_type(expected_ty) { self.reject_secret_expr(&arg_node.location(), &e.ty, name)?; }
                         parts.push(pass_arg(&e, expected_ty));
                     }
                     self.used_helpers.insert(name.to_string());
@@ -187,6 +191,9 @@ impl<'a> McpBodyLowerer<'a> {
                 }
                 if self.ctx.extern_specs.contains_key(name) {
                     return self.lower_direct_extern_call(&loc, name, &raw_args, env);
+                }
+                if matches!(name, "puts" | "print" | "p") {
+                    self.check_mcp_bare_puts(name, &raw_args, env)?;
                 }
                 let mut candidates: Vec<&str> = env.keys().map(String::as_str).collect();
                 candidates.extend(self.ctx.helpers.keys().map(String::as_str));
@@ -285,6 +292,9 @@ impl<'a> McpBodyLowerer<'a> {
         if cname == "Time" {
             return self.lower_mcp_time_const_call(call, method, &raw_args, env);
         }
+        if matches!(cname, "SecretString" | "SecretBytes") {
+            return self.lower_mcp_secret_ctor(call, cname, method, &raw_args, env);
+        }
         if cname == "Crypto" {
             return self.lower_mcp_crypto_const_call(call, method, &raw_args, env);
         }
@@ -308,6 +318,14 @@ impl<'a> McpBodyLowerer<'a> {
         }
         if matches!(op, "==" | "!=") && l.ty == Type::string() && r.ty == Type::string() {
             return LExpr::new(format!("({} {op} {})", l.as_str_ref(), r.as_str_ref()), Type::bool(), true);
+        }
+        if matches!(op, "==" | "!=") && matches!(l.ty, Type::Opt(_)) && r.ty == Type::Nil {
+            let m = if op == "==" { "is_none" } else { "is_some" };
+            return LExpr::new(format!("{}.{m}()", l.wrap()), Type::bool(), true);
+        }
+        if matches!(op, "==" | "!=") && l.ty == Type::Nil && matches!(r.ty, Type::Opt(_)) {
+            let m = if op == "==" { "is_none" } else { "is_some" };
+            return LExpr::new(format!("{}.{m}()", r.wrap()), Type::bool(), true);
         }
         let ty = if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") {
             Type::bool()
@@ -465,6 +483,7 @@ impl<'a> McpBodyLowerer<'a> {
             },
             Type::List(elem) => match name {
                 "join" => {
+                    self.reject_secret_expr(loc, &recv.ty, "join")?;
                     let sep = if let Some(arg) = args.first() {
                         self.lower_expr(arg, env, Some(&Type::string()))?.as_str_ref()
                     } else {
@@ -534,6 +553,7 @@ impl<'a> McpBodyLowerer<'a> {
             Type::Opt(inner) => match name {
                 "nil?" => Ok(LExpr::new(format!("{r}.is_none()"), Type::bool(), true)),
                 "present?" => Ok(LExpr::new(format!("{r}.is_some()"), Type::bool(), true)),
+                "to_s" | "inspect" if contains_secret_type(inner) => Err(self.secret_leak_err(loc, format!("cannot convert secret value with `.{name}`"))),
                 "to_s" => Ok(LExpr::new(format!("{r}.as_ref().map(|__v| __v.to_string()).unwrap_or_default()"), Type::string(), true)),
                 "unwrap_or" => {
                     let arg0 = args.first().ok_or_else(|| self.bad(loc, "E-BODY", "`unwrap_or` expects 1 argument"))?;
@@ -542,6 +562,7 @@ impl<'a> McpBodyLowerer<'a> {
                 }
                 _ => Err(self.bad(loc, "E-BODY", format!("unsupported optional method `{name}`"))),
             },
+            Type::Secret(_) => self.lower_mcp_secret_method(call, name, recv, args),
             _ => Err(self.bad(loc, "E-BODY", format!("unsupported method `{name}` on type `{}`", recv.ty.rust_type()))),
         }
     }
@@ -596,11 +617,13 @@ impl<'a> McpBodyLowerer<'a> {
 
 pub(super) fn pass_arg(expr: &LExpr, expected_ty: &Type) -> String {
     match expected_ty {
+        Type::Scalar(ScalarType::String) if expr.ty.is_secret() => format!("{}.as_str()", expr.wrap()),
         Type::Scalar(ScalarType::String) => expr.as_str_ref(),
         Type::List(_) => format!("&*{}", expr.wrap()),
-        Type::Struct(_) | Type::Opaque(_) | Type::Map(_) => format!("&{}", expr.wrap()),
+        Type::Struct(_) | Type::Opaque(_) | Type::Map(_) | Type::Secret(_) => format!("&{}", expr.wrap()),
         Type::Opt(inner) => match inner.as_ref() {
             Type::Scalar(ScalarType::String) | Type::List(_) => format!("{}.as_deref()", expr.wrap()),
+            Type::Secret(_) => format!("{}.as_ref()", expr.wrap()),
             _ => expr.code.clone(),
         },
         _ => expr.code.clone(),

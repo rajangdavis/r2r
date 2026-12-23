@@ -2,11 +2,17 @@
 name = "r2r-html"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
+autotests = false
 
 [dependencies]
 r2r-core = { path = "../r2r-core" }
+r2r-i18n = { path = "../r2r-i18n" }
 r2r-ir = { path = "../r2r-ir" }
 ruby-prism.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

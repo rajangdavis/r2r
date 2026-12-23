@@ -2,7 +2,7 @@
 
 use r2r_axum::{compile, emit_files};
 use std::path::PathBuf;
-mod common;
+use crate::common;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn make_temp_dir(prefix: &str) -> PathBuf {

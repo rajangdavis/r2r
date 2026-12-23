@@ -26,7 +26,7 @@ pub fn emit_webhooks_rs(ir: &AxumIr) -> String {
             );
             let _ = writeln!(
                 out,
-                "            let secret = std::env::var(\"{}\").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).ok_or_else(|| \"env var {} is not set or empty\".to_string())?;",
+                "            let secret = zeroize::Zeroizing::new(std::env::var(\"{}\").ok().map(|v| {{ let v = zeroize::Zeroizing::new(v); v.trim().to_string() }}).filter(|v| !v.is_empty()).ok_or_else(|| \"env var {} is not set or empty\".to_string())?);",
                 escape_rust_str(&spec.secret_env),
                 escape_rust_str(&spec.secret_env)
             );
@@ -61,12 +61,17 @@ pub fn compute_signature_hex(secret: &str, timestamp: u64, raw_body: &[u8]) -> S
     to_hex(ring::hmac::sign(&key, &signed).as_ref())
 }
 
+fn hex_nib_char(nib: u8) -> char {
+    let lo = nib & 0x0f;
+    let alpha = (9u8.wrapping_sub(lo)) >> 7;
+    (b'0' + lo + alpha * 39) as char
+}
+
 fn to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
+        out.push(hex_nib_char(byte >> 4));
+        out.push(hex_nib_char(byte));
     }
     out
 }
@@ -89,12 +94,18 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
+    let lt = |x: u8, bound: u8| -> u8 { ((u16::from(x).wrapping_sub(u16::from(bound))) >> 15) as u8 };
+    let m_dec = (lt(byte, b'9' + 1) & (1 ^ lt(byte, b'0'))).wrapping_neg();
+    let m_low = (lt(byte, b'f' + 1) & (1 ^ lt(byte, b'a'))).wrapping_neg();
+    let m_upp = (lt(byte, b'F' + 1) & (1 ^ lt(byte, b'A'))).wrapping_neg();
+    if (m_dec | m_low | m_upp) == 0 {
+        return None;
     }
+    Some(
+        (m_dec & byte.wrapping_sub(b'0'))
+            | (m_low & byte.wrapping_sub(b'a').wrapping_add(10))
+            | (m_upp & byte.wrapping_sub(b'A').wrapping_add(10)),
+    )
 }
 
 /// Verify a signed inbound webhook, returning the signed timestamp on success.
@@ -180,11 +191,16 @@ pub fn verify_inbound_request(
     raw_body: &[u8],
     guard: &ReplayGuard,
 ) -> Result<u64, (StatusCode, &'static str)> {
-    let secret = std::env::var(secret_env)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .ok_or((StatusCode::UNAUTHORIZED, "webhook secret not configured"))?;
+    let secret = zeroize::Zeroizing::new(
+        std::env::var(secret_env)
+            .ok()
+            .map(|value| {
+                let value = zeroize::Zeroizing::new(value);
+                value.trim().to_string()
+            })
+            .filter(|value| !value.is_empty())
+            .ok_or((StatusCode::UNAUTHORIZED, "webhook secret not configured"))?,
+    );
     let read_header = |name: &str| -> Result<String, (StatusCode, &'static str)> {
         headers
             .get(name)
@@ -266,7 +282,7 @@ pub async fn deliver_webhook(
     crate::http_client::post_bytes(request).await
 }
 
-/// Deliver using the default X-Trax-* headers (10s timeout, HTTPS only).
+/// Deliver using the default X-Sokuryu-* headers (10s timeout, HTTPS only).
 pub async fn deliver_webhook_default(
     url: &str,
     secret: &str,
@@ -279,9 +295,9 @@ pub async fn deliver_webhook_default(
         secret,
         event,
         payload,
-        "X-Trax-Signature",
-        "X-Trax-Timestamp",
-        "X-Trax-Event",
+        "X-Sokuryu-Signature",
+        "X-Sokuryu-Timestamp",
+        "X-Sokuryu-Event",
         10,
         false,
         traceparent.as_deref(),

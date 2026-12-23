@@ -1,19 +1,21 @@
 # typed: true
 # Self-hosted r2r CLI specification compiled by r2r-clap.
 
-cli "r2r", version: "0.1.1", about: "Ruby* (.rbst) to Rust compiler toolchain" do
-  rust_item "mod doctor_provenance;\nmod lsp;\nmod regressions;\nmod runner;\nmod runtime;\nmod sim_cmd;\nmod superpowers;\nmod templates;\nmod tier0;\nmod tier0_web;\nuse runner::*;\nuse runtime::*;\nuse sim_cmd::*;\nuse superpowers::*;\nuse tier0::*;\nuse tier0_web::*;"
+cli "r2r", version: "0.2.0", about: "Ruby* (.rbst) to Rust compiler toolchain" do
+  rust_item "mod ct_verify_cmd;\nmod doctor_provenance;\nmod inspect_expand;\nmod lock_cmd;\nmod lsp;\nmod proof_cache;\nmod regressions;\nmod report;\nmod runner;\nmod runtime;\nmod sim_cmd;\nmod superpowers;\nmod templates;\nmod tier0;\nmod tier0_web;\nuse ct_verify_cmd::*;\nuse inspect_expand::*;\nuse lock_cmd::*;\nuse report::*;\nuse runner::*;\nuse runtime::*;\nuse sim_cmd::*;\nuse superpowers::*;\nuse tier0::*;\nuse tier0_web::*;"
 
   rust_fn :run_check, args: %i[string string bool bool bool bool], returns: :string, fallible: true
-  rust_fn :run_inspect, args: %i[string string bool bool bool], returns: :string, fallible: true
+  rust_fn :run_inspect, args: %i[string string bool bool bool string], returns: :string, fallible: true
+  rust_fn :run_expand, args: %i[string string string], returns: :string, fallible: true
+  rust_fn :run_fmt, args: %i[string bool bool], returns: :string, fallible: true
   rust_fn :run_build, args: %i[string string bool bool bool bool bool bool bool], returns: :string, fallible: true
   rust_fn :run_run, args: %i[string string bool bool bool bool string_list], returns: :string, fallible: true
-  rust_fn :run_verify, args: %i[string bool bool bool bool bool string bool string string string], returns: :string, fallible: true
-  rust_fn :run_law, args: %i[string string string string string], returns: :string, fallible: true
+  rust_fn :run_verify, args: %i[string bool bool bool bool bool string bool string string string bool], returns: :string, fallible: true
+  rust_fn :run_law, args: %i[string string string string string bool], returns: :string, fallible: true
   rust_fn :run_sim, args: %i[string string string string string string string], returns: :string, fallible: true
   rust_fn :run_test, args: %i[string bool string string string string], returns: :string, fallible: true
   rust_fn :run_grammar, args: %i[string bool string], returns: :string, fallible: true
-  rust_fn :run_schema_diff, args: %i[string string string], returns: :string, fallible: true
+  rust_fn :run_schema_diff, args: %i[string string string string], returns: :string, fallible: true
   rust_fn :run_doctor, args: %i[string bool bool], returns: :string, fallible: true
   rust_fn :run_packs, args: %i[string], returns: :string, fallible: true
   rust_fn :run_domains, args: %i[string], returns: :string, fallible: true
@@ -22,6 +24,9 @@ cli "r2r", version: "0.1.1", about: "Ruby* (.rbst) to Rust compiler toolchain" d
   rust_fn :run_lsp, args: %i[bool], returns: :string, fallible: true
   rust_fn :run_install, args: %i[string string], returns: :string, fallible: true
   rust_fn :run_version, args: %i[], returns: :string, fallible: true
+  rust_fn :run_report, args: %i[string string bool], returns: :string, fallible: true
+  rust_fn :run_lock, args: %i[string bool string string], returns: :string, fallible: true
+  rust_fn :run_ct_verify, args: %i[string string string bool string string], returns: :string, fallible: true
 
   helper :default_dir, args: %i[string], returns: :string do |dir|
     dir.empty? ? "." : dir
@@ -58,6 +63,19 @@ cli "r2r", version: "0.1.1", about: "Ruby* (.rbst) to Rust compiler toolchain" d
     flag :profile, help: "Include compiler phase timings"
     flag :manifest, help: "Emit proof-carrying build manifest instead of reflection table"
     flag :catalog, help: "Emit compact Layer 3 token-efficient catalog summary"
+    option :at, :string, optional: true, help: "Cursor position <line:col> (1-based) for scoped introspection"
+  end
+
+  args :ExpandArgs do
+    arg :file, :string, help: "Path to .rbst source file"
+    option :at, :string, optional: true, help: "Optional cursor position <line:col> (1-based) to expand a single construct"
+    option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+  end
+
+  args :FmtArgs do
+    arg :file, :string, help: "Path to .rbst file or directory"
+    flag :check, help: "Check formatting without modifying files (exit non-zero if unformatted)"
+    flag :stdout, help: "Print formatted .rbst source to stdout (single file only)"
   end
 
   args :BuildArgs do
@@ -94,6 +112,7 @@ cli "r2r", version: "0.1.1", about: "Ruby* (.rbst) to Rust compiler toolchain" d
     option :seed, :string, optional: true, help: "Deterministic PRNG seed for --diff (decimal or 0x hex)"
     option :cases, :string, optional: true, help: "Override number of property test cases per law for --diff"
     option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+    flag :no_cache, help: "Bypass content-addressed proof cache"
   end
 
   args :LawArgs do
@@ -102,6 +121,7 @@ cli "r2r", version: "0.1.1", about: "Ruby* (.rbst) to Rust compiler toolchain" d
     option :cases, :string, optional: true, help: "Override number of property test cases per law"
     option :fuel, :string, optional: true, help: "Per-evaluation Tier-0 instruction fuel budget (default 1000000)"
     option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+    flag :no_cache, help: "Bypass content-addressed proof cache"
   end
 
   args :SimArgs do
@@ -133,6 +153,7 @@ cli "r2r", version: "0.1.1", about: "Ruby* (.rbst) to Rust compiler toolchain" d
     arg :old_path, :string, help: "Path to older ReflectionTable JSON or .rbst file"
     arg :new_path, :string, help: "Path to newer ReflectionTable JSON or .rbst file"
     option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+    option :ddl, :string, optional: true, enum: %w[sqlite mysql postgres], help: "Emit SQL migration DDL for adapter instead of wire evolution"
   end
 
   args :DoctorArgs do
@@ -171,6 +192,28 @@ cli "r2r", version: "0.1.1", about: "Ruby* (.rbst) to Rust compiler toolchain" d
     option :path, :string, optional: true, help: "Local checkout path to wire"
   end
 
+  args :ReportArgs do
+    arg :path, :string, optional: true, help: "Path to .rbst file or project directory (defaults to .)"
+    option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+    flag :no_cache, help: "Bypass cached build manifests and re-evaluate live from source"
+  end
+
+  args :LockArgs do
+    arg :path, :string, optional: true, help: "Path to compose .rbst file or project directory (defaults to .)"
+    flag :check, help: "Verify existing boundary.lock against compose spec (fail closed on missing, tampered, or drifted)"
+    option :output, :string, short: "o", optional: true, help: "Custom boundary.lock output/check path"
+    option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+  end
+
+  args :CtVerifyArgs do
+    arg :binary, :string, help: "Path to compiled consumer ELF/Mach-O binary to audit"
+    option :symbol, :string, optional: true, help: "Comma-separated symbol names/suffixes to verify (default: auto-discover CT & anti-DSE symbols)"
+    option :receipt, :string, optional: true, help: "Optional path to write digest-checked CtReceipt JSON"
+    flag :require_dse, help: "Fail closed unless at least one anti-DSE zeroization symbol is also verified"
+    option :target_triple, :string, optional: true, help: "Optional target triple recorded in CtReceipt"
+    option :format, :string, default: "text", enum: %w[text json], help: "Output format"
+  end
+
   command :check, args: :CheckArgs, about: "Type-check and validate a .rbst source file" do
     run do |file, format, profile, pure, fips, pqc|
       run_check(file, format, profile, pure, fips, pqc)
@@ -178,8 +221,20 @@ cli "r2r", version: "0.1.1", about: "Ruby* (.rbst) to Rust compiler toolchain" d
   end
 
   command :inspect, args: :InspectArgs, about: "Emit domain reflection table and schema fingerprint" do
-    run do |file, format, profile, manifest, catalog|
-      run_inspect(file, format, profile, manifest, catalog)
+    run do |file, format, profile, manifest, catalog, at|
+      run_inspect(file, format, profile, manifest, catalog, at || "")
+    end
+  end
+
+  command :expand, args: :ExpandArgs, about: "Expand fragments and inspect generated Rust for a .rbst file or construct" do
+    run do |file, at, format|
+      run_expand(file, at || "", format)
+    end
+  end
+
+  command :fmt, args: :FmtArgs, about: "Format .rbst files to canonical 2-space style" do
+    run do |file, check, stdout|
+      run_fmt(file, check, stdout)
     end
   end
 
@@ -196,14 +251,14 @@ cli "r2r", version: "0.1.1", about: "Ruby* (.rbst) to Rust compiler toolchain" d
   end
 
   command :verify, args: :VerifyArgs, about: "Verify emitted artifacts against r2r-manifest.json, render receipts, emit Kani proofs, or verify an Anneal Profile v1/v2 bundle" do
-    run do |target, receipt, html, kani, anneal, strict, anneal_profile, diff, seed, cases, format|
-      run_verify(target, receipt, html, kani, anneal, strict, anneal_profile || "", diff, seed || "", cases || "", format)
+    run do |target, receipt, html, kani, anneal, strict, anneal_profile, diff, seed, cases, format, no_cache|
+      run_verify(target, receipt, html, kani, anneal, strict, anneal_profile || "", diff, seed || "", cases || "", format, no_cache)
     end
   end
 
   command :law, args: :LawArgs, about: "Evaluate laws and state invariants directly in Tier-0 IR (< 20 ms, zero cargo)" do
-    run do |file, seed, cases, fuel, format|
-      run_law(file, seed || "", cases || "", fuel || "", format)
+    run do |file, seed, cases, fuel, format, no_cache|
+      run_law(file, seed || "", cases || "", fuel || "", format, no_cache)
     end
   end
 
@@ -226,8 +281,8 @@ cli "r2r", version: "0.1.1", about: "Ruby* (.rbst) to Rust compiler toolchain" d
   end
 
   command :schema_diff, args: :SchemaDiffArgs, about: "Compare two ReflectionTable JSON or .rbst files for schema evolution compatibility" do
-    run do |old_path, new_path, format|
-      run_schema_diff(old_path, new_path, format)
+    run do |old_path, new_path, format, ddl|
+      run_schema_diff(old_path, new_path, format, ddl || "")
     end
   end
 
@@ -277,6 +332,24 @@ cli "r2r", version: "0.1.1", about: "Ruby* (.rbst) to Rust compiler toolchain" d
     end
   end
 
+  command :report, args: :ReportArgs, about: "Emit graded whole-program epistemic trust ledger (laws, axioms, PCC, CT, boundary.lock)" do
+    run do |path, format, no_cache|
+      run_report(default_dir(path || ""), format, no_cache)
+    end
+  end
+
+  command :lock, args: :LockArgs, about: "Generate or verify deterministic boundary.lock v2 conservation manifest" do
+    run do |path, check, output, format|
+      run_lock(default_dir(path || ""), check, output || "", format)
+    end
+  end
+
+  command :ct_verify, args: :CtVerifyArgs, about: "Verify constant-time and anti-DSE disassembly properties of a compiled consumer binary" do
+    run do |binary, symbol, receipt, require_dse, target_triple, format|
+      run_ct_verify(binary, symbol || "", receipt || "", require_dse, target_triple || "", format)
+    end
+  end
+
   command :version, about: "Print the r2r version" do
     run do
       run_version()
@@ -297,6 +370,6 @@ cli "r2r", version: "0.1.1", about: "Ruby* (.rbst) to Rust compiler toolchain" d
   end
 
   law :format_version_line_renders_engine_tag do
-    format_version_line("0.1.1", "native") == "r2r 0.1.1 (native)"
+    format_version_line("0.2.0", "native") == "r2r 0.2.0 (native)"
   end
 end

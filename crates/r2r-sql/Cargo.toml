@@ -2,10 +2,16 @@
 name = "r2r-sql"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [dependencies]
 r2r-core = { path = "../r2r-core" }
+r2r-record = { path = "../r2r-record" }
 ruby-prism.workspace = true
 serde.workspace = true
 serde_json.workspace = true

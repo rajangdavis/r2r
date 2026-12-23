@@ -69,13 +69,35 @@ impl ByteSink for Vec<u8> {
     }
 }
 
-/// Write a JSON-escaped string directly into `out` with zero heap allocation.
+/// Write a JSON-escaped string directly into `out` with zero heap allocation (SWAR fast-path).
 #[inline]
 pub fn write_json_str(out: &mut impl ByteSink, s: &str) {
     out.push_byte(b'"');
     let bytes = s.as_bytes();
+    let len = bytes.len();
     let mut start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut i = 0usize;
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    while i < len {
+        while i + 8 <= len {
+            let w = u64::from_ne_bytes([
+                bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+                bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+            ]);
+            let lt20 = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI;
+            let q = w ^ 0x2222_2222_2222_2222;
+            let has_q = q.wrapping_sub(LO) & !q & HI;
+            let bs = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+            let has_bs = bs.wrapping_sub(LO) & !bs & HI;
+            if (lt20 | has_q | has_bs) == 0 {
+                i += 8;
+                continue;
+            }
+            break;
+        }
+        if i >= len { break; }
+        let b = bytes[i];
         let esc: &[u8] = match b {
             b'"' => b"\\\"",
             b'\\' => b"\\\\",
@@ -85,42 +107,53 @@ pub fn write_json_str(out: &mut impl ByteSink, s: &str) {
             0x08 => b"\\b",
             0x0c => b"\\f",
             0x00..=0x1f => {
-                if start < i {
-                    out.push_bytes(&bytes[start..i]);
-                }
+                if start < i { out.push_bytes(&bytes[start..i]); }
                 const HEX: &[u8; 16] = b"0123456789abcdef";
                 let u = [b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]];
                 out.push_bytes(&u);
-                start = i + 1;
+                i += 1;
+                start = i;
                 continue;
             }
-            _ => continue,
+            _ => { i += 1; continue; }
         };
-        if start < i {
-            out.push_bytes(&bytes[start..i]);
-        }
+        if start < i { out.push_bytes(&bytes[start..i]); }
         out.push_bytes(esc);
-        start = i + 1;
+        i += 1;
+        start = i;
     }
-    if start < bytes.len() {
-        out.push_bytes(&bytes[start..]);
-    }
+    if start < len { out.push_bytes(&bytes[start..]); }
     out.push_byte(b'"');
 }
 
-/// Write an `i64` decimal representation into `out` using a stack buffer (zero allocation).
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+/// Write an `i64` decimal representation into `out` using a 2-digit LUT stack buffer.
 #[inline]
 pub fn write_json_i64(out: &mut impl ByteSink, v: i64) {
     let mut buf = [0u8; 20];
     let mut n = v.unsigned_abs();
     let mut pos = buf.len();
-    loop {
+    while n >= 100 {
+        let d = ((n % 100) * 2) as usize;
+        n /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[d];
+        buf[pos + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    if n < 10 {
         pos -= 1;
-        buf[pos] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+        buf[pos] = b'0' + n as u8;
+    } else {
+        let d = (n * 2) as usize;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[d];
+        buf[pos + 1] = DEC_DIGITS_LUT[d + 1];
     }
     if v < 0 {
         out.push_byte(b'-');
@@ -237,10 +270,12 @@ pub(crate) fn fields_have_string(fields: &[RecordFieldSpec]) -> bool {
 /// Emit `pub struct <Name>Ref<'a>` for zero-copy borrowed row streaming.
 pub(crate) fn emit_record_ref_struct(name: &str, fields: &[RecordFieldSpec], out: &mut String) {
     let has_f64 = fields.iter().any(|f| f.ty == ScalarType::F64);
-    let derive = if has_f64 {
-        "#[derive(Debug, Clone, Copy, PartialEq)]"
-    } else {
-        "#[derive(Debug, Clone, Copy, PartialEq, Eq)]"
+    let redact = fields.iter().any(|f| r2r_record::is_any_password_col_name(&f.name));
+    let derive = match (redact, has_f64) {
+        (false, true) => "#[derive(Debug, Clone, Copy, PartialEq)]",
+        (false, false) => "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
+        (true, true) => "#[derive(Clone, Copy, PartialEq)]",
+        (true, false) => "#[derive(Clone, Copy, PartialEq, Eq)]",
     };
     let _ = writeln!(out, "{derive}");
     let _ = writeln!(out, "pub struct {name}Ref<'a> {{");
@@ -252,6 +287,19 @@ pub(crate) fn emit_record_ref_struct(name: &str, fields: &[RecordFieldSpec], out
     }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
+    if redact {
+        let _ = writeln!(out, "impl std::fmt::Debug for {name}Ref<'_> {{");
+        let _ = writeln!(out, "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{");
+        let _ = writeln!(out, "        f.debug_struct(\"{name}Ref\")");
+        for f in fields {
+            if r2r_record::is_any_password_col_name(&f.name) {
+                let _ = writeln!(out, "            .field(\"{}\", &\"[REDACTED]\")", f.name);
+            } else {
+                let _ = writeln!(out, "            .field(\"{}\", &self.{})", f.name, f.name);
+            }
+        }
+        let _ = writeln!(out, "            .finish()\n    }}\n}}\n");
+    }
 }
 
 /// Emit stack-tuple `let bound = ...;` for SQLite positional `?1, ?2, ...` binds.

@@ -14,6 +14,12 @@ pub(crate) fn emit_kani_module(ir: &ZeroCoreIr) -> String {
     for en in &ir.enums {
         let fn_name = format!("kani_any_{}", to_snake_case(&en.name));
         let _ = writeln!(out, "    fn {fn_name}() -> {} {{", en.name);
+        let _ = writeln!(
+            out,
+            "        // r2r-kani-assumption: {fn_name}: enum {} variant idx < {}",
+            en.name,
+            en.variants.len()
+        );
         let _ = writeln!(out, "        let idx: usize = kani::any();");
         let _ = writeln!(out, "        kani::assume(idx < {});", en.variants.len());
         let _ = writeln!(out, "        match idx {{");
@@ -33,6 +39,11 @@ pub(crate) fn emit_kani_module(ir: &ZeroCoreIr) -> String {
     for bf in &ir.bitflags {
         let fn_name = format!("kani_any_{}", to_snake_case(&bf.name));
         let _ = writeln!(out, "    fn {fn_name}() -> {} {{", bf.name);
+        let _ = writeln!(
+            out,
+            "        // r2r-kani-assumption: {fn_name}: bitflags {} masked to {}::ALL.bits()",
+            bf.name, bf.name
+        );
         let _ = writeln!(out, "        {}::from_bits(kani::any::<u64>() & {}::ALL.bits())", bf.name, bf.name);
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out);
@@ -41,6 +52,11 @@ pub(crate) fn emit_kani_module(ir: &ZeroCoreIr) -> String {
     for st in &ir.states {
         let fn_name = format!("kani_any_{}", to_snake_case(&st.name));
         let _ = writeln!(out, "    fn {fn_name}() -> {} {{", st.name);
+        let _ = writeln!(
+            out,
+            "        // r2r-kani-assumption: {fn_name}: state {} assumes check_invariants()",
+            st.name
+        );
         let _ = writeln!(out, "        let s = {} {{", st.name);
         for f in &st.fields {
             let expr = kani_any_expr(ir, &f.ty);
@@ -57,16 +73,24 @@ pub(crate) fn emit_kani_module(ir: &ZeroCoreIr) -> String {
         let hname = format!("proof_step_{}_{}", to_snake_case(&step.state), to_snake_case(&step.name));
         let _ = writeln!(out, "    #[kani::proof]");
         let _ = writeln!(out, "    fn {hname}() {{");
+        let _ = writeln!(
+            out,
+            "        // r2r-kani-assumption: {hname}::state: {} assumes check_invariants()",
+            step.state
+        );
         let _ = writeln!(out, "        let mut state = kani_any_{}();", to_snake_case(&step.state));
         let mut arg_names = Vec::new();
         for p in &step.params {
+            emit_named_assumption(ir, &mut out, "        ", &hname, &p.name, &p.ty);
             let expr = kani_any_expr(ir, &p.ty);
             let _ = writeln!(out, "        let {}: {} = {expr};", p.name, p.ty.rust_type());
-            emit_kani_bounds(&mut out, "        ", &p.name, &p.ty, p.min, p.max);
+            emit_kani_bounds(&mut out, "        ", &hname, &p.name, &p.ty, p.min, p.max);
             arg_names.push(p.name.as_str());
         }
         let _ = writeln!(out, "        let _ = state.{}({});", step.name, arg_names.join(", "));
         let _ = writeln!(out, "        assert!(state.check_invariants());");
+        let nv_msg = format!("non-vacuous kani harness {hname}");
+        let _ = writeln!(out, "        kani::cover!(true, {nv_msg:?});");
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out);
     }
@@ -76,9 +100,10 @@ pub(crate) fn emit_kani_module(ir: &ZeroCoreIr) -> String {
         let _ = writeln!(out, "    #[kani::proof]");
         let _ = writeln!(out, "    fn {hname}() {{");
         for f in &law.forall {
+            emit_named_assumption(ir, &mut out, "        ", &hname, &f.name, &f.ty);
             let expr = kani_any_expr(ir, &f.ty);
             let _ = writeln!(out, "        let {}: {} = {expr};", f.name, f.ty.rust_type());
-            emit_kani_bounds(&mut out, "        ", &f.name, &f.ty, f.min, f.max);
+            emit_kani_bounds(&mut out, "        ", &hname, &f.name, &f.ty, f.min, f.max);
         }
         let blk_open = if law.body_rust.contains("'__zero_body") { "'__zero_body: {" } else { "{" };
         let _ = writeln!(out, "        let __holds: bool = {blk_open}");
@@ -87,12 +112,36 @@ pub(crate) fn emit_kani_module(ir: &ZeroCoreIr) -> String {
         }
         let _ = writeln!(out, "        }};");
         let _ = writeln!(out, "        assert!(__holds, \"law `{}` violated\");", law.name);
+        let nv_msg = format!("non-vacuous kani harness {hname}");
+        let _ = writeln!(out, "        kani::cover!(true, {nv_msg:?});");
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out);
     }
 
     let _ = writeln!(out, "}}");
     out
+}
+
+fn emit_named_assumption(ir: &ZeroCoreIr, out: &mut String, indent: &str, harness: &str, var: &str, ty: &ZeroType) {
+    if let ZeroType::Named(name) = ty {
+        if let Some(en) = ir.enums.iter().find(|e| e.name == *name) {
+            let _ = writeln!(
+                out,
+                "{indent}// r2r-kani-assumption: {harness}::{var}: enum {name} variant idx < {}",
+                en.variants.len()
+            );
+        } else if ir.bitflags.iter().any(|b| b.name == *name) {
+            let _ = writeln!(
+                out,
+                "{indent}// r2r-kani-assumption: {harness}::{var}: bitflags {name} masked to {name}::ALL.bits()"
+            );
+        } else if ir.states.iter().any(|s| s.name == *name) {
+            let _ = writeln!(
+                out,
+                "{indent}// r2r-kani-assumption: {harness}::{var}: state {name} assumes check_invariants()"
+            );
+        }
+    }
 }
 
 fn kani_any_expr(ir: &ZeroCoreIr, ty: &ZeroType) -> String {
@@ -111,26 +160,32 @@ fn kani_any_expr(ir: &ZeroCoreIr, ty: &ZeroType) -> String {
 fn emit_kani_bounds(
     out: &mut String,
     indent: &str,
+    harness: &str,
     var: &str,
     ty: &ZeroType,
     min: Option<i128>,
     max: Option<i128>,
 ) {
+    let ty_label = ty.rust_type();
     if let Some(lo) = min {
         if ty.min_i128().map_or(true, |tlo| lo > tlo) {
+            let _ = writeln!(out, "{indent}// r2r-kani-assumption: {harness}::{var}: {ty_label} bounded by min={lo}");
             let _ = writeln!(out, "{indent}kani::assume({var} >= {});", format_typed_int(lo, ty));
         }
     }
     if let Some(hi) = max {
         if ty.max_i128().map_or(true, |thi| hi < thi) {
+            let _ = writeln!(out, "{indent}// r2r-kani-assumption: {harness}::{var}: {ty_label} bounded by max={hi}");
             let _ = writeln!(out, "{indent}kani::assume({var} <= {});", format_typed_int(hi, ty));
         }
     }
     match ty {
         ZeroType::F32 | ZeroType::F64 => {
+            let _ = writeln!(out, "{indent}// r2r-kani-assumption: {harness}::{var}: {ty_label} is_finite()");
             let _ = writeln!(out, "{indent}kani::assume({var}.is_finite());");
         }
         ZeroType::Array(elem, _) if elem.is_float() => {
+            let _ = writeln!(out, "{indent}// r2r-kani-assumption: {harness}::{var}: {ty_label} elements satisfy is_finite()");
             let _ = writeln!(out, "{indent}for __v in {var} {{ kani::assume(__v.is_finite()); }}");
         }
         _ => {}
@@ -281,6 +336,7 @@ fn rng_gen_expr(ir: &ZeroCoreIr, ty: &ZeroType, min: Option<i128>, max: Option<i
         ZeroType::F32 => "rng.gen_f32_unit()".to_string(),
         ZeroType::F64 => "rng.gen_f64_unit()".to_string(),
         ZeroType::Bytes(n) => format!("rng.gen_bytes::<{n}>()"),
+        ZeroType::SecretBytes(n) => format!("R2rZeroSecretBytes::new(rng.gen_bytes::<{n}>())"),
         ZeroType::Array(elem, _) => {
             let elem_gen = rng_gen_expr(ir, elem, None, None);
             format!(

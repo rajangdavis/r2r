@@ -36,12 +36,38 @@ fn pair_bind_line(param: &str, rhs: &str) -> Option<String> {
 }
 
 impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
+    pub(super) fn lower_while_stmt(
+        &mut self,
+        node: &ruby_prism::WhileNode<'a>,
+        env: &BTreeMap<String, Type>,
+    ) -> Result<String, CompileError> {
+        let pred = self.lower_expr(&node.predicate(), env, Some(&Type::bool()))?;
+        self.check_secret_cond(&node.predicate().location(), &pred.ty, "while")?;
+        if pred.ty != Type::bool() {
+            return Err(self.bad(
+                &node.predicate().location(),
+                format!("condition must be bool, got `{}`", pred.ty.rust_type()),
+            ));
+        }
+        let Some(stmts) = node.statements() else {
+            return Err(self.bad(&node.location(), "empty `while` body"));
+        };
+        let mut inner = env.clone();
+        self.loop_depth += 1;
+        let body_res = self.lower_void_block_stmts(&stmts, &mut inner);
+        self.loop_depth -= 1;
+        let body = body_res?;
+        let cond = strip_single_outer_parens(&pred.code);
+        Ok(format!("while {cond} {{ {body} }}"))
+    }
+
     pub(super) fn lower_until_stmt(
         &mut self,
         node: &ruby_prism::UntilNode<'a>,
         env: &BTreeMap<String, Type>,
     ) -> Result<String, CompileError> {
         let pred = self.lower_expr(&node.predicate(), env, Some(&Type::bool()))?;
+        self.check_secret_cond(&node.predicate().location(), &pred.ty, "until")?;
         if pred.ty != Type::bool() {
             return Err(self.bad(
                 &node.predicate().location(),

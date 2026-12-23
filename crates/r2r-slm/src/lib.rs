@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-pub mod anneal;
 pub mod analyzer;
 pub mod director_ir;
 pub mod emit;
@@ -18,7 +17,6 @@ pub mod reader_director;
 pub mod reflect;
 pub mod safetensors;
 
-pub use anneal::emit_slm_anneal_bundle;
 pub use analyzer::analyze;
 pub use emit::files as emit_files;
 pub use ir::SlmIr;

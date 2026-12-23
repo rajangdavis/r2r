@@ -5,22 +5,114 @@ use std::collections::BTreeSet;
 /// Emits only the runtime helper blocks requested by `tags` in deterministic order.
 pub fn emit_stdlib_runtime(tags: &BTreeSet<String>) -> String {
     let mut out = String::new();
+    let needs_find = !tags.contains("no_find_byte")
+        && (tags.contains("json_read") || tags.contains("json_fast") || tags.contains("json_scan")
+            || tags.contains("stream_line") || tags.contains("par_line") || tags.contains("memchr"));
+    if needs_find {
+        if tags.contains("memchr") { out.push_str(FIND_BYTE_MEMCHR_RUNTIME); }
+        else { out.push_str(FIND_BYTE_SWAR_RUNTIME); }
+        out.push_str(HAS_CTRL_SWAR_RUNTIME);
+    }
     if tags.contains("fs_helpers") { out.push_str(FS_HELPERS_RUNTIME); }
+    if tags.contains("fs_cli_helpers") { out.push_str(super::stdlib_cli_runtime::FS_CLI_HELPERS_RUNTIME); }
     if tags.contains("fs_walk") { out.push_str(FS_WALK_RUNTIME); }
     if tags.contains("path_contained") { out.push_str(PATH_CONTAINED_RUNTIME); }
     if tags.contains("crypto_sha256") { out.push_str(CRYPTO_SHA256_RUNTIME); }
     if tags.contains("crypto_hex") { out.push_str(CRYPTO_HEX_RUNTIME); }
     if tags.contains("time_helpers") { out.push_str(TIME_HELPERS_RUNTIME); }
     if tags.contains("proc_output") { out.push_str(PROC_OUTPUT_RUNTIME); }
+    if tags.contains("proc_cli") { out.push_str(super::stdlib_cli_runtime::PROC_CLI_RUNTIME); }
+    if tags.contains("crypto_aead") { out.push_str(super::stdlib_cli_runtime::CRYPTO_AEAD_RUNTIME); }
     if tags.contains("base64_helpers") { out.push_str(BASE64_HELPERS_RUNTIME); }
     if tags.contains("json_helpers") { out.push_str(JSON_HELPERS_RUNTIME); }
     if tags.contains("json_read") { out.push_str(super::stdlib_json_runtime::JSON_READ_RUNTIME); }
+    if tags.contains("json_fast") { out.push_str(super::stdlib_json_fast::JSON_FAST_RUNTIME); }
+    if tags.contains("json_scan") { out.push_str(super::stdlib_json_scan::JSON_SCAN_RUNTIME); }
     if tags.contains("sqlite_runtime") { out.push_str(SQLITE_RUNTIME); }
     if tags.contains("stdin_helpers") { out.push_str(STDIN_HELPERS_RUNTIME); }
-    if tags.contains("io_helpers") { out.push_str(IO_HELPERS_RUNTIME); }
+    if tags.contains("stdin_line") { out.push_str(super::stdlib_cli_runtime::STDIN_LINE_RUNTIME); }
+    if !tags.contains("no_io_buffered") {
+        if tags.contains("io_buffered") || tags.contains("par_line") || tags.contains("json_fast") || tags.contains("json_scan") {
+            out.push_str(super::stdlib_stream::IO_BUFFERED_RUNTIME);
+        } else if tags.contains("io_helpers") {
+            out.push_str(IO_HELPERS_RUNTIME);
+        }
+    }
+    if tags.contains("par_line") { out.push_str(super::stdlib_par::PAR_LINE_RUNTIME); }
+    super::secret::append_secret_runtime(tags, &mut out);
     out
 }
 
+const FIND_BYTE_MEMCHR_RUNTIME: &str = r#"
+#[allow(dead_code)]
+#[inline]
+fn r2r_find_byte(h: &[u8], b: u8) -> Option<usize> { memchr::memchr(b, h) }
+
+#[allow(dead_code)]
+#[inline]
+fn r2r_find_byte2(h: &[u8], a: u8, b: u8) -> Option<usize> { memchr::memchr2(a, b, h) }
+"#;
+
+const FIND_BYTE_SWAR_RUNTIME: &str = r#"
+#[allow(dead_code)]
+#[inline]
+fn r2r_find_byte(h: &[u8], b: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mask = LO * (b as u64);
+    let mut chunks = h.chunks_exact(8);
+    let mut i = 0usize;
+    for c in chunks.by_ref() {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let x = w ^ mask;
+        let m = x.wrapping_sub(LO) & !x & HI;
+        if m != 0 { return Some(i + ((m.trailing_zeros() >> 3) as usize)); }
+        i += 8;
+    }
+    for (j, &x) in chunks.remainder().iter().enumerate() {
+        if x == b { return Some(i + j); }
+    }
+    None
+}
+
+#[allow(dead_code)]
+#[inline]
+fn r2r_find_byte2(h: &[u8], a: u8, b: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let ma = LO * (a as u64);
+    let mb = LO * (b as u64);
+    let mut chunks = h.chunks_exact(8);
+    let mut i = 0usize;
+    for c in chunks.by_ref() {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let xa = w ^ ma;
+        let xb = w ^ mb;
+        let m = ((xa.wrapping_sub(LO) & !xa) | (xb.wrapping_sub(LO) & !xb)) & HI;
+        if m != 0 { return Some(i + ((m.trailing_zeros() >> 3) as usize)); }
+        i += 8;
+    }
+    for (j, &x) in chunks.remainder().iter().enumerate() {
+        if x == a || x == b { return Some(i + j); }
+    }
+    None
+}
+"#;
+
+const HAS_CTRL_SWAR_RUNTIME: &str = r#"
+#[allow(dead_code)]
+#[inline]
+fn r2r_has_ctrl_byte(h: &[u8]) -> bool {
+    const CTRL: u64 = 0x2020_2020_2020_2020;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mut chunks = h.chunks_exact(8);
+    for c in chunks.by_ref() {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        if (w.wrapping_sub(CTRL) & !w & HI) != 0 { return true; }
+    }
+    chunks.remainder().iter().any(|&b| b < 0x20)
+}
+"#;
 const FS_HELPERS_RUNTIME: &str = r#"
 #[allow(dead_code)]
 fn r2r_fs_read_dir(path: &str) -> Result<Vec<String>, String> {
@@ -143,7 +235,10 @@ fn r2r_path_contained_join(root: &str, rel: &str) -> Result<String, String> {
 
 const CRYPTO_SHA256_RUNTIME: &str = r#"
 #[allow(dead_code)]
-fn r2r_crypto_sha256_hex(input: &str) -> String {
+fn r2r_crypto_sha256_hex(input: &str) -> String { r2r_crypto_sha256_bytes(input.as_bytes()) }
+
+#[allow(dead_code)]
+fn r2r_crypto_sha256_bytes(bytes: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -158,7 +253,6 @@ fn r2r_crypto_sha256_hex(input: &str) -> String {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
-    let bytes = input.as_bytes();
     let bit_len = (bytes.len() as u64).wrapping_mul(8);
     let mut padded = Vec::with_capacity(bytes.len() + 72);
     padded.extend_from_slice(bytes);
@@ -199,11 +293,15 @@ fn r2r_crypto_sha256_hex(input: &str) -> String {
 const CRYPTO_HEX_RUNTIME: &str = r#"
 #[allow(dead_code)]
 fn r2r_crypto_hex_encode(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let hex_nibble = |n: u8| -> char {
+        let n = n & 0x0f;
+        let is_alpha = (9u8.wrapping_sub(n) >> 7) & 1;
+        (b'0' + n + is_alpha * (b'a' - b'0' - 10)) as char
+    };
     let mut out = String::with_capacity(input.len() * 2);
-    for b in input.as_bytes() {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+    for &b in input.as_bytes() {
+        out.push(hex_nibble(b >> 4));
+        out.push(hex_nibble(b & 0x0f));
     }
     out
 }
@@ -301,9 +399,7 @@ fn r2r_proc_run_in(dir: &str, cmd: &str, args: &[String]) -> Result<R2rProcOutpu
 }
 
 #[allow(dead_code)]
-fn r2r_proc_run_with_env(cmd: &str, args: &[String], env_pairs: &[String]) -> Result<R2rProcOutput, String> {
-    let mut c = std::process::Command::new(cmd);
-    c.args(args).env_clear();
+fn r2r_proc_apply_env(c: &mut std::process::Command, env_pairs: &[String]) -> Result<(), String> {
     for pair in env_pairs {
         let Some((k, v)) = pair.split_once('=') else {
             return Err(format!("invalid env pair `{pair}`: expected `KEY=VALUE`"));
@@ -313,6 +409,22 @@ fn r2r_proc_run_with_env(cmd: &str, args: &[String], env_pairs: &[String]) -> Re
         }
         c.env(k, v);
     }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn r2r_proc_run_with_env(cmd: &str, args: &[String], env_pairs: &[String]) -> Result<R2rProcOutput, String> {
+    let mut c = std::process::Command::new(cmd);
+    c.args(args);
+    r2r_proc_apply_env(&mut c, env_pairs)?;
+    c.output().map(r2r_proc_from_output).map_err(|e| format!("failed to run `{cmd}` with env: {e}"))
+}
+
+#[allow(dead_code)]
+fn r2r_proc_run_with_clean_env(cmd: &str, args: &[String], env_pairs: &[String]) -> Result<R2rProcOutput, String> {
+    let mut c = std::process::Command::new(cmd);
+    c.args(args).env_clear();
+    r2r_proc_apply_env(&mut c, env_pairs)?;
     c.output().map(r2r_proc_from_output).map_err(|e| format!("failed to run `{cmd}` with clean env: {e}"))
 }
 
@@ -320,15 +432,7 @@ fn r2r_proc_run_with_env(cmd: &str, args: &[String], env_pairs: &[String]) -> Re
 fn r2r_proc_status_with_env(cmd: &str, args: &[String], env_pairs: &[String]) -> Result<i32, String> {
     let mut c = std::process::Command::new(cmd);
     c.args(args);
-    for pair in env_pairs {
-        let Some((k, v)) = pair.split_once('=') else {
-            return Err(format!("invalid env pair `{pair}`: expected `KEY=VALUE`"));
-        };
-        if k.is_empty() || k.contains('\0') || v.contains('\0') {
-            return Err(format!("invalid env key or value in `{pair}`"));
-        }
-        c.env(k, v);
-    }
+    r2r_proc_apply_env(&mut c, env_pairs)?;
     c.status().map(|s| s.code().unwrap_or(-1)).map_err(|e| format!("failed to run `{cmd}`: {e}"))
 }
 "#;
@@ -464,6 +568,8 @@ fn r2r_stdin_read_all() -> Result<String, String> {
 }
 "#;
 
+
+
 const IO_HELPERS_RUNTIME: &str = r#"
 #[allow(dead_code)]
 fn r2r_io_print(s: &str) {
@@ -481,5 +587,11 @@ fn r2r_io_puts(s: &str) {
 #[allow(dead_code)]
 fn r2r_io_eprintln(s: &str) {
     eprintln!("{s}");
+}
+
+#[allow(dead_code)]
+fn r2r_io_flush() {
+    use std::io::Write as _;
+    let _ = std::io::stdout().lock().flush();
 }
 "#;

@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::{check_unmodified_db_with_serde_proc_macro, RUSQLITE_STUB, SQLX_STUB};
 use r2r_core::types::ScalarType;

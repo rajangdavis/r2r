@@ -3,7 +3,7 @@
 
 use r2r_axum::{compile, emit_files};
 use std::path::PathBuf;
-mod common;
+use crate::common;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MIXED_APP: &str = r##"
@@ -248,4 +248,92 @@ fn generated_sql_session_web_crate_compiles() {
         String::from_utf8_lossy(&out.stderr),
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_params_emit_check_serde_attrs_and_compile() {
+    let src = r##"
+application "split_params_check_demo", version: "0.1.0" do
+  set :rust, :none
+  database :sqlite, path: ":memory:"
+
+  params :SplitPostParams do
+    field :id, :i64, in: :path
+    field :body, :string, in: :form, min_length: 1, max_length: 80, name: "message_body"
+    field :page, :i64, in: :query, min: 1, default: 1
+  end
+
+  post "/rooms/:id/posts", params: :SplitPostParams do
+    render json: { room_id: params[:id], body: params[:body], page: params[:page] }
+  end
+end
+"##;
+    let dir = make_temp_dir("split_check");
+    let ir = compile(dir.join("app.rbst").to_str().unwrap(), src).unwrap();
+    let mut files = emit_files(&ir);
+    let routes = files["src/routes.rs"].clone();
+    assert!(
+        routes.contains("impl __FormSplitPostParams {\n    pub fn check(&self) -> Vec<(String, String)>"),
+        "missing __FormSplitPostParams::check():\n{routes}"
+    );
+    assert!(
+        routes.contains("impl __QuerySplitPostParams {\n    pub fn check(&self) -> Vec<(String, String)>"),
+        "missing __QuerySplitPostParams::check():\n{routes}"
+    );
+    assert!(
+        routes.contains("#[serde(rename = \"message_body\")]\n    pub body: String,"),
+        "missing serde rename on split form struct:\n{routes}"
+    );
+    assert!(
+        routes.contains("#[serde(default)]\n    pub page: i64,"),
+        "missing serde default on split query struct:\n{routes}"
+    );
+    files.get_mut("src/routes.rs").unwrap().push_str(
+        r##"
+#[cfg(test)]
+mod split_params_oracle_tests {
+    use super::*;
+
+    #[test]
+    fn split_structs_validate_and_deserialize() {
+        let form_empty = __FormSplitPostParams { body: String::new() };
+        assert!(!form_empty.check().is_empty());
+        let form_too_long = __FormSplitPostParams { body: "x".repeat(81) };
+        assert!(!form_too_long.check().is_empty());
+        let form_ok: __FormSplitPostParams = serde_json::from_str(r#"{"message_body":"hello"}"#).unwrap();
+        assert!(form_ok.check().is_empty());
+        assert_eq!(form_ok.body, "hello");
+
+        let query_bad = __QuerySplitPostParams { page: 0 };
+        assert!(!query_bad.check().is_empty());
+        let query_default: __QuerySplitPostParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(query_default.page, 0);
+        let query_ok: __QuerySplitPostParams = serde_json::from_str(r#"{"page":2}"#).unwrap();
+        assert!(query_ok.check().is_empty());
+    }
+}
+"##,
+    );
+    let out_dir = dir.join("out");
+    for (rel, content) in &files {
+        let full = out_dir.join(rel);
+        if let Some(p) = full.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(full, content).unwrap();
+    }
+    let target_dir = common::shared_emitted_target_dir();
+    let out = common::run_cargo_offline_first(
+        &["test", "--locked"],
+        &out_dir.join("Cargo.toml"),
+        Some(&target_dir),
+        true,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "Generated split-params crate failed RUSTFLAGS=-Dwarnings cargo test --locked:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
 }

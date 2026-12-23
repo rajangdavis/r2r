@@ -42,10 +42,13 @@ pub(crate) fn rust_str_lit(s: &str) -> String {
 
 /// Return external Cargo dependencies required by `emit_jobs_rs(ir)`.
 pub fn cargo_jobs_deps(ir: &JobsIr) -> Vec<(&'static str, &'static str)> {
-    let mut deps = vec![(
-        "tokio",
-        r#"{ version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time", "io-util"] }"#,
-    )];
+    let mut deps = vec![
+        (
+            "tokio",
+            r#"{ version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time", "io-util"] }"#,
+        ),
+        ("zeroize", r#""1""#),
+    ];
     match ir.backend {
         JobsBackend::Sqlite => deps.push((
             "rusqlite",
@@ -72,6 +75,7 @@ pub enum JobStatus {
     Running,
     Done,
     Dead,
+    Discarded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +91,14 @@ pub struct JobEnvelope {
     pub last_error: Option<String>,
     #[serde(default)]
     pub traceparent: Option<String>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub checkpoint_json: Option<String>,
+    #[serde(default)]
+    pub concurrency_key: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -103,17 +115,30 @@ impl JobQueue {
         self.enqueue_with_traceparent(queue, job_name, payload_json, max_retries, None)
     }
     pub fn enqueue_with_traceparent(&mut self, queue: &str, job_name: &str, payload_json: String, max_retries: u32, traceparent: Option<String>) -> u64 {
+        self.enqueue_with_priority(queue, job_name, payload_json, max_retries, 0, traceparent)
+    }
+    pub fn enqueue_with_priority(&mut self, queue: &str, job_name: &str, payload_json: String, max_retries: u32, priority: i32, traceparent: Option<String>) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         self.items.push_back(JobEnvelope {
             id, queue: queue.to_string(), job_name: job_name.to_string(),
             payload_json, status: JobStatus::Pending, attempts: 0, max_retries, last_error: None,
-            traceparent,
+            traceparent, priority, batch_id: None, checkpoint_json: None, concurrency_key: None,
         });
         id
     }
     pub fn dequeue(&mut self, queue: Option<&str>) -> Option<JobEnvelope> {
-        let idx = self.items.iter().position(|e| e.status == JobStatus::Pending && queue.map_or(true, |q| e.queue == q))?;
+        let mut best: Option<usize> = None;
+        for (i, e) in self.items.iter().enumerate() {
+            if e.status == JobStatus::Pending && queue.map_or(true, |q| e.queue == q) {
+                let better = match best {
+                    None => true,
+                    Some(b) => (e.priority, e.id) < (self.items[b].priority, self.items[b].id),
+                };
+                if better { best = Some(i); }
+            }
+        }
+        let idx = best?;
         let mut env = self.items.remove(idx)?;
         env.status = JobStatus::Running;
         env.attempts += 1;
@@ -139,7 +164,12 @@ impl JobQueue {
     pub fn counts(&self) -> (u64, u64, u64, u64) {
         let (mut p, mut r, mut d, mut x) = (0u64, 0u64, 0u64, 0u64);
         for env in &self.items {
-            match env.status { JobStatus::Pending => p += 1, JobStatus::Running => r += 1, JobStatus::Done => d += 1, JobStatus::Dead => x += 1 }
+            match env.status {
+                JobStatus::Pending => p += 1,
+                JobStatus::Running => r += 1,
+                JobStatus::Done => d += 1,
+                JobStatus::Dead | JobStatus::Discarded => x += 1,
+            }
         }
         (p, r, d, x)
     }

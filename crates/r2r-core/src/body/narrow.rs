@@ -340,6 +340,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         env: &BTreeMap<String, Type>,
     ) -> Result<String, CompileError> {
         let pred = self.lower_expr(&node.predicate(), env, Some(&Type::bool()))?;
+        self.check_secret_cond(&node.predicate().location(), &pred.ty, "if")?;
         if pred.ty != Type::bool() {
             return Err(self.bad(&node.predicate().location(), format!("condition must be bool, got `{}`", pred.ty.rust_type())));
         }
@@ -373,6 +374,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         env: &BTreeMap<String, Type>,
     ) -> Result<String, CompileError> {
         let pred = self.lower_expr(&node.predicate(), env, Some(&Type::bool()))?;
+        self.check_secret_cond(&node.predicate().location(), &pred.ty, "unless")?;
         if pred.ty != Type::bool() {
             return Err(self.bad(&node.predicate().location(), format!("condition must be bool, got `{}`", pred.ty.rust_type())));
         }
@@ -404,7 +406,9 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             return self.lower_bool_chain(&items, true, env);
         }
         let l = self.lower_expr(&node.left(), env, Some(&Type::bool()))?;
+        self.check_secret_cond(&node.left().location(), &l.ty, "&&")?;
         let r = self.lower_expr(&node.right(), env, Some(&Type::bool()))?;
+        self.check_secret_cond(&node.right().location(), &r.ty, "&&")?;
         if l.ty != Type::bool() {
             return Err(self.bad(&node.left().location(), format!("`&&` left operand must be bool, got `{}`", l.ty.rust_type())));
         }
@@ -438,6 +442,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         let (op, else_val) = if is_and { ("&&", "false") } else { ("||", "true") };
         if items.len() == 1 {
             let expr = self.lower_expr(&items[0], env, Some(&Type::bool()))?;
+            self.check_secret_cond(&items[0].location(), &expr.ty, op)?;
             if expr.ty != Type::bool() {
                 return Err(self.bad(&items[0].location(), format!("`{op}` right operand must be bool, got `{}`", expr.ty.rust_type())));
             }
@@ -460,6 +465,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             }
         }
         let l = self.lower_expr(first, env, Some(&Type::bool()))?;
+        self.check_secret_cond(&first.location(), &l.ty, op)?;
         if l.ty != Type::bool() {
             let expect = if is_and { "bool" } else { "bool or optional" };
             return Err(self.bad(&first.location(), format!("`{op}` left operand must be {expect}, got `{}`", l.ty.rust_type())));

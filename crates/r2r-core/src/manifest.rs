@@ -73,6 +73,8 @@ pub struct BuildManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcc_ledger: Option<PccLedger>,
     pub artifacts: Vec<ArtifactDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
 }
 
 impl BuildManifest {
@@ -83,11 +85,8 @@ impl BuildManifest {
         let total_laws = refl.laws.len();
         let property_laws = refl.laws.iter().filter(|l| l.is_property).count();
         let total_cases: u64 = refl.laws.iter().map(|l| u64::from(l.cases)).sum();
-        let non_vacuous = refl
-            .laws
-            .iter()
-            .filter(|l| l.is_property)
-            .all(|l| l.cases > 0);
+        let non_vacuous = property_laws > 0
+            && refl.laws.iter().filter(|l| l.is_property).all(|l| l.cases > 0);
 
         let pqc_strict = policy.pqc_strict || refl.pqc_strict;
         let lock_packages = unit.files.get("Cargo.lock").map(|lock| {
@@ -165,13 +164,40 @@ impl BuildManifest {
             provenance: unit.provenance.clone(),
             pcc_ledger: None,
             artifacts,
+            manifest_sha256: None,
         }
+        .seal_digest()
     }
 
     /// Attaches a Proof-Carrying Code ledger, rendering it in text and HTML receipts.
     pub fn with_pcc_ledger(mut self, ledger: PccLedger) -> Self {
         self.pcc_ledger = Some(ledger);
+        self.seal_digest()
+    }
+
+    /// Computes canonical SHA-256 over the manifest with `manifest_sha256` cleared.
+    pub fn compute_self_digest(&self) -> String {
+        let mut c = self.clone();
+        c.manifest_sha256 = None;
+        sha256_hex(&serde_json::to_vec(&c).unwrap_or_default())
+    }
+
+    /// Seals `manifest_sha256` with the canonical self-digest.
+    pub fn seal_digest(mut self) -> Self {
+        self.manifest_sha256 = Some(self.compute_self_digest());
         self
+    }
+
+    /// Fails closed if `manifest_sha256` is absent or mismatches the canonical self-digest.
+    pub fn verify_self_digest(&self) -> Result<(), String> {
+        let Some(got) = self.manifest_sha256.as_deref() else {
+            return Err("manifest_sha256 is missing".to_string());
+        };
+        let expected = self.compute_self_digest();
+        if got != expected {
+            return Err(format!("manifest_sha256 mismatch: expected {expected}, got {got}"));
+        }
+        Ok(())
     }
 
     /// Serializes the manifest as deterministic pretty-printed JSON with a trailing newline.
@@ -456,20 +482,8 @@ mod tests {
     #[test]
     fn manifest_is_deterministic_audits_lockfile_and_hashes_artifacts() {
         let unit = sample_unit(true, false);
-        let policy = CompilePolicy {
-            forbid_rust_escape: true,
-            forbid_vacuous_laws: true,
-            forbid_impure_laws: true,
-            fips_strict: true,
-            pqc_strict: false,
-        };
-        let passes = &[
-            "duplicate_symbols",
-            "vacuous_laws",
-            "rust_escape_policy",
-            "emitted_artifact_safety",
-            "fips_strict",
-        ];
+        let policy = CompilePolicy { forbid_rust_escape: true, forbid_vacuous_laws: true, forbid_impure_laws: true, fips_strict: true, pqc_strict: false, release: false };
+        let passes = &["duplicate_symbols", "vacuous_laws", "rust_escape_policy", "emitted_artifact_safety", "fips_strict"];
 
         let m1 = BuildManifest::from_unit(&unit, &policy, passes);
         let m2 = BuildManifest::from_unit(&unit, &policy, passes);

@@ -10,7 +10,7 @@ use crate::emit_stream::fields_have_string;
 use crate::ir::{QueryArgSpec, QueryReturn, SqlIr};
 use crate::reader::rewrite_placeholders_to_qmark;
 use r2r_core::types::ScalarType;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 /// Emit real MySQL 8.4 runtime (`sqlx`): `MySqlPool`, migrations, startup prepare/column check,
@@ -43,8 +43,10 @@ pub(crate) fn emit_mysql_runtime(
 
     let _ = writeln!(out, "pub struct DbHandle {{");
     let _ = writeln!(out, "    pool: ::sqlx::MySqlPool,");
+    let _ = writeln!(out, "    read_pool: Option<::sqlx::MySqlPool>,");
     let _ = writeln!(out, "    pub adapter: &'static str,");
     let _ = writeln!(out, "    pub target: String,");
+    let _ = writeln!(out, "    pub reading_target: Option<String>,");
     let _ = writeln!(out, "    pub migrations_dir: Option<&'static str>,");
     let _ = writeln!(out, "    pub applied_migrations: Vec<String>,");
     let _ = writeln!(out, "    pub prepared_queries: usize,");
@@ -55,6 +57,7 @@ pub(crate) fn emit_mysql_runtime(
     let _ = writeln!(out, "        f.debug_struct(\"DbHandle\")");
     let _ = writeln!(out, "            .field(\"adapter\", &self.adapter)");
     let _ = writeln!(out, "            .field(\"target\", &self.target)");
+    let _ = writeln!(out, "            .field(\"reading_target\", &self.reading_target)");
     let _ = writeln!(out, "            .field(\"applied_migrations\", &self.applied_migrations)");
     let _ = writeln!(out, "            .field(\"prepared_queries\", &self.prepared_queries)");
     let _ = writeln!(out, "            .finish()");
@@ -64,9 +67,18 @@ pub(crate) fn emit_mysql_runtime(
     let _ = writeln!(out, "impl DbHandle {{");
     let _ = writeln!(out, "    #[allow(dead_code)]");
     let _ = writeln!(out, "    pub fn pool(&self) -> &::sqlx::MySqlPool {{ &self.pool }}");
+    let _ = writeln!(out, "    #[allow(dead_code)]");
+    let _ = writeln!(out, "    pub fn write_pool(&self) -> &::sqlx::MySqlPool {{ &self.pool }}");
+    let _ = writeln!(out, "    #[allow(dead_code)]");
+    let _ = writeln!(out, "    pub fn read_pool(&self) -> &::sqlx::MySqlPool {{ self.read_pool.as_ref().unwrap_or(&self.pool) }}");
+    let _ = writeln!(out, "    #[allow(dead_code)]");
+    let _ = writeln!(out, "    pub fn pool_for(&self, role: DbRole) -> &::sqlx::MySqlPool {{ match role {{ DbRole::Writing => self.write_pool(), DbRole::Reading => self.read_pool() }} }}");
+    let _ = writeln!(out, "    #[allow(dead_code)]");
+    let _ = writeln!(out, "    pub fn has_read_replica(&self) -> bool {{ self.read_pool.is_some() }}");
     let _ = writeln!(out);
     let _ = writeln!(out, "    #[allow(dead_code)]");
     let _ = writeln!(out, "    pub async fn begin_tx(&self) -> Result<::sqlx::Transaction<'_, ::sqlx::MySql>, String> {{");
+    let _ = writeln!(out, "        guard_write_role(current_db_role())?;");
     let _ = writeln!(out, "        self.pool.begin().await.map_err(|e| format!(\"mysql begin tx: {{e}}\"))");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
@@ -81,15 +93,27 @@ pub(crate) fn emit_mysql_runtime(
     let _ = writeln!(out, "        return Err(format!(\"missing mysql connection string in {{DB_ENV_VAR}}\" ));");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    let pool_size: u32 = std::env::var(\"DATABASE_POOL\").ok().and_then(|s| s.parse::<u32>().ok()).map(|n| n.clamp(1, 256)).unwrap_or(DB_DEFAULT_POOL);");
+    let _ = writeln!(out, "    use ::sqlx::ConnectOptions as _;");
+    let _ = writeln!(out, "    let opts = target.parse::<::sqlx::mysql::MySqlConnectOptions>().map_err(|e| format!(\"mysql options: {{e}}\" ))?.disable_statement_logging();");
     let _ = writeln!(out, "    let pool = ::sqlx::mysql::MySqlPoolOptions::new()");
     let _ = writeln!(out, "        .max_connections(pool_size)");
-    let _ = writeln!(out, "        .connect(&target)");
+    let _ = writeln!(out, "        .test_before_acquire(false)");
+    let _ = writeln!(out, "        .idle_timeout(Some(std::time::Duration::from_secs(300)))");
+    let _ = writeln!(out, "        .max_lifetime(Some(std::time::Duration::from_secs(1800)))");
+    let _ = writeln!(out, "        .connect_with(opts)");
     let _ = writeln!(out, "        .await");
     let _ = writeln!(out, "        .map_err(|e| format!(\"mysql connect: {{e}}\" ))?;");
+    let _ = writeln!(out, "    let reading_target = if !DB_READING_ENV_VAR.is_empty() {{ std::env::var(DB_READING_ENV_VAR).ok().filter(|s| !s.trim().is_empty()) }} else {{ None }}.or_else(|| if !DB_READING_DEFAULT_URL.is_empty() {{ Some(DB_READING_DEFAULT_URL.to_string()) }} else {{ None }});");
+    let _ = writeln!(out, "    let read_pool = if let Some(ref rt) = reading_target {{");
+    let _ = writeln!(out, "        let r_opts = rt.parse::<::sqlx::mysql::MySqlConnectOptions>().map_err(|e| format!(\"mysql read replica options: {{e}}\" ))?.disable_statement_logging();");
+    let _ = writeln!(out, "        Some(::sqlx::mysql::MySqlPoolOptions::new().max_connections(DB_READING_DEFAULT_POOL.clamp(1, 256)).test_before_acquire(false).idle_timeout(Some(std::time::Duration::from_secs(300))).max_lifetime(Some(std::time::Duration::from_secs(1800))).connect_with(r_opts).await.map_err(|e| format!(\"mysql read replica connect: {{e}}\" ))?)");
+    let _ = writeln!(out, "    }} else {{ None }};");
     let _ = writeln!(out, "    Ok(DbHandle {{");
     let _ = writeln!(out, "        pool,");
+    let _ = writeln!(out, "        read_pool,");
     let _ = writeln!(out, "        adapter: DB_ADAPTER,");
     let _ = writeln!(out, "        target,");
+    let _ = writeln!(out, "        reading_target,");
     let _ = writeln!(out, "        migrations_dir: MIGRATIONS_DIR,");
     let _ = writeln!(out, "        applied_migrations: Vec::new(),");
     let _ = writeln!(out, "        prepared_queries: 0,");
@@ -222,11 +246,47 @@ pub(crate) fn emit_mysql_runtime(
             };
             let _ = writeln!(out, "        {}: {expr},", f.name);
         }
+        for h in &rec.hydrated_fields {
+            let _ = writeln!(out, "        {}: Vec::new(),", h.name);
+        }
+        let _ = writeln!(out, "    }})");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+        let snake = to_snake(&rec.name);
+        let cols_p = if rec.fields.is_empty() { "_cols" } else { "cols" };
+        let idx_p = if rec.fields.is_empty() { "_idx" } else { "idx" };
+        let _ = writeln!(out, "#[allow(dead_code)]");
+        let _ = writeln!(out, "struct RowIdx{} {{", rec.name);
+        for f in &rec.fields { let _ = writeln!(out, "    {}: usize,", f.name); }
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "impl RowIdx{} {{", rec.name);
+        let _ = writeln!(out, "    #[allow(dead_code)]");
+        let _ = writeln!(out, "    fn from_cols({cols_p}: &[::sqlx::mysql::MySqlColumn]) -> Result<Self, String> {{");
+        let _ = writeln!(out, "        Ok(Self {{");
+        for f in &rec.fields { let _ = writeln!(out, "            {}: db_col_ordinal(cols, {})?,", f.name, rust_str_lit(&f.name)); }
+        let _ = writeln!(out, "        }})");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "#[allow(dead_code)]");
+        let _ = writeln!(out, "fn decode_row_{snake}_idx({row_param}: &::sqlx::mysql::MySqlRow, {idx_p}: &RowIdx{}) -> Result<{}, ::sqlx::Error> {{", rec.name, rec.name);
+        let _ = writeln!(out, "    Ok({} {{", rec.name);
+        for f in &rec.fields {
+            let expr = crate::emit_model_mysql::mysql_owned_field_expr(f, &format!("idx.{}", f.name));
+            let _ = writeln!(out, "        {}: {expr},", f.name);
+        }
+        for h in &rec.hydrated_fields { let _ = writeln!(out, "        {}: Vec::new(),", h.name); }
         let _ = writeln!(out, "    }})");
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
     }
     emit_mysql_model_decoders(ir, out);
+    let hydrated_recs: BTreeSet<&str> = ir.records.iter().filter(|r| !r.hydrated_fields.is_empty()).map(|r| r.name.as_str()).collect();
+    let query_map: BTreeMap<&str, &crate::ir::QuerySpec> = ir.queries.iter().map(|q| (q.name.as_str(), q)).collect();
+    for rec in &ir.records {
+        if !rec.hydrated_fields.is_empty() {
+            crate::emit_hydrate::emit_async_hydrate_fn(rec, &query_map, out);
+        }
+    }
 
     for (idx, q) in ir.queries.iter().enumerate() {
         let (const_name, order) = &q_binds[idx];
@@ -254,6 +314,18 @@ pub(crate) fn emit_mysql_runtime(
                 };
                 let _ = writeln!(out, "    {dec}.map_err(|e| format!(\"query `{}` decode: {{e}}\" ))", q.name);
             }
+            QueryReturn::OptionalScalar(s) => {
+                let dec = match s {
+                    ScalarType::String => "db_get_opt_string(&row, 0usize)".to_string(),
+                    ScalarType::Bool => "db_get_opt_bool(&row, 0usize)".to_string(),
+                    ScalarType::F64 => "db_get_opt_f64(&row, 0usize)".to_string(),
+                    ScalarType::I64 | ScalarType::I32 => format!("::sqlx::Row::try_get::<Option<{}>, _>(&row, 0usize)", s.as_rust()),
+                };
+                let _ = writeln!(out, "    match q.fetch_optional(exec).await.map_err(|e| format!(\"query `{}`: {{e}}\" ))? {{", q.name);
+                let _ = writeln!(out, "        Some(row) => {dec}.map_err(|e| format!(\"query `{}` decode: {{e}}\" )),", q.name);
+                let _ = writeln!(out, "        None => Ok(None),");
+                let _ = writeln!(out, "    }}");
+            }
             QueryReturn::Record(rec) => {
                 let _ = writeln!(out, "    let row = q.fetch_one(exec).await.map_err(|e| format!(\"query `{}`: {{e}}\" ))?;", q.name);
                 let _ = writeln!(out, "    decode_row_{}(&row).map_err(|e| format!(\"query `{}` decode: {{e}}\" ))", to_snake(rec), q.name);
@@ -266,14 +338,40 @@ pub(crate) fn emit_mysql_runtime(
             }
             QueryReturn::ListRecord(rec) => {
                 let _ = writeln!(out, "    let rows = q.fetch_all(exec).await.map_err(|e| format!(\"query `{}`: {{e}}\" ))?;", q.name);
-                let _ = writeln!(out, "    rows.iter().map(decode_row_{}).collect::<Result<Vec<_>, _>>().map_err(|e| format!(\"query `{}` decode: {{e}}\" ))", to_snake(rec), q.name);
+                let _ = writeln!(out, "    if rows.is_empty() {{ return Ok(Vec::new()); }}");
+                let _ = writeln!(out, "    let __idx = RowIdx{rec}::from_cols(::sqlx::Row::columns(&rows[0])).map_err(|e| format!(\"query `{}` decode: {{e}}\" ))?;", q.name);
+                let _ = writeln!(out, "    let mut out = Vec::with_capacity(rows.len());");
+                let _ = writeln!(out, "    for r in &rows {{ out.push(decode_row_{}_idx(r, &__idx).map_err(|e| format!(\"query `{}` decode: {{e}}\" ))?); }}", to_snake(rec), q.name);
+                let _ = writeln!(out, "    Ok(out)");
             }
         }
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
+        let is_write = q.effects.contains(&r2r_core::reflect::Effect::DbWrite);
+        let pool_expr = if is_write { "handle.write_pool()" } else { "handle.pool_for(current_db_role())" };
         let _ = writeln!(out, "pub async fn {}(handle: &DbHandle{params_sig}) -> Result<{ret_ty}, String> {{", q.name);
+        if is_write { let _ = writeln!(out, "    guard_write_role(current_db_role())?;"); }
         emit_otel_async_open(out, &ret_ty, enable_otel);
-        let _ = writeln!(out, "    {}_on_tx(&handle.pool{params_arg}).await", q.name);
+        match &q.returns {
+            QueryReturn::Record(rec) if hydrated_recs.contains(rec.as_str()) => {
+                let _ = writeln!(out, "    let mut row = {}_on_tx({pool_expr}{params_arg}).await?;", q.name);
+                let _ = writeln!(out, "    hydrate_{}(handle, &mut row).await?;", to_snake(rec));
+                let _ = writeln!(out, "    Ok(row)");
+            }
+            QueryReturn::OptionalRecord(rec) if hydrated_recs.contains(rec.as_str()) => {
+                let _ = writeln!(out, "    let mut opt = {}_on_tx({pool_expr}{params_arg}).await?;", q.name);
+                let _ = writeln!(out, "    if let Some(row) = opt.as_mut() {{ hydrate_{}(handle, row).await?; }}", to_snake(rec));
+                let _ = writeln!(out, "    Ok(opt)");
+            }
+            QueryReturn::ListRecord(rec) if hydrated_recs.contains(rec.as_str()) => {
+                let _ = writeln!(out, "    let mut out = {}_on_tx({pool_expr}{params_arg}).await?;", q.name);
+                let _ = writeln!(out, "    for row in &mut out {{ hydrate_{}(handle, row).await?; }}", to_snake(rec));
+                let _ = writeln!(out, "    Ok(out)");
+            }
+            _ => {
+                let _ = writeln!(out, "    {}_on_tx({pool_expr}{params_arg}).await", q.name);
+            }
+        }
         emit_otel_async_close(out, "mysql", &q.name, enable_otel);
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
@@ -283,9 +381,10 @@ pub(crate) fn emit_mysql_runtime(
                 if let Some(fields) = rec_map.get(rec.as_str()) {
                     let _ = writeln!(out, "pub async fn for_each_{}_ref<F>(handle: &DbHandle{params_sig}, mut f: F) -> Result<(), String>", q.name);
                     let _ = writeln!(out, "where F: FnMut(&{rec}Ref<'_>) -> Result<(), String> {{");
+                    if is_write { let _ = writeln!(out, "    guard_write_role(current_db_role())?;"); }
                     emit_otel_async_open(out, "()", enable_otel);
                     emit_mysql_query_bind(const_name, &q.args, order, out);
-                    let _ = writeln!(out, "    let rows = q.fetch_all(&handle.pool).await.map_err(|e| format!(\"query `{}`: {{e}}\" ))?;", q.name);
+                    let _ = writeln!(out, "    let rows = q.fetch_all({pool_expr}).await.map_err(|e| format!(\"query `{}`: {{e}}\" ))?;", q.name);
                     let _ = writeln!(out, "    if !rows.is_empty() {{");
                     let _ = writeln!(out, "        let cols = ::sqlx::Row::columns(&rows[0]);");
                     emit_mysql_hoist_ordinals(fields, "", "v_", "        ", out);
@@ -312,9 +411,10 @@ pub(crate) fn emit_mysql_runtime(
                 if let Some(fields) = rec_map.get(rec.as_str()) {
                     let _ = writeln!(out, "pub async fn with_{}_ref<R, F>(handle: &DbHandle{params_sig}, f: F) -> Result<R, String>", q.name);
                     let _ = writeln!(out, "where F: FnOnce(&{rec}Ref<'_>) -> Result<R, String> {{");
+                    if is_write { let _ = writeln!(out, "    guard_write_role(current_db_role())?;"); }
                     emit_otel_async_open(out, "R", enable_otel);
                     emit_mysql_query_bind(const_name, &q.args, order, out);
-                    let _ = writeln!(out, "    let row = q.fetch_one(&handle.pool).await.map_err(|e| format!(\"query `{}`: {{e}}\" ))?;", q.name);
+                    let _ = writeln!(out, "    let row = q.fetch_one({pool_expr}).await.map_err(|e| format!(\"query `{}`: {{e}}\" ))?;", q.name);
                     let _ = writeln!(out, "    let row = &row;");
                     let _ = writeln!(out, "    let cols = ::sqlx::Row::columns(row);");
                     emit_mysql_hoist_ordinals(fields, "", "v_", "    ", out);
@@ -337,9 +437,10 @@ pub(crate) fn emit_mysql_runtime(
                 if let Some(fields) = rec_map.get(rec.as_str()) {
                     let _ = writeln!(out, "pub async fn with_{}_ref<R, F>(handle: &DbHandle{params_sig}, f: F) -> Result<Option<R>, String>", q.name);
                     let _ = writeln!(out, "where F: FnOnce(&{rec}Ref<'_>) -> Result<R, String> {{");
+                    if is_write { let _ = writeln!(out, "    guard_write_role(current_db_role())?;"); }
                     emit_otel_async_open(out, "Option<R>", enable_otel);
                     emit_mysql_query_bind(const_name, &q.args, order, out);
-                    let _ = writeln!(out, "    match q.fetch_optional(&handle.pool).await.map_err(|e| format!(\"query `{}`: {{e}}\" ))? {{", q.name);
+                    let _ = writeln!(out, "    match q.fetch_optional({pool_expr}).await.map_err(|e| format!(\"query `{}`: {{e}}\" ))? {{", q.name);
                     let _ = writeln!(out, "        None => Ok(None),");
                     let _ = writeln!(out, "        Some(ref row) => {{");
                     let _ = writeln!(out, "            let cols = ::sqlx::Row::columns(row);");
@@ -361,7 +462,7 @@ pub(crate) fn emit_mysql_runtime(
                     let _ = writeln!(out);
                 }
             }
-            QueryReturn::Scalar(_) => {}
+            QueryReturn::Scalar(_) | QueryReturn::OptionalScalar(_) => {}
         }
     }
 
@@ -384,14 +485,16 @@ pub(crate) fn emit_mysql_runtime(
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
         let _ = writeln!(out, "pub async fn {}(handle: &DbHandle{params_sig}) -> Result<u64, String> {{", ex.name);
+        let _ = writeln!(out, "    guard_write_role(current_db_role())?;");
         emit_otel_async_open(out, "u64", enable_otel);
-        let _ = writeln!(out, "    {}_on_tx(&handle.pool{params_arg}).await", ex.name);
+        let _ = writeln!(out, "    {}_on_tx(handle.write_pool(){params_arg}).await", ex.name);
         emit_otel_async_close(out, "mysql", &ex.name, enable_otel);
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
     }
 
-    emit_mysql_model_fns(model_plans, enable_otel, out);
+    emit_mysql_model_fns(ir, model_plans, enable_otel, out);
+    crate::emit_model_partial_update::emit_mysql_model_partial_updates(ir, enable_otel, out);
 }
 
 fn emit_mysql_query_bind(const_name: &str, args: &[QueryArgSpec], order: &[String], out: &mut String) {

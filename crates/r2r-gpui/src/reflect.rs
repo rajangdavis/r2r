@@ -17,6 +17,7 @@ pub fn format_dsl_type(ty: &Type) -> String {
             format!("result<{}, {}>", format_dsl_type(ok), format_dsl_type(err))
         }
         Type::Struct(name) | Type::Opaque(name) | Type::TaggedEnum(name) => name.clone(),
+        Type::Secret(k) => k.as_dsl().to_string(),
         Type::Newtype { name, .. } => name.clone(),
         Type::Enum { name, .. } => name.clone(),
         Type::Nil | Type::Unit => "()".to_string(),

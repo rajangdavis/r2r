@@ -43,11 +43,16 @@ const CRYPTO_RUNTIME_BODY: &str = r##"struct WebKeys {
 }
 
 static WEB_KEYS: std::sync::OnceLock<WebKeys> = std::sync::OnceLock::new();
-static WEB_SECRET_RAW: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+static WEB_SECRET_RAW: std::sync::OnceLock<std::sync::RwLock<Option<zeroize::Zeroizing<Vec<u8>>>>> = std::sync::OnceLock::new();
 
 /// Return the initialized raw secret bytes for Rails 7 PBKDF2 cookie signing.
-pub fn web_secret_bytes() -> Option<&'static [u8]> {
-    WEB_SECRET_RAW.get().map(|v| v.as_slice())
+pub fn web_secret_bytes() -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    WEB_SECRET_RAW
+        .get()?
+        .read()
+        .ok()?
+        .as_ref()
+        .map(|v| zeroize::Zeroizing::new(v.to_vec()))
 }
 
 struct KeyLen32;
@@ -58,15 +63,15 @@ impl ring::hkdf::KeyType for KeyLen32 {
     }
 }
 
-fn hkdf_derive_32(secret: &[u8], salt_bytes: &[u8], info: &[u8]) -> Result<[u8; 32], String> {
+fn hkdf_derive_32(secret: &[u8], salt_bytes: &[u8], info: &[u8]) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
     let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, salt_bytes);
     let prk = salt.extract(secret);
     let info_arr: [&[u8]; 1] = [info];
     let okm = prk
         .expand(&info_arr, KeyLen32)
         .map_err(|_| "failed to expand HKDF key".to_string())?;
-    let mut out = [0u8; 32];
-    okm.fill(&mut out)
+    let mut out = zeroize::Zeroizing::new([0u8; 32]);
+    okm.fill(&mut *out)
         .map_err(|_| "failed to fill HKDF key".to_string())?;
     Ok(out)
 }
@@ -79,26 +84,29 @@ pub fn init_web_keys_from_bytes(secret: &[u8]) -> Result<(), String> {
             secret.len()
         ));
     }
-    let sign_raw = hkdf_derive_32(secret, b"trax:cookie-sign:v1", b"hmac-sha256")?;
-    let enc_raw = hkdf_derive_32(secret, b"trax:cookie-enc:v1", b"aes-256-gcm")?;
-    let sign_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &sign_raw);
-    let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &enc_raw)
+    let sign_raw = hkdf_derive_32(secret, b"sokuryu:cookie-sign:v1", b"hmac-sha256")?;
+    let enc_raw = hkdf_derive_32(secret, b"sokuryu:cookie-enc:v1", b"aes-256-gcm")?;
+    let sign_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &*sign_raw);
+    let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &*enc_raw)
         .map_err(|_| "failed to build AES-256-GCM key".to_string())?;
     let enc_key = ring::aead::LessSafeKey::new(unbound);
-    let _ = WEB_SECRET_RAW.set(secret.to_vec());
+    let lock = WEB_SECRET_RAW.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut g) = lock.write() {
+        *g = Some(zeroize::Zeroizing::new(secret.to_vec()));
+    }
     let _ = WEB_KEYS.set(WebKeys { sign_key, enc_key });
     Ok(())
 }
 
 /// Initialize process-wide cookie signing & encryption keys from `WEB_SECRET_ENV` (fail-closed).
 pub fn init_web_keys() -> Result<(), String> {
-    let secret = match std::env::var(WEB_SECRET_ENV) {
+    let secret = zeroize::Zeroizing::new(match std::env::var(WEB_SECRET_ENV) {
         Ok(v) if !v.is_empty() => v,
         _ => match WEB_SECRET_DEFAULT {
             Some(d) => d.to_string(),
             None => return Err(format!("missing required secret env var {WEB_SECRET_ENV}")),
         },
-    };
+    });
     init_web_keys_from_bytes(secret.as_bytes())
 }
 
@@ -211,11 +219,13 @@ pub fn encrypt_cookie_value(name: &str, value: &str) -> Option<String> {
 /// Decrypt an AES-256-GCM cookie bound to AAD `"cookie:{name}"`. Returns `None` on any tamper or mismatch.
 pub fn decrypt_cookie_value(name: &str, raw: &str) -> Option<String> {
     let keys = WEB_KEYS.get()?;
-    let mut buf = base64::Engine::decode(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        raw.as_bytes(),
-    )
-    .ok()?;
+    let mut buf = zeroize::Zeroizing::new(
+        base64::Engine::decode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            raw.as_bytes(),
+        )
+        .ok()?,
+    );
     if buf.len() < 12 + 16 {
         return None;
     }
@@ -224,13 +234,14 @@ pub fn decrypt_cookie_value(name: &str, raw: &str) -> Option<String> {
     let nonce = ring::aead::Nonce::assume_unique_for_key(nonce_bytes);
     let nb = name.as_bytes();
     let aad_len = 7 + nb.len();
-    let plain = if aad_len <= 128 {
+    let plain_len = if aad_len <= 128 {
         let mut aad_buf = [0u8; 128];
         aad_buf[..7].copy_from_slice(b"cookie:");
         aad_buf[7..aad_len].copy_from_slice(nb);
         keys.enc_key
             .open_in_place(nonce, ring::aead::Aad::from(&aad_buf[..aad_len]), &mut buf[12..])
             .ok()?
+            .len()
     } else {
         let mut aad_vec = Vec::with_capacity(aad_len);
         aad_vec.extend_from_slice(b"cookie:");
@@ -238,8 +249,10 @@ pub fn decrypt_cookie_value(name: &str, raw: &str) -> Option<String> {
         keys.enc_key
             .open_in_place(nonce, ring::aead::Aad::from(&aad_vec), &mut buf[12..])
             .ok()?
+            .len()
     };
-    String::from_utf8(plain.to_vec()).ok()
+    let plain = zeroize::Zeroizing::new(buf[12..12 + plain_len].to_vec());
+    std::str::from_utf8(&plain).ok().map(str::to_string)
 }
 
 pub fn read_raw_cookie<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
@@ -322,11 +335,16 @@ pub fn format_delete_cookie(name: &str, opts: &CookieOptions) -> String {
 #[derive(Default)]
 pub struct WebResponseBag {
     set_cookies: Vec<String>,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl WebResponseBag {
     pub fn new() -> Self {
-        Self { set_cookies: Vec::new() }
+        Self { set_cookies: Vec::new(), extra_headers: Vec::new() }
+    }
+
+    pub fn set_header(&mut self, name: String, value: String) {
+        self.extra_headers.push((name, value));
     }
 
     pub fn push_set_cookie(&mut self, header: String) {
@@ -360,6 +378,11 @@ impl WebResponseBag {
     }
 
     pub fn apply(self, mut res: axum::response::Response) -> axum::response::Response {
+        for (k, v) in self.extra_headers {
+            if let (Ok(hn), Ok(hv)) = (axum::http::header::HeaderName::from_bytes(k.as_bytes()), axum::http::header::HeaderValue::from_str(&v)) {
+                res.headers_mut().insert(hn, hv);
+            }
+        }
         for sc in self.set_cookies {
             if let Ok(val) = axum::http::HeaderValue::from_str(&sc) {
                 res.headers_mut().append(axum::http::header::SET_COOKIE, val);
@@ -476,13 +499,13 @@ impl FlashStore {
 
 const RAILS7_COOKIE_DISPATCH: &str = r##"
 pub fn sign_cookie_value(name: &str, value: &str) -> Option<String> {
-    Some(crate::rails_crypto::sign_rails7_cookie(web_secret_bytes()?, name, value))
+    Some(crate::rails_crypto::sign_rails7_cookie(&web_secret_bytes()?, name, value))
 }
 pub fn sign_cookie_value_with_max_age(name: &str, value: &str, max_age: Option<u64>) -> Option<String> {
-    Some(crate::rails_crypto::sign_rails7_cookie_with_exp(web_secret_bytes()?, name, value, max_age))
+    Some(crate::rails_crypto::sign_rails7_cookie_with_exp(&web_secret_bytes()?, name, value, max_age))
 }
 pub fn verify_signed_cookie(name: &str, raw: &str) -> Option<String> {
-    crate::rails_crypto::verify_rails7_cookie(web_secret_bytes()?, name, raw)
+    crate::rails_crypto::verify_rails7_cookie(&web_secret_bytes()?, name, raw)
 }
 pub fn sign_cookie_value_format(name: &str, value: &str, format: &str, max_age: Option<u64>) -> Option<String> {
     if format == "hmac" { sign_cookie_value_hmac(name, value) } else { sign_cookie_value_with_max_age(name, value, max_age) }
@@ -497,10 +520,10 @@ pub fn sign_cookie_value(name: &str, value: &str) -> Option<String> { sign_cooki
 pub fn sign_cookie_value_with_max_age(name: &str, value: &str, _max_age: Option<u64>) -> Option<String> { sign_cookie_value_hmac(name, value) }
 pub fn verify_signed_cookie(name: &str, raw: &str) -> Option<String> { verify_signed_cookie_hmac(name, raw) }
 pub fn sign_cookie_value_format(name: &str, value: &str, format: &str, max_age: Option<u64>) -> Option<String> {
-    if format == "rails7" { Some(crate::rails_crypto::sign_rails7_cookie_with_exp(web_secret_bytes()?, name, value, max_age)) } else { sign_cookie_value_hmac(name, value) }
+    if format == "rails7" { Some(crate::rails_crypto::sign_rails7_cookie_with_exp(&web_secret_bytes()?, name, value, max_age)) } else { sign_cookie_value_hmac(name, value) }
 }
 pub fn verify_signed_cookie_format(name: &str, raw: &str, format: &str) -> Option<String> {
-    if format == "rails7" { crate::rails_crypto::verify_rails7_cookie(web_secret_bytes()?, name, raw) } else { verify_signed_cookie_hmac(name, raw) }
+    if format == "rails7" { crate::rails_crypto::verify_rails7_cookie(&web_secret_bytes()?, name, raw) } else { verify_signed_cookie_hmac(name, raw) }
 }
 "##;
 

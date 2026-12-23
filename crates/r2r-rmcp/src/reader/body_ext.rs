@@ -1,6 +1,7 @@
 use crate::ir::{BindingSpec, CommandSpec, EnvSpec, ExternFnSpec, LoweredSnippet};
 use crate::reader::body_lower::compile_mcp_body;
 use crate::reader::commands::{lower_command_call_ext, lower_command_output_method, COMMAND_OUTPUT_TY};
+use crate::reader::secret_check::{check_block_secret_sinks, reject_ext_secret_args};
 use r2r_core::body::{BodyCompiler, BodyConfig, ExternSig, HelperSig};
 use r2r_core::diagnostic::CompileError;
 use r2r_core::domain::{BodyExtCtx, BodyExtension, ExtCall};
@@ -60,6 +61,7 @@ impl BodyExtension for RmcpBodyExt<'_> {
         ctx: &mut BodyExtCtx<'_>,
         call: &ExtCall<'_>,
     ) -> Result<Option<String>, CompileError> {
+        reject_ext_secret_args(ctx, call)?;
         match call.name {
             "notify" | "progress" | "log" => {
                 ctx.mark_async(format!("calls MCP `{}`", call.name));
@@ -117,6 +119,7 @@ impl BodyExtension for RmcpBodyExt<'_> {
         ctx: &mut BodyExtCtx<'_>,
         call: &ExtCall<'_>,
     ) -> Result<Option<(String, Type)>, CompileError> {
+        reject_ext_secret_args(ctx, call)?;
         match call.name {
             "cancelled?" => {
                 ctx.mark_context();
@@ -291,6 +294,7 @@ pub fn lower_mcp_block(
         return compile_mcp_body(ctx, block, params, expected_return);
     }
 
+    check_block_secret_sinks(ctx, block, &params, ctx.db_access)?;
     let ext = RmcpBodyExt { commands: ctx.commands, has_event_stream: ctx.has_event_stream };
     let mut config = BodyConfig::new(ctx.path, ctx.source, &ext)
         .with_params(params)

@@ -568,6 +568,7 @@ fn reflection_determinism_and_fips_pqc_passes() {
         forbid_impure_laws: true,
         fips_strict: true,
         pqc_strict: true,
+        release: false,
     };
     FipsStrictPass.check(&t1, &f1, &policy).expect("FipsStrictPass passes");
     PqcStrictPass.check(&t1, &f1, &policy).expect("PqcStrictPass passes");

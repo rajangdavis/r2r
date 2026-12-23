@@ -271,6 +271,7 @@ fn validate_ir(ir: &mut HtmlIr, path: &str) -> Result<(), CompileError> {
         }
         check_locals(path, "view", &view.name, view.line, &req, &view.locals)?;
     }
+    crate::secret_check::check_secrets(path, ir)?;
     validate_locales(path, ir)?;
     Ok(())
 }

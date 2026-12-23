@@ -1,60 +1,16 @@
 use crate::bindings_parse::{bad_at, parse_binding_source, BindingParseConfig};
+pub use crate::bindings_ty::{literal_fits, BindingLiteral, BindingTy};
 use crate::diagnostic::{CompileError, Diagnostic, Span};
 use crate::fragments::parent_dir;
 use crate::prism_util::ParsedFile;
-use crate::types::{camel_to_snake, is_snake, snake_to_camel, ScalarType, Type};
+use crate::types::{camel_to_snake, is_snake, snake_to_camel};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-/// Scalar or string-list type supported in DSL binding signatures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BindingTy {
-    String,
-    I64,
-    F64,
-    Bool,
-    StringList,
-}
-
-impl BindingTy {
-    pub fn rust_type(self) -> &'static str {
-        match self {
-            Self::String => "String",
-            Self::I64 => "i64",
-            Self::F64 => "f64",
-            Self::Bool => "bool",
-            Self::StringList => "Vec<String>",
-        }
-    }
-
-    pub fn dsl_name(self) -> &'static str {
-        match self {
-            Self::String => "string",
-            Self::I64 => "i64",
-            Self::F64 => "f64",
-            Self::Bool => "bool",
-            Self::StringList => "string_list",
-        }
-    }
-
-    pub fn to_core_type(self) -> Type {
-        match self {
-            Self::String => Type::Scalar(ScalarType::String),
-            Self::I64 => Type::Scalar(ScalarType::I64),
-            Self::F64 => Type::Scalar(ScalarType::F64),
-            Self::Bool => Type::Scalar(ScalarType::Bool),
-            Self::StringList => Type::List(Box::new(Type::Scalar(ScalarType::String))),
-        }
-    }
-}
-
-impl fmt::Display for BindingTy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.dsl_name())
-    }
+fn default_true() -> bool {
+    true
 }
 
 /// One typed parameter of a binding function.
@@ -62,6 +18,35 @@ impl fmt::Display for BindingTy {
 pub struct BindingParam<T = BindingTy> {
     pub name: String,
     pub ty: T,
+}
+
+/// One field of a typed binding `record :Name do ... end` struct.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingRecordField {
+    pub name: String,
+    pub ty: BindingTy,
+}
+
+/// Typed data record declared inside a binding module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingRecord {
+    pub name: String,
+    pub fields: Vec<BindingRecordField>,
+}
+
+/// Named opaque Rust handle type declared via `opaque :Name, type_rust: "..."`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingOpaque {
+    pub name: String,
+    pub rust_type: String,
+}
+
+/// Boot-time pooled/shared state handle declared via `state :name, type_rust: "...", init: "..."`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingState {
+    pub name: String,
+    pub rust_type: String,
+    pub init: String,
 }
 
 /// One binding method declared via `sig`, `rust`, and `def self.name`.
@@ -74,18 +59,10 @@ pub struct BindingFn {
     pub rust: String,
     pub effect: bool,
     pub fallible: bool,
+    #[serde(default)]
+    pub is_async: bool,
     pub cx: bool,
     pub background: bool,
-}
-
-/// Literal argument or expected output in a binding `example`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum BindingLiteral {
-    String(String),
-    I64(i64),
-    F64(String),
-    Bool(bool),
 }
 
 /// One binding `example` unit test.
@@ -109,9 +86,42 @@ pub struct BindingRustFile {
 pub struct BindingCrate {
     pub name: String,
     pub req: String,
+    #[serde(default = "default_true")]
+    pub default_features: bool,
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
-/// Parsed and validated `bindings/<name>.rb` declaration.
+impl BindingCrate {
+    /// Construct a crate dependency with default features enabled.
+    pub fn new(name: impl Into<String>, req: impl Into<String>) -> Self {
+        Self { name: name.into(), req: req.into(), default_features: true, features: Vec::new() }
+    }
+
+    /// Format the Cargo.toml dependency value string (inline table when features/default-features customized).
+    pub fn cargo_toml_value(&self) -> String {
+        if self.req.trim_start().starts_with('{') || (self.default_features && self.features.is_empty()) {
+            return self.req.clone();
+        }
+        let mut parts = vec![format!("version = {}", self.req)];
+        if !self.default_features {
+            parts.push("default-features = false".to_string());
+        }
+        if !self.features.is_empty() {
+            let feats: Vec<String> = self.features.iter().map(|f| crate::body::rust_string_literal(f)).collect();
+            parts.push(format!("features = [{}]", feats.join(", ")));
+        }
+        format!("{{ {} }}", parts.join(", "))
+    }
+
+    /// Return the unquoted semver requirement string when not a path dependency.
+    pub fn version_req(&self) -> Option<&str> {
+        let s = self.req.trim();
+        s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'))
+    }
+}
+
+/// Parsed and validated `bindings/<name>.{rbst,rb}` declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindingSpec {
     pub name: String,
@@ -119,6 +129,12 @@ pub struct BindingSpec {
     pub path: Option<String>,
     pub crates: Vec<BindingCrate>,
     pub rust_files: Vec<BindingRustFile>,
+    #[serde(default)]
+    pub states: Vec<BindingState>,
+    #[serde(default)]
+    pub records: Vec<BindingRecord>,
+    #[serde(default)]
+    pub opaques: Vec<BindingOpaque>,
     pub fns: BTreeMap<String, BindingFn>,
     pub examples: Vec<BindingExample>,
     pub connected: bool,
@@ -138,6 +154,18 @@ impl BindingSpec {
         self.fns.get(name)
     }
 
+    pub fn find_record(&self, name: &str) -> Option<&BindingRecord> {
+        self.records.iter().find(|r| r.name == name)
+    }
+
+    pub fn find_opaque(&self, name: &str) -> Option<&BindingOpaque> {
+        self.opaques.iter().find(|o| o.name == name)
+    }
+
+    pub fn find_state(&self, name: &str) -> Option<&BindingState> {
+        self.states.iter().find(|s| s.name == name)
+    }
+
     pub fn placeholder(name: String, line: usize) -> Self {
         let module_name = snake_to_camel(&name);
         Self {
@@ -146,6 +174,9 @@ impl BindingSpec {
             path: None,
             crates: Vec::new(),
             rust_files: Vec::new(),
+            states: Vec::new(),
+            records: Vec::new(),
+            opaques: Vec::new(),
             fns: BTreeMap::new(),
             examples: Vec::new(),
             connected: false,
@@ -172,7 +203,7 @@ pub fn validate_binding_name(diag_path: &str, name: &str, code: &str) -> Result<
     Ok(())
 }
 
-/// Locate, containment-check, and read `bindings/<name>.rb` from candidate binding root directories.
+/// Locate, containment-check, and read `bindings/<name>.rbst` (falling back to `.rb`) from candidate roots.
 pub fn read_binding_file(
     name: &str,
     candidate_roots: &[PathBuf],
@@ -182,13 +213,17 @@ pub fn read_binding_file(
     missing_hint: &str,
 ) -> Result<(String, String), CompileError> {
     let chosen = candidate_roots.iter().find_map(|bdir| {
-        let p = bdir.join(format!("{name}.rb"));
-        p.is_file().then(|| (bdir.clone(), p))
+        let rbst = bdir.join(format!("{name}.rbst"));
+        if rbst.is_file() {
+            return Some((bdir.clone(), rbst));
+        }
+        let rb = bdir.join(format!("{name}.rb"));
+        rb.is_file().then(|| (bdir.clone(), rb))
     });
     let Some((broot, path)) = chosen else {
         let primary = &candidate_roots[0];
         let where_msg = if primary.is_dir() {
-            format!("{} has no {name}.rb", primary.display())
+            format!("{} has no {name}.rbst or {name}.rb", primary.display())
         } else {
             format!("there is no bindings/ folder next to the app file (expected {})", primary.display())
         };
@@ -228,7 +263,7 @@ fn ensure_binding_contained(
     Ok(())
 }
 
-/// Load and parse `bindings/<name>.rb` relative to `caller_file_path` (falling back to `root_file_path`).
+/// Load and parse `bindings/<name>.{rbst,rb}` relative to `caller_file_path` (falling back to `root_file_path` and app root).
 #[allow(clippy::too_many_arguments)]
 pub fn load_binding(
     name: &str,
@@ -253,6 +288,18 @@ pub fn load_binding(
     let mut candidate_roots = vec![caller_dir.join("bindings")];
     if root_dir != caller_dir {
         candidate_roots.push(root_dir.join("bindings"));
+    }
+    if root_dir.file_name() == Some(OsStr::new("config")) {
+        if let Some(app_root) = root_dir.parent() {
+            let app_bindings = if app_root.as_os_str().is_empty() {
+                PathBuf::from("bindings")
+            } else {
+                app_root.join("bindings")
+            };
+            if !candidate_roots.contains(&app_bindings) {
+                candidate_roots.push(app_bindings);
+            }
+        }
     }
     let (display, src) = read_binding_file(
         name,

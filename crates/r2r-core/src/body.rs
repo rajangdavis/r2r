@@ -14,11 +14,17 @@ mod niceties_tests;
 mod result_enum;
 mod ruby_ergonomics;
 mod ruby_niceties;
+mod secret;
 mod stdlib;
+mod stdlib_cli_runtime;
 mod stdlib_proc_json;
+mod stdlib_json_fast;
 mod stdlib_json_runtime;
+mod stdlib_json_scan;
+mod stdlib_par;
 mod stdlib_runtime;
 mod stdlib_sqlite;
+mod stdlib_stream;
 mod struct_ops;
 mod stmts_expr;
 mod types;
@@ -29,7 +35,7 @@ pub use stdlib_runtime::emit_stdlib_runtime;
 pub use narrow::{extract_nil_check, unwrap_parens};
 pub use ruby_ergonomics::rust_string_literal;
 
-use crate::diagnostic::{CompileError, Diagnostic, LineIndex};
+use crate::diagnostic::{CompileError, Diagnostic, Fix, LineIndex, Related, Severity, Span};
 use crate::domain::{BodyExtension, NoopExtension};
 use crate::prism_util;
 use crate::regex_translate::{self, RegexFlags};
@@ -195,50 +201,37 @@ pub(crate) struct LoweredExpr {
     pub str_lit: Option<String>,
     pub int_lit: Option<i128>,
     pub is_never: bool,
+    pub(crate) source_var: Option<String>,
 }
 
 impl LoweredExpr {
     pub(crate) fn new(code: String, ty: Type, atomic: bool) -> Self {
         Self {
-            code,
-            ty,
-            atomic,
-            str_lit: None,
-            int_lit: None,
-            is_never: false,
+            code, ty, atomic, str_lit: None, int_lit: None, is_never: false, source_var: None,
         }
+    }
+
+    pub(crate) fn with_source_var(mut self, var: impl Into<String>) -> Self {
+        self.source_var = Some(var.into());
+        self
     }
 
     pub(crate) fn int_lit(code: String, val: i128) -> Self {
         Self {
-            code,
-            ty: Type::IntLit,
-            atomic: true,
-            str_lit: None,
-            int_lit: Some(val),
-            is_never: false,
+            code, ty: Type::IntLit, atomic: true, str_lit: None, int_lit: Some(val), is_never: false, source_var: None,
         }
     }
 
     pub(crate) fn str_lit(raw: String) -> Self {
         Self {
             code: format!("{}.to_string()", rust_string_literal(&raw)),
-            ty: Type::string(),
-            atomic: true,
-            str_lit: Some(raw),
-            int_lit: None,
-            is_never: false,
+            ty: Type::string(), atomic: true, str_lit: Some(raw), int_lit: None, is_never: false, source_var: None,
         }
     }
 
     pub(crate) fn never(code: String) -> Self {
         Self {
-            code,
-            ty: Type::Unit,
-            atomic: false,
-            str_lit: None,
-            int_lit: None,
-            is_never: true,
+            code, ty: Type::Unit, atomic: false, str_lit: None, int_lit: None, is_never: true, source_var: None,
         }
     }
 
@@ -283,6 +276,7 @@ pub struct BodyCompiler<'a, E: BodyExtension = NoopExtension> {
     pub(crate) loop_depth: usize,
     pub(crate) nav_counter: usize,
     pub(crate) method_state: MethodCompileState,
+    pub(crate) nil_origins: BTreeMap<String, (Span, String)>,
 }
 
 impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
@@ -309,6 +303,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             loop_depth: 0,
             nav_counter: 0,
             method_state: MethodCompileState::default(),
+            nil_origins: BTreeMap::new(),
         }
     }
     pub(crate) fn mark_effect(&mut self, mask: r2r_zero::EffectMask) {
@@ -349,6 +344,15 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         stmts: &ruby_prism::StatementsNode<'a>,
     ) -> Result<LoweredBody, CompileError> {
         let mut env: BTreeMap<String, Type> = self.config.params.iter().cloned().collect();
+        for (name, ty) in &env {
+            if matches!(ty, Type::Opt(_) | Type::Nil) {
+                self.record_nil_origin(
+                    name,
+                    &stmts.location(),
+                    format!("parameter `{name}` is nullable (`{}`) here", ty.rust_type()),
+                );
+            }
+        }
         self.finish_statements(stmts, &mut env)
     }
 
@@ -370,7 +374,8 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             ));
         }
         if let Some(ref want) = expected {
-            tail = self.coerce_expr(&stmts.location(), tail, want)?;
+            let tail_loc = stmts.body().iter().last().map(|n| n.location()).unwrap_or_else(|| stmts.location());
+            tail = self.coerce_expr(&tail_loc, tail, want)?;
         } else {
             tail.ty = types::finalize_inferred_type(default_int_lit(tail.ty));
         }
@@ -401,17 +406,21 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
     }
 
     fn build_block_env(
-        &self,
+        &mut self,
         block: &ruby_prism::BlockNode<'a>,
     ) -> Result<BTreeMap<String, Type>, CompileError> {
-        let param_map: BTreeMap<&str, &Type> = self
-            .config
-            .params
-            .iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .collect();
         let Some(params_node) = block.parameters() else {
-            return Ok(self.config.params.iter().cloned().collect());
+            let env: BTreeMap<String, Type> = self.config.params.iter().cloned().collect();
+            for (name, ty) in &env {
+                if matches!(ty, Type::Opt(_) | Type::Nil) {
+                    self.record_nil_origin(
+                        name,
+                        &block.opening_loc(),
+                        format!("parameter `{name}` is nullable (`{}`) here", ty.rust_type()),
+                    );
+                }
+            }
+            return Ok(env);
         };
         let Some(bp) = params_node.as_block_parameters_node() else {
             return Err(self.bad(&params_node.location(), "unsupported block parameters"));
@@ -437,14 +446,22 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 return Err(self.bad(&p.location(), "unsupported block parameter"));
             };
             let pname = String::from_utf8_lossy(req.name().as_slice()).into_owned();
-            if let Some(&ty) = param_map.get(pname.as_str()) {
-                env.insert(pname, ty.clone());
+            let found = self.config.params.iter().find(|(k, _)| k == &pname).map(|(_, t)| t.clone());
+            if let Some(ty) = found {
+                if matches!(ty, Type::Opt(_) | Type::Nil) {
+                    self.record_nil_origin(
+                        &pname,
+                        &req.location(),
+                        format!("parameter `{pname}` is nullable (`{}`) here", ty.rust_type()),
+                    );
+                }
+                env.insert(pname, ty);
             } else {
                 return Err(self.bad_suggest(
                     &req.location(),
                     format!("unknown parameter `{pname}`"),
                     &pname,
-                    param_map.keys().copied(),
+                    self.config.params.iter().map(|(k, _)| k.as_str()),
                 ));
             }
         }
@@ -561,6 +578,45 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             Some(word),
             candidates,
         )
+    }
+
+    pub(crate) fn record_nil_origin(&mut self, var: &str, loc: &ruby_prism::Location<'_>, reason: impl Into<String>) {
+        let span = prism_util::node_span(&self.index, self.config.source, loc);
+        self.nil_origins.insert(var.to_string(), (span, reason.into()));
+    }
+
+    pub(crate) fn clear_nil_origin(&mut self, var: &str) {
+        self.nil_origins.remove(var);
+    }
+
+    pub(crate) fn nil_origin_related(&self, var: Option<&str>) -> Vec<Related> {
+        let Some(name) = var else { return Vec::new(); };
+        let Some((span, msg)) = self.nil_origins.get(name) else { return Vec::new(); };
+        vec![Related {
+            path: self.config.path.to_string(),
+            line: span.line,
+            col: span.col,
+            message: msg.clone(),
+        }]
+    }
+
+    pub(crate) fn bad_with_context(
+        &self,
+        loc: &ruby_prism::Location<'_>,
+        message: impl Into<String>,
+        related: Vec<Related>,
+        fixes: Vec<Fix>,
+    ) -> CompileError {
+        let span = prism_util::node_span(&self.index, self.config.source, loc);
+        CompileError::from_diagnostic(Diagnostic {
+            path: Some(self.config.path.to_string()),
+            span: Some(span),
+            severity: Severity::Error,
+            code: Some("E-BODY".to_string()),
+            message: message.into(),
+            fixes,
+            related,
+        })
     }
 
     pub(crate) fn record_checked_op(&mut self, op_key: &str) {

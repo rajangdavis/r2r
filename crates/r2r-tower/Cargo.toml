@@ -2,10 +2,11 @@
 name = "r2r-tower"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 r2r-core = { path = "../r2r-core" }
+r2r-jiff = { path = "../r2r-jiff" }
 r2r-otel = { path = "../r2r-otel", features = ["dsl"] }
 ruby-prism.workspace = true
 serde.workspace = true

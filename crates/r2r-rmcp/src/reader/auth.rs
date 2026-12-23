@@ -291,17 +291,35 @@ fn parse_key_epoch(path: &str, source: &str, dsl: &DslCall<'_>) -> Result<KeyEpo
         }
     };
     let accept_previous = dsl.kw_get("accept_previous").and_then(prism_util::as_bool).unwrap_or(true);
-    let secret_env = dsl.kw_get("secret_env").and_then(prism_util::as_string).unwrap_or_else(|| "TRAX_AUTH_SECRET".to_string());
+    let secret_env = dsl.kw_get("secret_env").and_then(prism_util::as_string).unwrap_or_else(|| "SOKURYU_AUTH_SECRET".to_string());
     Ok(KeyEpochSpec { current, accept_previous, secret_env })
 }
 
 fn parse_token_ttl(path: &str, source: &str, dsl: &DslCall<'_>) -> Result<u64, CompileError> {
     let node = dsl.pos.first().or_else(|| dsl.kw_get("seconds")).or_else(|| dsl.kw_get("ttl"))
-        .ok_or_else(|| bad_loc(path, source, &dsl.loc, "E-AUTH-SYNTAX", "`token_ttl` requires positive seconds"))?;
-    let Some(v) = prism_util::as_i64(node).filter(|&n| n > 0) else {
-        return Err(bad_loc(path, source, &node.location(), "E-AUTH-SYNTAX", "`token_ttl` must be > 0"));
+        .ok_or_else(|| bad_loc(path, source, &dsl.loc, "E-AUTH-SYNTAX", "`token_ttl` requires positive seconds or a duration literal (e.g. `1.hour`)"))?;
+    let secs = if let Some(v) = prism_util::as_i64(node) {
+        v
+    } else {
+        match r2r_core::parse_duration_node(node) {
+            Ok(Some(lit)) => lit.secs_exact().ok_or_else(|| {
+                bad_loc(path, source, &node.location(), "E-AUTH-SYNTAX", "`token_ttl` requires whole seconds or a whole-second duration literal, not sub-second")
+            })?,
+            Ok(None) => {
+                return Err(bad_loc(path, source, &node.location(), "E-AUTH-SYNTAX", "`token_ttl` requires positive seconds or a duration literal (e.g. `3600` or `1.hour`)"));
+            }
+            Err(r2r_core::DurationError::Negative) => {
+                return Err(bad_loc(path, source, &node.location(), "E-AUTH-SYNTAX", "`token_ttl` must be > 0 seconds or a positive duration literal"));
+            }
+            Err(e) => {
+                return Err(bad_loc(path, source, &node.location(), "E-AUTH-SYNTAX", format!("`token_ttl` invalid duration literal: {e}")));
+            }
+        }
     };
-    Ok(v as u64)
+    if secs <= 0 {
+        return Err(bad_loc(path, source, &node.location(), "E-AUTH-SYNTAX", format!("`token_ttl` must be > 0 seconds or a positive duration literal (got `{secs}`)")));
+    }
+    Ok(secs as u64)
 }
 
 fn parse_rate_limit(path: &str, source: &str, dsl: &DslCall<'_>) -> Result<RateLimitSpec, CompileError> {
@@ -328,7 +346,7 @@ fn parse_oauth2(path: &str, source: &str, dsl: &DslCall<'_>) -> Result<OAuth2Spe
 }
 
 fn parse_stdio_auth(path: &str, source: &str, dsl: &DslCall<'_>) -> Result<(StdioAuthSpec, Vec<(String, usize, usize)>), CompileError> {
-    let env = dsl.kw_get("env").and_then(prism_util::as_string).unwrap_or_else(|| "TRAX_MCP_TOKEN".to_string());
+    let env = dsl.kw_get("env").and_then(prism_util::as_string).unwrap_or_else(|| "SOKURYU_MCP_TOKEN".to_string());
     let allow_unauthenticated = dsl.kw_get("allow_unauthenticated").and_then(prism_util::as_bool).unwrap_or(false);
     let scopes = match dsl.kw_entry("default_scopes") {
         None => Vec::new(),

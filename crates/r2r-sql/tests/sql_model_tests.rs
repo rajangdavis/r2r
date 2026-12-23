@@ -1,3 +1,4 @@
+use crate::common;
 use r2r_core::types::ScalarType;
 use r2r_sql::{
     emit_attachments_ddl, emit_db_rs, emit_model_attachments,
@@ -520,4 +521,131 @@ fn emit_db_rs_with_otel_instruments_model_queries_for_sqlite_and_mysql() {
         assert!(instrumented.contains(&format!(r#"__otel_db_finish(__otel_t0, "{system}", "for_each_list_chirps_with_author_ref", __otel_res)"#)));
         assert!(instrumented.contains(&format!(r#"__otel_db_finish(__otel_t0, "{system}", "upsert_all_authors", __otel_res)"#)));
     }
+}
+
+#[test]
+fn deferred_join_sql_shape_and_mysql_paginate_guards() {
+    let mut ir = r2r_sql::compile("deferred_join.rbst", CHIRPER_MODELS_DSL).expect("compile");
+    let f_author = vec![WhereFilter { column: "author_id".into(), op: FilterOp::Eq, param_name: "author_id".into(), ty: ScalarType::I64, table_alias: None, negated: false }];
+    let ord = vec![OrderClause { column: "id".into(), desc: true }];
+    ir.model_queries = vec![
+        ModelQuerySpec { fn_name: "paginate_chirps".into(), model: "Chirp".into(), kind: ModelQueryKind::Paginate { filters: f_author, order: ord.clone(), eager_load: Some("author".into()) }, line: 1 },
+        ModelQuerySpec { fn_name: "paginate_plain".into(), model: "Chirp".into(), kind: ModelQueryKind::Paginate { filters: vec![], order: ord.clone(), eager_load: None }, line: 2 },
+        ModelQuerySpec { fn_name: "list_paged".into(), model: "Chirp".into(), kind: ModelQueryKind::List { filters: vec![], order: ord.clone(), joins: vec![], distinct: false, has_limit: true, has_offset: true, reverse_rows: false, eager_load: Some("author".into()) }, line: 3 },
+        ModelQuerySpec { fn_name: "list_limit_only".into(), model: "Chirp".into(), kind: ModelQueryKind::List { filters: vec![], order: ord.clone(), joins: vec![], distinct: false, has_limit: true, has_offset: false, reverse_rows: false, eager_load: Some("author".into()) }, line: 4 },
+        ModelQuerySpec { fn_name: "list_distinct".into(), model: "Chirp".into(), kind: ModelQueryKind::List { filters: vec![], order: ord.clone(), joins: vec![], distinct: true, has_limit: true, has_offset: false, reverse_rows: false, eager_load: Some("author".into()) }, line: 5 },
+        ModelQuerySpec { fn_name: "list_unlimited".into(), model: "Chirp".into(), kind: ModelQueryKind::List { filters: vec![], order: ord, joins: vec![], distinct: false, has_limit: false, has_offset: false, reverse_rows: false, eager_load: Some("author".into()) }, line: 6 },
+    ];
+    let tail = " AS _r2r_page INNER JOIN chirps ON chirps.id = _r2r_page.id INNER JOIN authors AS author ON author.id = chirps.author_id ORDER BY chirps.id DESC";
+    for (adapter, tag, page_clause, lim_only) in [
+        (SqlAdapter::Sqlite, "SQLITE", "FROM (SELECT id FROM chirps WHERE author_id = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3)", format!("FROM (SELECT id FROM chirps ORDER BY id DESC LIMIT ?1){tail}")),
+        (SqlAdapter::Mysql, "MYSQL", "FROM (SELECT id FROM chirps WHERE author_id = ? ORDER BY id DESC LIMIT ? OFFSET ?)", "FROM chirps STRAIGHT_JOIN authors AS author ON author.id = chirps.author_id ORDER BY chirps.id DESC LIMIT ?".to_string()),
+        (SqlAdapter::Postgres, "PG", "FROM (SELECT id FROM chirps WHERE author_id = $1 ORDER BY id DESC LIMIT $2 OFFSET $3)", format!("FROM (SELECT id FROM chirps ORDER BY id DESC LIMIT $1){tail}")),
+    ] {
+        ir.database.as_mut().unwrap().adapter = adapter;
+        let db = emit_db_rs(&ir);
+        let line = |name: &str| db.lines().find(|l| l.contains(&format!("const SQL_{name}_{tag}:"))).expect(name).to_string();
+        assert!(line("PAGINATE_CHIRPS").contains(&format!("{page_clause}{tail}")), "{tag}: {}", line("PAGINATE_CHIRPS"));
+        assert!(!line("PAGINATE_PLAIN").contains("_r2r_page"));
+        assert!(line("LIST_PAGED").contains("_r2r_page") && line("LIST_PAGED").contains("OFFSET"));
+        assert!(line("LIST_LIMIT_ONLY").contains(&lim_only) && !line("LIST_LIMIT_ONLY").contains("OFFSET"));
+        assert!(!line("LIST_DISTINCT").contains("_r2r_page"));
+        assert!(!line("LIST_UNLIMITED").contains("_r2r_page"));
+        if adapter == SqlAdapter::Mysql {
+            let on_tx = db.split("pub async fn paginate_chirps_on_tx(").nth(1).unwrap().split("\n}\n").next().unwrap();
+            assert!(on_tx.contains("if total_count <= 0 || offset >= total_count {"));
+            assert!(!on_tx.contains("try_join!"));
+            let pfn = db.split("pub async fn paginate_chirps(").nth(1).unwrap().split("\n}\n").next().unwrap();
+            assert!(pfn.contains("::tokio::try_join!("));
+            assert!(!pfn.contains(".acquire().await"));
+            assert!(!pfn.contains("paginate_chirps_on_tx("));
+            let fe = db.split("pub async fn for_each_paginate_chirps_ref").nth(1).unwrap().split("\n}\n").next().unwrap();
+            assert!(fe.contains("::tokio::try_join!("));
+            assert!(!fe.contains(".acquire().await"));
+            assert!(fe.contains("if !rows.is_empty() {"));
+        }
+    }
+    ir.database.as_mut().unwrap().adapter = SqlAdapter::Sqlite;
+    ir.schema.as_mut().unwrap().tables.iter_mut().find(|t| t.name == "chirps").unwrap().columns.iter_mut().find(|c| c.name == "author_id").unwrap().nullable = true;
+    assert!(!emit_db_rs(&ir).contains("_r2r_page"), "nullable FK must not use deferred join");
+}
+
+#[test]
+fn sqlite_deferred_join_paginate_runtime_oracle() {
+    let mut ir = r2r_sql::compile("sqlite_dj.rbst", CHIRPER_MODELS_DSL).expect("compile");
+    ir.model_queries = vec![ModelQuerySpec {
+        fn_name: "paginate_chirps".into(), model: "Chirp".into(), line: 1,
+        kind: ModelQueryKind::Paginate {
+            filters: vec![WhereFilter { column: "author_id".into(), op: FilterOp::Eq, param_name: "author_id".into(), ty: ScalarType::I64, table_alias: None, negated: false }],
+            order: vec![OrderClause { column: "id".into(), desc: true }], eager_load: Some("author".into()),
+        },
+    }];
+    let db_rs = emit_db_rs(&ir);
+    let main_rs = r##"mod db; use std::future::Future; use std::pin::pin; use std::task::{Context, Poll, Waker};
+fn block_on<F: Future>(f: F) -> F::Output { let mut cx = Context::from_waker(Waker::noop()); match pin!(f).poll(&mut cx) { Poll::Ready(v) => v, Poll::Pending => panic!() } }
+fn main() {
+    let mut h = db::open_db_at(":memory:", 1).unwrap(); block_on(db::run_migrations(&mut h)).unwrap(); block_on(db::prepare_all_queries(&mut h)).unwrap();
+    block_on(db::db_tx_async(&h, |c| { c.execute_batch("INSERT INTO authors (id, username, role, created_at, updated_at) VALUES (1, 'alice', 'user', 't', 't'), (2, 'bob', 'user', 't', 't'); INSERT INTO chirps (id, text, author_id, created_at, updated_at) VALUES (1, 'a1', 1, 't', 't'), (2, 'a2', 1, 't', 't'), (3, 'a3', 1, 't', 't'), (4, 'b1', 2, 't', 't'), (5, 'a4', 1, 't', 't');").map_err(|e| e.to_string()) })).unwrap();
+    let p = db::PaginateChirpsParams { author_id: 1 };
+    let p1 = block_on(db::paginate_chirps(&h, &p, 1, 2)).unwrap();
+    assert_eq!(p1.meta.total_count, 4); assert_eq!(p1.meta.total_pages, 2); assert_eq!(p1.items.iter().map(|c| c.id).collect::<Vec<_>>(), vec![5, 3]); assert!(p1.items.iter().all(|c| c.author.username == "alice"));
+    let p2 = block_on(db::paginate_chirps(&h, &p, 2, 2)).unwrap(); assert_eq!(p2.items.iter().map(|c| c.id).collect::<Vec<_>>(), vec![2, 1]);
+    let p3 = block_on(db::paginate_chirps(&h, &p, 3, 2)).unwrap(); assert!(p3.items.is_empty()); assert_eq!(p3.meta.total_count, 4);
+    let mut seen = Vec::new();
+    let meta = block_on(db::for_each_paginate_chirps_ref(&h, &p, 1, 2, |r| { assert_eq!(r.author.username, "alice"); seen.push(r.id); Ok(()) })).unwrap();
+    assert_eq!(seen, vec![5, 3]); assert_eq!(meta.total_count, 4);
+    block_on(db::for_each_paginate_chirps_ref(&h, &p, 3, 2, |_| panic!("unexpected row"))).unwrap();
+}"##;
+    let dir = std::env::temp_dir().join(format!("r2r_sql_dj_oracle_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"dj_oracle\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nrusqlite = { version = \"0.42\", features = [\"bundled\", \"hooks\"] }\nserde = { version = \"1\", features = [\"derive\"] }\n").unwrap();
+    std::fs::write(dir.join("src/db.rs"), db_rs).unwrap(); std::fs::write(dir.join("src/main.rs"), main_rs).unwrap();
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR").map(|d| std::path::PathBuf::from(d).join("r2r_sql_emitted_shared")).unwrap_or_else(|| std::env::temp_dir().join("r2r_sql_emitted_shared"));
+    let out = std::process::Command::new("cargo").args(["run", "--offline", "--manifest-path"]).arg(dir.join("Cargo.toml")).arg("--target-dir").arg(&target_dir).env("RUSTFLAGS", "-Dwarnings").output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "dj oracle failed: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn postgres_paginate_uses_try_join_and_compiles_with_rustc() {
+    let dsl = r##"sql "pg_paginate_users", version: "0.1.0" do
+  database :postgres, url: "postgres://u@127.0.0.1:5432/app", env: "DATABASE_URL", pool: 4
+  table :users do
+    column :id, :i64, primary_key: true
+    column :username, :string, limit: 255, null: false
+  end
+  model :User, table: :users do
+  end
+end"##;
+    let mut ir = r2r_sql::compile("pg_paginate_users.rbst", dsl).expect("compile");
+    ir.model_queries = vec![ModelQuerySpec {
+        fn_name: "paginate_users".into(),
+        model: "User".into(),
+        kind: ModelQueryKind::Paginate {
+            filters: vec![WhereFilter {
+                column: "username".into(),
+                op: FilterOp::Eq,
+                param_name: "username".into(),
+                ty: ScalarType::String,
+                table_alias: None,
+                negated: false,
+            }],
+            order: vec![OrderClause { column: "id".into(), desc: true }],
+            eager_load: None,
+        },
+        line: 1,
+    }];
+    let pg_db = emit_db_rs(&ir);
+    let on_tx = pg_db.split("pub async fn paginate_users_on_tx(").nth(1).unwrap().split("\n}\n").next().unwrap();
+    assert!(on_tx.contains("q.fetch_one(&mut *conn)"));
+    assert!(on_tx.contains("q.fetch_all(&mut *conn)"));
+    assert!(!on_tx.contains("try_join!"));
+    let pfn = pg_db.split("pub async fn paginate_users(").nth(1).unwrap().split("\n}\n").next().unwrap();
+    assert!(pfn.contains("::tokio::try_join!("));
+    assert!(!pfn.contains(".acquire().await"));
+    assert!(!pfn.contains("paginate_users_on_tx("));
+    let fe = pg_db.split("pub async fn for_each_paginate_users_ref<").nth(1).unwrap().split("\n}\n").next().unwrap();
+    assert!(fe.contains("::tokio::try_join!("));
+    assert!(!fe.contains(".acquire().await"));
+    common::check_unmodified_db_with_serde_proc_macro("postgres_paginate_try_join", &pg_db, "sqlx", common::SQLX_STUB, None);
 }

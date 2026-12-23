@@ -72,6 +72,7 @@ const WORKSPACE_CRATES: &[&str] = &[
     "r2r-core",
     "r2r-clap",
     "r2r-jiff",
+    "r2r-i18n",
     "r2r-glsl",
     "r2r-fframes",
     "r2r-gpui",
@@ -79,6 +80,7 @@ const WORKSPACE_CRATES: &[&str] = &[
     "r2r-rmcp",
     "r2r-hyper",
     "r2r-tower",
+    "r2r-record",
     "r2r-sql",
     "r2r-html",
     "r2r-jobs",
@@ -131,19 +133,22 @@ fn gitignore_excludes_target_and_build_artifacts() {
 }
 
 #[test]
-fn license_is_verbatim_agpl_v3() {
+fn license_is_mitnco_1_0() {
     let root = repo_root();
     let lic = fs::read_to_string(root.join("LICENSE")).expect("read LICENSE");
     let head: String = lic.chars().take(512).collect();
-    assert!(head.contains("GNU AFFERO GENERAL PUBLIC LICENSE"));
-    assert!(head.contains("Version 3, 19 November 2007"));
+    assert!(head.contains("MIT + NO CLAUDE / NO OPENAI License (MITNCO-1.0)"));
+    assert!(head.contains("SPDX-License-Identifier: LicenseRef-MITNCO-1.0"));
+    assert!(head.contains("Copyright (c) 2026 Rajan Gordon Davis"));
+    assert!(lic.contains("Anthropic, PBC"));
+    assert!(lic.contains("OpenAI, Inc."));
 }
 
 #[test]
 fn readme_contains_exact_license_notice_all_domains_and_passes_scrub() {
     let root = repo_root();
     let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
-    let notice = "GNU Affero General Public License, version 3 only (`AGPL-3.0-only`).\n\nNote: This license applies strictly to `r2r-core` and the official DSL crates. Generated Rust source code, compiler-injected boilerplate/shims, and compiled binaries produced by `r2r` carry no AGPL restrictions from `r2r` and may be licensed however you choose (subject to your own code and the licenses of the underlying Rust crates).";
+    let notice = "MIT + NO CLAUDE / NO OPENAI License (MITNCO-1.0) (`LicenseRef-MITNCO-1.0`).\n\nNote: This license applies strictly to `r2r-core` and the official DSL crates. Generated Rust source code, compiler-injected boilerplate/shims, and compiled binaries produced by `r2r` carry no license restrictions from `r2r` and may be licensed however you choose (subject to your own code and the licenses of the underlying Rust crates).";
     assert!(readme.contains(notice), "README.md missing exact license notice");
 
     for domain in CANONICAL_DOMAINS {
@@ -183,7 +188,9 @@ fn dockerfiles_native_and_fips_posture() {
     assert!(fips.contains("doctor --fips --pqc"));
     assert!(fips.contains("FROM gcr.io/distroless/cc-debian12:nonroot"));
     assert!(fips.contains("R2R_FIPS=strict"));
-    assert!(fips.contains("OPENSSL_FORCE_FIPS_MODE=1"));
+    assert!(fips.contains("R2R_PQC=strict"));
+    assert!(!fips.contains("OPENSSL_FORCE_FIPS_MODE"), "Dockerfile.fips must not set inert OPENSSL_FORCE_FIPS_MODE");
+    assert!(!fips.contains("AWS_LC_FIPS_MODE"), "Dockerfile.fips must not set inert AWS_LC_FIPS_MODE");
     assert!(fips.contains("ENTRYPOINT [\"/usr/local/bin/r2r\"]"));
 }
 

@@ -53,7 +53,8 @@ pub fn merge_locals(body: &str, names: &[String]) -> String {
         let content = &rest[brace_abs + 1..close_abs];
         let mut entries: Vec<String> = content.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         for n in names {
-            let present = entries.iter().any(|e| e.split(':').next().map(|k| k.trim()) == Some(n.as_str()));
+            let present = entries.iter().any(|e| e.split(':').next().map(|k| k.trim()) == Some(n.as_str()))
+                || body.contains(&format!("@{n} ="));
             if !present { entries.push(format!("{n}: {n}")); }
         }
         if !entries.is_empty() {
@@ -106,6 +107,19 @@ pub fn singularize(word: &str) -> String {
         if !stem.is_empty() && !stem.ends_with('s') { return stem.to_string(); }
     }
     word.to_string()
+}
+
+pub fn pluralize(word: &str) -> String {
+    let (prefix, leaf) = match word.rsplit_once('/') { Some((p, l)) => (format!("{p}/"), l), None => (String::new(), word) };
+    let pl = if let Some(stem) = leaf.strip_suffix('y') {
+        let prev_vowel = stem.chars().last().is_some_and(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u'));
+        if !stem.is_empty() && !prev_vowel { format!("{stem}ies") } else { format!("{leaf}s") }
+    } else if leaf.ends_with('s') || leaf.ends_with('x') || leaf.ends_with('z') || leaf.ends_with("ch") || leaf.ends_with("sh") {
+        format!("{leaf}es")
+    } else {
+        format!("{leaf}s")
+    };
+    format!("{prefix}{pl}")
 }
 
 pub fn join_url(prefix: &str, seg: &str) -> String {
@@ -234,14 +248,15 @@ pub fn skip_applies(skips: &[SkipBeforeActionSpec], method: &str, action: &str) 
 }
 
 /// Build a deferred controller route when a route call targets `to:` or `controller:`+`action:`.
-pub fn controller_targeted_route(path: &str, source: &str, method: HttpMethod, call: &DslCall<'_>, index: &LineIndex) -> Result<Option<PendingControllerRoute>, CompileError> {
+pub fn controller_targeted_route(path: &str, source: &str, method: HttpMethod, call: &DslCall<'_>, index: &LineIndex, allow_relative: bool) -> Result<Option<PendingControllerRoute>, CompileError> {
     let Some((ctrl_raw, action)) = controller_target(path, source, call)? else { return Ok(None); };
     let rpath = call.pos.first().and_then(prism_util::as_string).ok_or_else(|| {
         bad_loc(path, source, &call.loc, "E-AXUM-ROUTE", format!("`{}` requires a route path string", method.as_upper()))
     })?;
-    if !rpath.starts_with('/') {
+    if !allow_relative && !rpath.starts_with('/') {
         return Err(bad_loc(path, source, &call.pos[0].location(), "E-AXUM-ROUTE", format!("route path `{rpath}` must start with `/`")));
     }
+    let rpath = if rpath.starts_with('/') { rpath } else { format!("/{rpath}") };
     let controller = super::normalize_controller_name(&ctrl_raw);
     if controller.is_empty() {
         return Err(bad_loc(path, source, &call.loc, "E-AXUM-CTRL-ROUTE", format!("invalid controller name `{ctrl_raw}`")));
@@ -277,7 +292,13 @@ pub fn inherit_application_controller(ir: &mut AxumIr) {
     let Some(app) = ir.controllers.iter().find(|c| c.name == "application").cloned() else { return; };
     let mut referenced: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for pr in &ir.pending_routes {
-        if !pr.action.is_empty() { referenced.entry(pr.controller.clone()).or_default().insert(pr.action.clone()); }
+        if !pr.action.is_empty() {
+            let target = if ir.controllers.iter().any(|c| c.name == pr.controller) { pr.controller.clone() } else {
+                let pl = pluralize(&pr.controller);
+                if ir.controllers.iter().any(|c| c.name == pl) { pl } else { pr.controller.clone() }
+            };
+            referenced.entry(target).or_default().insert(pr.action.clone());
+        }
     }
     for ctrl in ir.controllers.iter_mut().filter(|c| c.name != "application") {
         let mut known: BTreeSet<String> = ctrl.defs.iter().map(|d| d.name.clone()).collect();
@@ -290,6 +311,7 @@ pub fn inherit_application_controller(ir: &mut AxumIr) {
         }
         let mut filters = Vec::new();
         for ba in &app.before_actions {
+            if ctrl.before_actions.iter().any(|x| x.method == ba.method) { continue; }
             let mut ba = ba.clone();
             if let Some(o) = ba.only.as_mut() {
                 o.retain(|a| known.contains(a));
@@ -301,4 +323,278 @@ pub fn inherit_application_controller(ir: &mut AxumIr) {
         filters.extend(ctrl.before_actions.iter().cloned());
         ctrl.before_actions = filters;
     }
+}
+
+/// Parse a `cache:` route option value (`:private` only, else `E-CP5C-CACHE`).
+pub fn parse_route_cache(path: &str, source: &str, node: &ruby_prism::Node<'_>) -> Result<crate::ir_cp5c::RouteCache, CompileError> {
+    let raw = prism_util::as_symbol_or_string(node).ok_or_else(|| {
+        bad_loc(path, source, &node.location(), "E-CP5C-CACHE", "`cache:` expects `:private`")
+    })?;
+    match raw.as_str() {
+        "private" => Ok(crate::ir_cp5c::RouteCache::Private),
+        other => Err(bad_loc(path, source, &node.location(), "E-CP5C-CACHE", format!("unsupported route cache `:{other}` (expected `:private`)"))),
+    }
+}
+
+/// Parse an `also:` HTTP method list option into distinct `HttpMethod` values.
+pub fn parse_also_methods(path: &str, source: &str, node: &ruby_prism::Node<'_>) -> Result<Vec<HttpMethod>, CompileError> {
+    let syms = parse_sym_list(path, source, node, "also")?;
+    let mut out = Vec::with_capacity(syms.len());
+    for s in syms {
+        let m = HttpMethod::from_dsl(&s).ok_or_else(|| {
+            bad_loc(path, source, &node.location(), "E-AXUM-ROUTE", format!("unsupported HTTP method `:{s}` in `also:`"))
+        })?;
+        if !out.contains(&m) { out.push(m); }
+    }
+    Ok(out)
+}
+
+/// Push a controller-targeted route along with its `cache:`, `skip:`, and `also:` expansions.
+pub fn push_controller_route_with_opts(
+    path: &str,
+    source: &str,
+    call: &DslCall<'_>,
+    ir: &mut AxumIr,
+    pr: PendingControllerRoute,
+) -> Result<(), CompileError> {
+    let cache = match call.kw_get("cache") {
+        Some(v) => Some(parse_route_cache(path, source, v)?),
+        None => None,
+    };
+    let skips = match call.kw_get("skip") {
+        Some(v) => parse_sym_list(path, source, v, "skip")?,
+        None => Vec::new(),
+    };
+    let mut methods = vec![pr.method];
+    if let Some(also_node) = call.kw_get("also") {
+        for m in parse_also_methods(path, source, also_node)? {
+            if !methods.contains(&m) { methods.push(m); }
+        }
+    }
+    for m in methods {
+        if let Some(c) = cache {
+            ir.cp5c.pending_caches.insert(crate::ir_cp5c::Cp5cConfig::route_key(m, &pr.path), c);
+        }
+        if !skips.is_empty() {
+            ir.cp5c.record_skip(m, &pr.path, &skips);
+        }
+        let mut entry = pr.clone();
+        entry.method = m;
+        ir.pending_routes.push(entry);
+    }
+    Ok(())
+}
+
+fn hash_elems<'a>(node: &ruby_prism::Node<'a>) -> Option<Vec<ruby_prism::Node<'a>>> {
+    if let Some(h) = node.as_hash_node() { return Some(h.elements().iter().collect()); }
+    if let Some(kh) = node.as_keyword_hash_node() { return Some(kh.elements().iter().collect()); }
+    None
+}
+
+fn parse_params_map_opt(node: &ruby_prism::Node<'_>) -> Option<(Option<String>, BTreeMap<String, String>)> {
+    if let Some(s) = prism_util::as_symbol_or_string(node) { return Some((Some(s), BTreeMap::new())); }
+    let elems = hash_elems(node)?;
+    let mut map = BTreeMap::new();
+    for e in elems {
+        let a = e.as_assoc_node()?;
+        map.insert(prism_util::as_symbol_or_string(&a.key())?, prism_util::as_symbol_or_string(&a.value())?);
+    }
+    Some((None, map))
+}
+
+/// Parsed keyword options for a `resources` or `resource` declaration.
+pub struct ResourceOpts {
+    pub only: Option<Vec<String>>,
+    pub except: Option<Vec<String>>,
+    pub ctrl_ov: Option<String>,
+    pub module_ov: Option<String>,
+    pub param_name: Option<String>,
+    pub path_seg: String,
+    pub def_params: Option<String>,
+    pub act_params: BTreeMap<String, String>,
+    pub guard: crate::ir_auth::RouteAuthGuard,
+    pub cache_all: Option<crate::ir_cp5c::RouteCache>,
+    pub cache_map: BTreeMap<String, crate::ir_cp5c::RouteCache>,
+    pub skip_all: Vec<String>,
+    pub skip_map: BTreeMap<String, Vec<String>>,
+    pub desc_all: Option<String>,
+    pub desc_map: BTreeMap<String, String>,
+    pub model: Option<String>,
+    pub actions_map: BTreeMap<String, String>,
+}
+
+impl ResourceOpts {
+    /// Resolve the target controller action name for REST action `act`.
+    pub fn target_action<'a>(&'a self, act: &'a str) -> &'a str {
+        self.actions_map.get(act).map(String::as_str).unwrap_or(act)
+    }
+
+    /// Resolve the optional route description for REST action `act`.
+    pub fn desc_for(&self, act: &str) -> Option<String> {
+        self.desc_map.get(act).cloned().or_else(|| self.desc_all.clone())
+    }
+
+    /// Record per-action `cache:` and `skip:` metadata on `ir.cp5c`.
+    pub fn record_action_meta(&self, ir: &mut AxumIr, act: &str, method: HttpMethod, rpath: &str) {
+        let cache = self.cache_map.get(act).copied().or_else(|| {
+            if method == HttpMethod::Get { self.cache_all } else { None }
+        });
+        if let Some(c) = cache {
+            ir.cp5c.pending_caches.insert(crate::ir_cp5c::Cp5cConfig::route_key(method, rpath), c);
+        }
+        let mut skips = self.skip_all.clone();
+        if let Some(extra) = self.skip_map.get(act) {
+            for s in extra { if !skips.contains(s) { skips.push(s.clone()); } }
+        }
+        if !skips.is_empty() {
+            ir.cp5c.record_skip(method, rpath, &skips);
+        }
+    }
+}
+
+/// Parse and validate all keyword options on `resources` / `resource`.
+pub fn parse_resource_opts(
+    path: &str,
+    source: &str,
+    call: &DslCall<'_>,
+    kw_name: &str,
+    rname: &str,
+    valid_actions: &[&str],
+) -> Result<ResourceOpts, CompileError> {
+    let mut o = ResourceOpts {
+        only: None, except: None, ctrl_ov: None, module_ov: None, param_name: None, path_seg: rname.to_string(),
+        def_params: None, act_params: BTreeMap::new(), guard: crate::ir_auth::RouteAuthGuard::default(),
+        cache_all: None, cache_map: BTreeMap::new(), skip_all: Vec::new(), skip_map: BTreeMap::new(),
+        desc_all: None, desc_map: BTreeMap::new(), model: None, actions_map: BTreeMap::new(),
+    };
+    for (k, kloc, v) in &call.kw {
+        match k.as_str() {
+            "only" => o.only = Some(parse_sym_list(path, source, v, "only")?),
+            "except" => o.except = Some(parse_sym_list(path, source, v, "except")?),
+            "controller" => o.ctrl_ov = Some(prism_util::as_symbol_or_string(v).filter(|s| !s.trim().is_empty()).ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-CTRL", "`controller:` expects a non-empty name"))?),
+            "module" => o.module_ov = Some(prism_util::as_symbol_or_string(v).filter(|s| !s.trim().is_empty()).ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-CTRL", "`module:` expects a non-empty name"))?),
+            "param" => o.param_name = Some(prism_util::as_symbol_or_string(v).filter(|s| !s.trim().is_empty()).ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-CTRL", "`param:` expects a non-empty parameter name"))?),
+            "path" => o.path_seg = prism_util::as_string(v).filter(|s| !s.trim().is_empty()).ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-CTRL", "`path:` expects a non-empty string"))?,
+            "params" => {
+                let (d, m) = parse_params_map_opt(v).ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-CTRL", "`params:` expects a params symbol or hash"))?;
+                o.def_params = d; o.act_params = m;
+            }
+            "cache" => {
+                if let Some(elems) = hash_elems(v) {
+                    for e in elems {
+                        let a = e.as_assoc_node().ok_or_else(|| bad_loc(path, source, &e.location(), "E-CP5C-CACHE", "`cache:` hash expects `action: :private` entries"))?;
+                        let act = prism_util::as_symbol_or_string(&a.key()).ok_or_else(|| bad_loc(path, source, &a.key().location(), "E-CP5C-CACHE", "`cache:` hash key must be an action symbol"))?;
+                        if !valid_actions.contains(&act.as_str()) { return Err(crate::reader::decl::bad_suggest(path, source, &a.key().location(), "E-CP5C-CACHE", format!("unknown action `:{act}` in `cache:`"), &act, valid_actions.iter().copied())); }
+                        o.cache_map.insert(act, parse_route_cache(path, source, &a.value())?);
+                    }
+                } else {
+                    o.cache_all = Some(parse_route_cache(path, source, v)?);
+                }
+            }
+            "skip" => {
+                if let Some(elems) = hash_elems(v) {
+                    for e in elems {
+                        let a = e.as_assoc_node().ok_or_else(|| bad_loc(path, source, &e.location(), "E-AXUM-CTRL", "`skip:` hash expects `action: [:filter]` entries"))?;
+                        let act = prism_util::as_symbol_or_string(&a.key()).ok_or_else(|| bad_loc(path, source, &a.key().location(), "E-AXUM-CTRL", "`skip:` hash key must be an action symbol"))?;
+                        if !valid_actions.contains(&act.as_str()) { return Err(crate::reader::decl::bad_suggest(path, source, &a.key().location(), "E-AXUM-CTRL", format!("unknown action `:{act}` in `skip:`"), &act, valid_actions.iter().copied())); }
+                        o.skip_map.insert(act, parse_sym_list(path, source, &a.value(), "skip")?);
+                    }
+                } else {
+                    o.skip_all = parse_sym_list(path, source, v, "skip")?;
+                }
+            }
+            "description" => {
+                if let Some(elems) = hash_elems(v) {
+                    for e in elems {
+                        let a = e.as_assoc_node().ok_or_else(|| bad_loc(path, source, &e.location(), "E-AXUM-CTRL", "`description:` hash expects `action: \"...\"` entries"))?;
+                        let act = prism_util::as_symbol_or_string(&a.key()).ok_or_else(|| bad_loc(path, source, &a.key().location(), "E-AXUM-CTRL", "`description:` hash key must be an action symbol"))?;
+                        let d = prism_util::as_string(&a.value()).ok_or_else(|| bad_loc(path, source, &a.value().location(), "E-AXUM-CTRL", "`description:` value expects a string"))?;
+                        o.desc_map.insert(act, d);
+                    }
+                } else {
+                    let d = prism_util::as_string(v).ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-CTRL", "`description:` expects a string or hash"))?;
+                    o.desc_all = Some(d);
+                }
+            }
+            "model" => {
+                let m = prism_util::as_symbol_or_string(v).filter(|s| s.chars().next().is_some_and(|c| c.is_ascii_uppercase())).ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-CTRL", "`model:` expects a CamelCase model symbol"))?;
+                o.model = Some(m);
+            }
+            "actions" => {
+                let elems = hash_elems(v).ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-CTRL", "`actions:` expects a hash mapping REST actions to controller actions"))?;
+                for e in elems {
+                    let a = e.as_assoc_node().ok_or_else(|| bad_loc(path, source, &e.location(), "E-AXUM-CTRL", "`actions:` expects `rest_action: :controller_action` entries"))?;
+                    let rest_act = prism_util::as_symbol_or_string(&a.key()).ok_or_else(|| bad_loc(path, source, &a.key().location(), "E-AXUM-CTRL", "`actions:` key must be a REST action symbol"))?;
+                    if !valid_actions.contains(&rest_act.as_str()) { return Err(crate::reader::decl::bad_suggest(path, source, &a.key().location(), "E-AXUM-CTRL", format!("unknown REST action `:{rest_act}` in `actions:`"), &rest_act, valid_actions.iter().copied())); }
+                    let target = prism_util::as_symbol_or_string(&a.value()).filter(|s| !s.trim().is_empty()).ok_or_else(|| bad_loc(path, source, &a.value().location(), "E-AXUM-CTRL", "`actions:` value must be a non-empty action symbol"))?;
+                    o.actions_map.insert(rest_act, target);
+                }
+            }
+            other if crate::reader::auth::apply_route_guard_kw(path, source, other, v, &mut o.guard)? => {}
+            other => return Err(crate::reader::decl::bad_suggest(path, source, kloc, "E-AXUM-CTRL", format!("unknown `{kw_name}` option `{other}:`"), other, ["only", "except", "controller", "path", "params", "cache", "skip", "description", "model", "actions", "require_auth", "require_scope", "require_role", "pack"])),
+        }
+    }
+    if o.only.is_some() && o.except.is_some() {
+        return Err(bad_loc(path, source, &call.loc, "E-AXUM-CTRL", format!("`{kw_name} :{rname}` cannot specify both `only:` and `except:`")));
+    }
+    for list in [&o.only, &o.except].into_iter().flatten() {
+        for act in list {
+            if !valid_actions.contains(&act.as_str()) {
+                return Err(crate::reader::decl::bad_suggest(path, source, &call.loc, "E-AXUM-CTRL", format!("unknown action `:{act}` in `{kw_name} :{rname}`"), act, valid_actions.iter().copied()));
+            }
+        }
+    }
+    Ok(o)
+}
+
+/// Parse one `member` or `collection` route entry supporting `params:`, `description:`, `skip:`, `cache:`, `also:`.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_member_collection_route(
+    path: &str,
+    source: &str,
+    mc: &DslCall<'_>,
+    index: &LineIndex,
+    ir: &mut AxumIr,
+    is_member: bool,
+    plural: bool,
+    base: &str,
+    item_base: &str,
+    controller: &str,
+    singular: &str,
+    rname: &str,
+    res_guard: &crate::ir_auth::RouteAuthGuard,
+    scope: &super::ScopeCtx,
+) -> Result<(), CompileError> {
+    let Some(method) = HttpMethod::from_dsl(&mc.name) else {
+        let block_kind = if is_member { "member" } else { "collection" };
+        return Err(bad_loc(path, source, &mc.loc, "E-AXUM-CTRL", format!("expected HTTP verb inside `{block_kind}`")));
+    };
+    let act = mc.pos.first().and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
+        bad_loc(path, source, &mc.loc, "E-AXUM-CTRL", format!("`{}` requires an action symbol", mc.name))
+    })?;
+    let rpath = if is_member { format!("{item_base}/{act}") } else { format!("{base}/{act}") };
+    let mut mguard = res_guard.clone();
+    mguard.merge_override(&crate::reader::auth::extract_route_guard_from_call(path, source, mc)?);
+    let description = match mc.kw_get("description") {
+        Some(v) => Some(prism_util::as_string(v).ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-CTRL", "`description:` expects a string"))?),
+        None => None,
+    };
+    for (k, kloc, _) in &mc.kw {
+        if !matches!(k.as_str(), "params" | "description" | "skip" | "cache" | "also" | "require_auth" | "require_scope" | "require_role" | "pack") {
+            return Err(crate::reader::decl::bad_suggest(path, source, kloc, "E-AXUM-CTRL", format!("unknown member/collection route option `{k}:`"), k, ["params", "description", "skip", "cache", "also"]));
+        }
+    }
+    let pr = PendingControllerRoute {
+        method, path: rpath.clone(), controller: controller.to_string(), action: act.clone(),
+        inline_body: None, params: mc.kw_get("params").and_then(prism_util::as_symbol_or_string),
+        description, auth_guard: mguard, line: prism_util::node_span(index, source, &mc.loc).line, diag_path: path.to_string(),
+    };
+    push_controller_route_with_opts(path, source, mc, ir, pr)?;
+    let mut hparams = scope.parent_params.clone();
+    if is_member && plural { hparams.push("id".to_string()); }
+    ir.path_helpers.push(crate::ir::PathHelperSpec {
+        fn_name: format!("{act}_{}_path", join_sep(&scope.as_prefix, if is_member { singular } else { rname }, '_')),
+        pattern: rpath, params: hparams,
+    });
+    Ok(())
 }

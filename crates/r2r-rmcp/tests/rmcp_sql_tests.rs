@@ -94,7 +94,7 @@ fn declarative_sql_mcp_emits_db_module_and_lowered_calls() {
     assert!(main_rs.contains("rows_affected"), "execute row count exposed");
 
     let cargo = files.get("Cargo.toml").expect("cargo manifest");
-    assert!(cargo.contains(r#"rusqlite = { version = "0.42", features = ["bundled"] }"#));
+    assert!(cargo.contains(r#"rusqlite = { version = "0.42", features = ["bundled", "hooks"] }"#));
     assert!(!cargo.contains("sqlx"), "sqlite server must not add sqlx");
 
     let parts = emit_part_files(&ir);

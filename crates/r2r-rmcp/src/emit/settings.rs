@@ -176,6 +176,20 @@ pub fn emit_settings_runtime(out: &mut String, ir: &McpIr) {
                     rust_string_literal(expect)
                 );
             }
+        } else if let Type::Secret(sk) = s.ty {
+            let ctor = match sk {
+                r2r_core::types::SecretKind::String => "R2rSecretString::new",
+                r2r_core::types::SecretKind::Bytes => "R2rSecretBytes::from_str_bytes",
+            };
+            if let Some(ref def) = s.default {
+                let def_lit = rust_string_literal(def);
+                let _ = writeln!(out, "    let {} = {ctor}(read({env_lit}, &mut problems).unwrap_or_else(|| {def_lit}.to_string()));", s.name);
+            } else if s.optional {
+                let _ = writeln!(out, "    let {} = read({env_lit}, &mut problems).map({ctor});", s.name);
+            } else {
+                let _ = writeln!(out, "    let {} = read({env_lit}, &mut problems).map({ctor});", s.name);
+                let _ = writeln!(out, "    if {}.is_none() {{ missing.push({missing_entry}); }}", s.name);
+            }
         } else if let Some(ref def) = s.default {
             let def_lit = rust_string_literal(def);
             let _ = writeln!(
@@ -221,6 +235,8 @@ pub fn emit_settings_runtime(out: &mut String, ir: &McpIr) {
     for s in &list {
         let unwrap_tail = if s.optional || s.default.is_some() {
             ""
+        } else if s.ty.is_secret() {
+            ".expect(\"checked above\")"
         } else {
             ".unwrap_or_default()"
         };
@@ -294,10 +310,13 @@ pub fn emit_http_auth_runtime(out: &mut String, ir: &McpIr) {
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
     let _ = writeln!(out, "fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {{");
-    let _ = writeln!(
-        out,
-        "    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0"
-    );
+    let _ = writeln!(out, "    use subtle::ConstantTimeEq as _;");
+    let _ = writeln!(out, "    if a.len() == b.len() {{");
+    let _ = writeln!(out, "        bool::from(a.ct_eq(b))");
+    let _ = writeln!(out, "    }} else {{");
+    let _ = writeln!(out, "        let _ = core::hint::black_box(b.ct_eq(b));");
+    let _ = writeln!(out, "        false");
+    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
     let _ = writeln!(
@@ -342,6 +361,8 @@ fn setting_rust_type(ty: &Type) -> &'static str {
         Type::Scalar(ScalarType::I32) => "i32",
         Type::Scalar(ScalarType::F64) => "f64",
         Type::Scalar(ScalarType::Bool) => "bool",
+        Type::Secret(r2r_core::types::SecretKind::String) => "R2rSecretString",
+        Type::Secret(r2r_core::types::SecretKind::Bytes) => "R2rSecretBytes",
         _ => "String",
     }
 }

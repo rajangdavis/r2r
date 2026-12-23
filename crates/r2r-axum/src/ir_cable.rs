@@ -3,11 +3,22 @@
 use crate::ir::{AxumIr, CookieFormat};
 use serde::{Deserialize, Serialize};
 
-/// Declarative WebSocket / ActionCable endpoint (`cable "/cable", authenticate_with: :user do ... end`).
+/// Connection handshake block (`connect do ... end`) inside a `cable` declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CableConnectSpec {
+    pub body_source: String,
+    pub line: usize,
+}
+
+/// Declarative WebSocket / Sokuryu Cable endpoint (`cable "/cable", authenticate_with: :user do ... end`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CableSpec {
     pub path: String,
     pub authenticate_with: Option<String>,
+    #[serde(default)]
+    pub identified_by: Vec<String>,
+    #[serde(default)]
+    pub connect: Option<CableConnectSpec>,
     pub channels: Vec<CableChannelSpec>,
     pub line: usize,
 }
@@ -89,7 +100,8 @@ fn any_body_matches(ir: &AxumIr, mut pred: impl FnMut(&str) -> bool) -> bool {
         return true;
     }
     ir.cable.as_ref().is_some_and(|cable| {
-        cable.channels.iter().any(|ch| {
+        cable.connect.as_ref().is_some_and(|c| pred(&c.body_source))
+            || cable.channels.iter().any(|ch| {
             ch.stream_from.as_ref().is_some_and(|(_, b)| pred(b))
                 || ch.stream_for.as_ref().is_some_and(|(_, b)| pred(b))
                 || ch.after_subscribe.as_ref().is_some_and(|(_, b)| pred(b))
@@ -159,7 +171,8 @@ pub fn binary_file_text_ref(ir: &AxumIr) -> Option<String> {
 /// Return `true` when any route, controller, or cable body uses bcrypt password hashing.
 pub fn ir_uses_bcrypt(ir: &AxumIr) -> bool {
     const NEEDLES: &[&str] = &["bcrypt_hash", "bcrypt_verify", "Bcrypt.hash", "Bcrypt.verify"];
-    any_body_matches(ir, |body| NEEDLES.iter().any(|n| body.contains(n)))
+    ir.sql.models.iter().any(|m| m.password.is_some())
+        || any_body_matches(ir, |body| NEEDLES.iter().any(|n| body.contains(n)))
 }
 
 /// Return `true` when routes may broadcast onto ActionCable streams.

@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Real binary end-to-end tests for the native r2r lsp server: framed JSON-RPC
 //! over stdin/stdout with workspace, fragment, symbol, and URI behavior.
 

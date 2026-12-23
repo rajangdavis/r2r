@@ -1,17 +1,24 @@
 use crate::emit::{emit_otel_async_close, emit_otel_async_open, rust_str_lit, to_pascal, to_snake};
-use crate::emit_model_mysql_ext::{emit_mysql_ext_model_fn, emit_mysql_on_tx_header, emit_mysql_pool_wrapper};
+use crate::emit_model_encrypts::{
+    emit_sqlx_decrypt_ref_locals, emit_sqlx_plan_bind, emit_upsert_pre_encrypts,
+    sqlx_decode_field_expr, upsert_bind_expr,
+};
+use crate::emit_model_mysql_ext::{emit_mysql_ext_model_fn, emit_mysql_on_tx_header, emit_mysql_read_pool_wrapper};
 use crate::emit_model_sql::{ModelParamSpec, ModelQueryPlan, SynthesizedSql};
 use crate::emit_stream::fields_have_string;
 use crate::ir::{RecordFieldSpec, SqlIr};
 use crate::model::{model_table, table_to_record_fields, AssocKind, ModelQueryKind, ModelSpec};
 use r2r_core::types::ScalarType;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 /// Emit `SQL_*_MYSQL` constants for all synthesized model queries.
 pub(crate) fn emit_mysql_model_consts(plans: &[ModelQueryPlan], out: &mut String) {
     for p in plans {
         let _ = writeln!(out, "pub const {}_MYSQL: &str = {};", p.primary_sql.const_name, rust_str_lit(&p.primary_sql.mysql_sql));
+        if let Some(ref sh) = p.primary_sql.mysql_shallow_sql {
+            let _ = writeln!(out, "pub const {}_SHALLOW_MYSQL: &str = {};", p.primary_sql.const_name, rust_str_lit(sh));
+        }
         if let Some(ref sec) = p.secondary_sql {
             let _ = writeln!(out, "pub const {}_MYSQL: &str = {};", sec.const_name, rust_str_lit(&sec.mysql_sql));
         }
@@ -39,22 +46,30 @@ pub(crate) fn emit_mysql_model_prepares(plans: &[ModelQueryPlan], out: &mut Stri
 
 fn emit_mysql_prepare_one(s: &SynthesizedSql, out: &mut String) {
     let c = format!("{}_MYSQL", s.const_name);
-    if s.expected_columns.is_empty() {
-        let _ = writeln!(out, "    let _ = ::sqlx::Executor::prepare(&mut *conn, ::sqlx::SqlStr::from_static({c})).await.map_err(|e| format!(\"prepare model query `{}`: {{e}}\"))?;", s.query_name);
+    emit_mysql_prepare_const(&c, &s.query_name, &s.expected_columns, out);
+    if s.mysql_shallow_sql.is_some() {
+        let sh_c = format!("{}_SHALLOW_MYSQL", s.const_name);
+        emit_mysql_prepare_const(&sh_c, &s.query_name, &s.expected_columns, out);
+    }
+}
+
+fn emit_mysql_prepare_const(const_ident: &str, query_name: &str, expected_columns: &[String], out: &mut String) {
+    if expected_columns.is_empty() {
+        let _ = writeln!(out, "    let _ = ::sqlx::Executor::prepare(&mut *conn, ::sqlx::SqlStr::from_static({const_ident})).await.map_err(|e| format!(\"prepare model query `{query_name}`: {{e}}\"))?;");
     } else {
         let _ = writeln!(out, "    {{");
-        let _ = writeln!(out, "        let stmt = ::sqlx::Executor::prepare(&mut *conn, ::sqlx::SqlStr::from_static({c})).await.map_err(|e| format!(\"prepare model query `{}`: {{e}}\"))?;", s.query_name);
+        let _ = writeln!(out, "        let stmt = ::sqlx::Executor::prepare(&mut *conn, ::sqlx::SqlStr::from_static({const_ident})).await.map_err(|e| format!(\"prepare model query `{query_name}`: {{e}}\"))?;");
         let _ = writeln!(out, "        let cols = ::sqlx::Statement::columns(&stmt);");
-        for col in &s.expected_columns {
+        for col in expected_columns {
             let _ = writeln!(out, "        if !cols.iter().any(|c| ::sqlx::Column::name(c) == {}) {{", rust_str_lit(col));
-            let _ = writeln!(out, "            return Err(\"model query `{}` missing column `{col}`\".to_string());", s.query_name);
+            let _ = writeln!(out, "            return Err(\"model query `{query_name}` missing column `{col}`\".to_string());");
             let _ = writeln!(out, "        }}");
         }
         let _ = writeln!(out, "    }}");
     }
 }
 
-fn mysql_owned_field_expr(f: &RecordFieldSpec, col_expr: &str) -> String {
+pub(crate) fn mysql_owned_field_expr(f: &RecordFieldSpec, col_expr: &str) -> String {
     match (f.ty, f.optional) {
         (ScalarType::String, false) => format!("db_get_string(row, {col_expr})?"),
         (ScalarType::String, true) => format!("db_get_opt_string(row, {col_expr})?"),
@@ -77,9 +92,36 @@ pub(crate) fn emit_mysql_model_decoders(ir: &SqlIr, out: &mut String) {
         let _ = writeln!(out, "#[allow(dead_code)]");
         let _ = writeln!(out, "fn decode_model_{}({row_param}: &::sqlx::mysql::MySqlRow) -> Result<{}, ::sqlx::Error> {{", to_snake(&m.name), m.name);
         let _ = writeln!(out, "    Ok({} {{", m.name);
+        for (i, f) in fields.iter().enumerate() {
+            let expr = sqlx_decode_field_expr(&m.table, &m.encrypts, f, mysql_owned_field_expr(f, &format!("{i}usize")));
+            let _ = writeln!(out, "        {}: {expr},", crate::model_ext::rust_field_ident(&f.name));
+        }
+        let _ = writeln!(out, "    }})");
+        let _ = writeln!(out, "}}");
+        let snake = to_snake(&m.name);
+        let (op, ip) = if fields.is_empty() { ("_offset", "_idx") } else { ("offset", "idx") };
+        let _ = writeln!(out, "#[allow(dead_code)]");
+        let _ = writeln!(out, "struct ModelIdx{} {{", m.name);
+        for f in &fields { let _ = writeln!(out, "    {}: usize,", crate::model_ext::rust_field_ident(&f.name)); }
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "impl ModelIdx{} {{", m.name);
+        let _ = writeln!(out, "    #[allow(dead_code)]");
+        let _ = writeln!(out, "    fn from_cols(_cols: &[::sqlx::mysql::MySqlColumn]) -> Result<Self, String> {{ Ok(Self::from_offset(0usize)) }}");
+        let _ = writeln!(out, "    #[inline(always)]");
+        let _ = writeln!(out, "    #[allow(dead_code)]");
+        let _ = writeln!(out, "    fn from_offset({op}: usize) -> Self {{");
+        let _ = writeln!(out, "        Self {{");
+        for (i, f) in fields.iter().enumerate() { let _ = writeln!(out, "            {}: offset + {i}usize,", crate::model_ext::rust_field_ident(&f.name)); }
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "#[allow(dead_code)]");
+        let _ = writeln!(out, "fn decode_model_{snake}_idx({row_param}: &::sqlx::mysql::MySqlRow, {ip}: &ModelIdx{}) -> Result<{}, ::sqlx::Error> {{", m.name, m.name);
+        let _ = writeln!(out, "    Ok({} {{", m.name);
         for f in &fields {
-            let expr = mysql_owned_field_expr(f, &rust_str_lit(&f.name));
-            let _ = writeln!(out, "        {}: {expr},", f.name);
+            let id = crate::model_ext::rust_field_ident(&f.name);
+            let expr = sqlx_decode_field_expr(&m.table, &m.encrypts, f, mysql_owned_field_expr(f, &format!("idx.{id}")));
+            let _ = writeln!(out, "        {id}: {expr},");
         }
         let _ = writeln!(out, "    }})");
         let _ = writeln!(out, "}}");
@@ -96,22 +138,51 @@ pub(crate) fn emit_mysql_model_decoders(ir: &SqlIr, out: &mut String) {
             let _ = writeln!(out, "#[allow(dead_code)]");
             let _ = writeln!(out, "fn decode_model_{}_with_{}(row: &::sqlx::mysql::MySqlRow) -> Result<{}With{assoc_pascal}, ::sqlx::Error> {{", to_snake(&m.name), a.name, m.name);
             let _ = writeln!(out, "    Ok({}With{assoc_pascal} {{", m.name);
-            for f in fields {
-                let expr = mysql_owned_field_expr(f, &rust_str_lit(&f.name));
-                let _ = writeln!(out, "        {}: {expr},", f.name);
+            for (i, f) in fields.iter().enumerate() {
+                let expr = sqlx_decode_field_expr(&m.table, &m.encrypts, f, mysql_owned_field_expr(f, &format!("{i}usize")));
+                let _ = writeln!(out, "        {}: {expr},", crate::model_ext::rust_field_ident(&f.name));
             }
             let _ = writeln!(out, "        {}: {} {{", a.name, tm.name);
-            for tf in tfields {
-                let alias = format!("{}__{}", a.name, tf.name);
-                let expr = mysql_owned_field_expr(tf, &rust_str_lit(&alias));
-                let _ = writeln!(out, "            {}: {expr},", tf.name);
+            let base = fields.len();
+            for (i, tf) in tfields.iter().enumerate() {
+                let expr = sqlx_decode_field_expr(&tm.table, &tm.encrypts, tf, mysql_owned_field_expr(tf, &format!("{}usize", base + i)));
+                let _ = writeln!(out, "            {}: {expr},", crate::model_ext::rust_field_ident(&tf.name));
             }
             let _ = writeln!(out, "        }},");
+            let _ = writeln!(out, "    }})");
+            let _ = writeln!(out, "}}");
+            let m_sn = to_snake(&m.name);
+            let t_sn = to_snake(&tm.name);
+            let _ = writeln!(out, "#[allow(dead_code)]");
+            let _ = writeln!(out, "struct ModelIdx{}With{assoc_pascal} {{ __base: ModelIdx{}, {}: ModelIdx{} }}", m.name, m.name, a.name, tm.name);
+            let _ = writeln!(out, "impl ModelIdx{}With{assoc_pascal} {{", m.name);
+            let _ = writeln!(out, "    #[allow(dead_code)]");
+            let _ = writeln!(out, "    fn from_cols(_cols: &[::sqlx::mysql::MySqlColumn]) -> Result<Self, String> {{");
+            let _ = writeln!(out, "        Ok(Self {{ __base: ModelIdx{}::from_cols(_cols)?, {}: ModelIdx{}::from_offset({}usize) }})", m.name, a.name, tm.name, fields.len());
+            let _ = writeln!(out, "    }}");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "#[allow(dead_code)]");
+            let _ = writeln!(out, "fn decode_model_{m_sn}_with_{}_idx(row: &::sqlx::mysql::MySqlRow, idx: &ModelIdx{}With{assoc_pascal}) -> Result<{}With{assoc_pascal}, ::sqlx::Error> {{", a.name, m.name, m.name);
+            let _ = writeln!(out, "    Ok({}With{assoc_pascal} {{", m.name);
+            for f in fields {
+                let id = crate::model_ext::rust_field_ident(&f.name);
+                let expr = sqlx_decode_field_expr(&m.table, &m.encrypts, f, mysql_owned_field_expr(f, &format!("idx.__base.{id}")));
+                let _ = writeln!(out, "        {id}: {expr},");
+            }
+            let _ = writeln!(out, "        {}: decode_model_{t_sn}_idx(row, &idx.{})?,", a.name, a.name);
             let _ = writeln!(out, "    }})");
             let _ = writeln!(out, "}}");
             let _ = writeln!(out);
         }
     }
+}
+
+pub(crate) fn emit_mysql_decode_rows(rows_var: &str, idx_ty: &str, dec_idx_fn: &str, fn_name: &str, out_var: &str, out: &mut String) {
+    let _ = writeln!(out, "    let mut {out_var} = Vec::with_capacity({rows_var}.len());");
+    let _ = writeln!(out, "    if !{rows_var}.is_empty() {{");
+    let _ = writeln!(out, "        let __idx = {idx_ty}::from_cols(::sqlx::Row::columns(&{rows_var}[0])).map_err(|e| format!(\"query `{fn_name}` decode: {{e}}\" ))?;");
+    let _ = writeln!(out, "        for r in &{rows_var} {{ {out_var}.push({dec_idx_fn}(r, &__idx).map_err(|e| format!(\"query `{fn_name}` decode: {{e}}\" ))?); }}");
+    let _ = writeln!(out, "    }}");
 }
 
 /// Hoist MySQL column ordinals once from `cols` for zero-copy streaming.
@@ -175,49 +246,40 @@ pub(crate) fn emit_mysql_plan_bind(
     extra: &[(&str, &str)],
     out: &mut String,
 ) {
-    let ty_map: BTreeMap<&str, (ScalarType, bool)> = args
-        .iter()
-        .map(|a| (a.name.as_str(), (a.ty, a.optional)))
-        .collect();
-    let _ = write!(out, "    let q = ::sqlx::query({const_name})");
-    for name in order {
-        if let Some((_, custom)) = extra.iter().find(|(k, _)| *k == name.as_str()) {
-            let _ = write!(out, ".bind({custom})");
-            continue;
-        }
-        match ty_map.get(name.as_str()) {
-            Some((ScalarType::String, false)) => { let _ = write!(out, ".bind(params.{name}.as_str())"); }
-            Some((ScalarType::String, true)) => { let _ = write!(out, ".bind(params.{name}.as_deref())"); }
-            _ => { let _ = write!(out, ".bind(params.{name})"); }
-        }
-    }
-    let _ = writeln!(out, ";");
+    emit_sqlx_plan_bind(const_name, args, order, extra, out);
 }
 
 /// Emit all typed async MySQL `*_on_tx` and pool functions for synthesized `ModelQueryPlan`s.
 pub(crate) fn emit_mysql_model_fns(
+    ir: &SqlIr,
     plans: &[ModelQueryPlan],
     enable_otel: bool,
     out: &mut String,
 ) {
+    let replica_models: BTreeSet<&str> = ir.models.iter().filter(|m| crate::model_has_read_replica(m)).map(|m| m.name.as_str()).collect();
     for p in plans {
+        let has_replica = replica_models.contains(p.spec.model.as_str());
+        let read_pool_expr = if has_replica { "handle.pool_for(current_db_role_or(DbRole::Reading))" } else { "handle.pool_for(current_db_role())" };
         let fn_name = &p.spec.fn_name;
         let prim_c = format!("{}_MYSQL", p.primary_sql.const_name);
         let args: &[ModelParamSpec] = p.params_struct.as_ref().map(|(_, a)| a.as_slice()).unwrap_or(&[]);
         let params_sig = p.params_struct.as_ref().map(|(n, _)| format!(", params: &{n}")).unwrap_or_default();
         let params_arg = if p.params_struct.is_some() { ", params" } else { "" };
-        let (row_ty, ref_ty, dec_fn) = match &p.eager_assoc {
+        let (row_ty, ref_ty, dec_fn, idx_ty) = match &p.eager_assoc {
             Some((aname, _, _, _)) => (
                 format!("{}With{}", p.spec.model, to_pascal(aname)),
                 format!("{}With{}Ref", p.spec.model, to_pascal(aname)),
                 format!("decode_model_{}_with_{aname}", to_snake(&p.spec.model)),
+                format!("ModelIdx{}With{}", p.spec.model, to_pascal(aname)),
             ),
             None => (
                 p.spec.model.clone(),
                 format!("{}Ref", p.spec.model),
                 format!("decode_model_{}", to_snake(&p.spec.model)),
+                format!("ModelIdx{}", p.spec.model),
             ),
         };
+        let dec_idx_fn = format!("{dec_fn}_idx");
 
         match &p.spec.kind {
             ModelQueryKind::Count { .. } => {
@@ -227,7 +289,7 @@ pub(crate) fn emit_mysql_model_fns(
                 let _ = writeln!(out, "    ::sqlx::Row::try_get::<i64, _>(&row, 0usize).map_err(|e| format!(\"query `{fn_name}` decode: {{e}}\"))");
                 let _ = writeln!(out, "}}");
                 let _ = writeln!(out);
-                emit_mysql_pool_wrapper(fn_name, &params_sig, params_arg, "i64", enable_otel, out);
+                emit_mysql_read_pool_wrapper(fn_name, &params_sig, params_arg, "i64", has_replica, enable_otel, out);
             }
             ModelQueryKind::Find { .. } => {
                 let ret_ty = format!("Option<{row_ty}>");
@@ -239,16 +301,15 @@ pub(crate) fn emit_mysql_model_fns(
                 let _ = writeln!(out, "    }}");
                 let _ = writeln!(out, "}}");
                 let _ = writeln!(out);
-                emit_mysql_pool_wrapper(fn_name, &params_sig, params_arg, &ret_ty, enable_otel, out);
+                emit_mysql_read_pool_wrapper(fn_name, &params_sig, params_arg, &ret_ty, has_replica, enable_otel, out);
 
                 let _ = writeln!(out, "pub async fn with_{fn_name}_ref<R, F>(handle: &DbHandle{params_sig}, f: F) -> Result<Option<R>, String>");
                 let _ = writeln!(out, "where F: FnOnce(&{ref_ty}<'_>) -> Result<R, String> {{");
                 emit_otel_async_open(out, "Option<R>", enable_otel);
                 emit_mysql_plan_bind(&prim_c, args, &p.primary_sql.mysql_order, &[], out);
-                let _ = writeln!(out, "    match q.fetch_optional(&handle.pool).await.map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))? {{");
+                let _ = writeln!(out, "    match q.fetch_optional({read_pool_expr}).await.map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))? {{");
                 let _ = writeln!(out, "        None => Ok(None),");
                 let _ = writeln!(out, "        Some(ref row) => {{");
-                let _ = writeln!(out, "            let cols = ::sqlx::Row::columns(row);");
                 emit_mysql_plan_hoist(p, "            ", out);
                 emit_mysql_plan_ref_build(p, fn_name, "            ", out);
                 let _ = writeln!(out, "            f(&ref_row).map(Some)");
@@ -263,24 +324,19 @@ pub(crate) fn emit_mysql_model_fns(
                 emit_mysql_on_tx_header(fn_name, &params_sig, &ret_ty, out);
                 emit_mysql_plan_bind(&prim_c, args, &p.primary_sql.mysql_order, &[], out);
                 let _ = writeln!(out, "    let rows = q.fetch_all(exec).await.map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
-                if *reverse_rows {
-                    let _ = writeln!(out, "    let mut out = rows.iter().map({dec_fn}).collect::<Result<Vec<_>, _>>().map_err(|e| format!(\"query `{fn_name}` decode: {{e}}\"))?;");
-                    let _ = writeln!(out, "    out.reverse();");
-                    let _ = writeln!(out, "    Ok(out)");
-                } else {
-                    let _ = writeln!(out, "    rows.iter().map({dec_fn}).collect::<Result<Vec<_>, _>>().map_err(|e| format!(\"query `{fn_name}` decode: {{e}}\"))");
-                }
+                emit_mysql_decode_rows("rows", &idx_ty, &dec_idx_fn, fn_name, "out", out);
+                if *reverse_rows { let _ = writeln!(out, "    out.reverse();"); }
+                let _ = writeln!(out, "    Ok(out)");
                 let _ = writeln!(out, "}}");
                 let _ = writeln!(out);
-                emit_mysql_pool_wrapper(fn_name, &params_sig, params_arg, &ret_ty, enable_otel, out);
+                emit_mysql_read_pool_wrapper(fn_name, &params_sig, params_arg, &ret_ty, has_replica, enable_otel, out);
 
                 let _ = writeln!(out, "pub async fn for_each_{fn_name}_ref<F>(handle: &DbHandle{params_sig}, mut f: F) -> Result<(), String>");
                 let _ = writeln!(out, "where F: FnMut(&{ref_ty}<'_>) -> Result<(), String> {{");
                 emit_otel_async_open(out, "()", enable_otel);
                 emit_mysql_plan_bind(&prim_c, args, &p.primary_sql.mysql_order, &[], out);
-                let _ = writeln!(out, "    let rows = q.fetch_all(&handle.pool).await.map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
+                let _ = writeln!(out, "    let rows = q.fetch_all({read_pool_expr}).await.map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
                 let _ = writeln!(out, "    if !rows.is_empty() {{");
-                let _ = writeln!(out, "        let cols = ::sqlx::Row::columns(&rows[0]);");
                 emit_mysql_plan_hoist(p, "        ", out);
                 let _ = writeln!(out, "        for row in &rows {{");
                 emit_mysql_plan_ref_build(p, fn_name, "            ", out);
@@ -295,6 +351,11 @@ pub(crate) fn emit_mysql_model_fns(
             ModelQueryKind::Paginate { .. } => {
                 let sec = p.secondary_sql.as_ref().expect("paginate count SQL");
                 let count_c = format!("{}_MYSQL", sec.const_name);
+                let page_sql_expr = if p.primary_sql.mysql_shallow_sql.is_some() {
+                    format!("if offset > 500 {{ {prim_c} }} else {{ {}_SHALLOW_MYSQL }}", p.primary_sql.const_name)
+                } else {
+                    prim_c.clone()
+                };
                 let _ = writeln!(out, "#[allow(dead_code)]");
                 let _ = writeln!(out, "pub async fn {fn_name}_on_tx(conn: &mut ::sqlx::mysql::MySqlConnection{params_sig}, page: i64, per_page: i64) -> Result<Page<{row_ty}>, String> {{");
                 let _ = writeln!(out, "    let current_page = page.max(1);");
@@ -304,17 +365,21 @@ pub(crate) fn emit_mysql_model_fns(
                 let _ = writeln!(out, "    let crow = q.fetch_one(&mut *conn).await.map_err(|e| format!(\"query `{fn_name}` count: {{e}}\"))?;");
                 let _ = writeln!(out, "    let total_count: i64 = ::sqlx::Row::try_get(&crow, 0usize).map_err(|e| format!(\"query `{fn_name}` count decode: {{e}}\"))?;");
                 let _ = writeln!(out, "    let total_pages = if total_count <= 0 {{ 0 }} else {{ (total_count + per_page - 1) / per_page }};");
-                emit_mysql_plan_bind(&prim_c, args, &p.primary_sql.mysql_order, &[("limit", "per_page"), ("offset", "offset")], out);
+                let _ = writeln!(out, "    if total_count <= 0 || offset >= total_count {{");
+                let _ = writeln!(out, "        return Ok(Page {{ items: Vec::new(), meta: PageMeta {{ current_page, per_page, total_count, total_pages }} }});");
+                let _ = writeln!(out, "    }}");
+                emit_mysql_plan_bind(&page_sql_expr, args, &p.primary_sql.mysql_order, &[("limit", "per_page"), ("offset", "offset")], out);
                 let _ = writeln!(out, "    let rows = q.fetch_all(&mut *conn).await.map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
-                let _ = writeln!(out, "    let items = rows.iter().map({dec_fn}).collect::<Result<Vec<_>, _>>().map_err(|e| format!(\"query `{fn_name}` decode: {{e}}\"))?;");
+                emit_mysql_decode_rows("rows", &idx_ty, &dec_idx_fn, fn_name, "items", out);
                 let _ = writeln!(out, "    Ok(Page {{ items, meta: PageMeta {{ current_page, per_page, total_count, total_pages }} }})");
                 let _ = writeln!(out, "}}");
                 let _ = writeln!(out);
 
                 let _ = writeln!(out, "pub async fn {fn_name}(handle: &DbHandle{params_sig}, page: i64, per_page: i64) -> Result<Page<{row_ty}>, String> {{");
                 emit_otel_async_open(out, &format!("Page<{row_ty}>"), enable_otel);
-                let _ = writeln!(out, "    let mut conn = handle.pool.acquire().await.map_err(|e| format!(\"acquire `{fn_name}`: {{e}}\"))?;");
-                let _ = writeln!(out, "    {fn_name}_on_tx(&mut *conn{params_arg}, page, per_page).await");
+                emit_mysql_paginate_join(fn_name, read_pool_expr, &count_c, &page_sql_expr, args, &sec.mysql_order, &p.primary_sql.mysql_order, out);
+                emit_mysql_decode_rows("rows", &idx_ty, &dec_idx_fn, fn_name, "items", out);
+                let _ = writeln!(out, "    Ok(Page {{ items, meta: PageMeta {{ current_page, per_page, total_count, total_pages }} }})");
                 emit_otel_async_close(out, "mysql", fn_name, enable_otel);
                 let _ = writeln!(out, "}}");
                 let _ = writeln!(out);
@@ -322,17 +387,8 @@ pub(crate) fn emit_mysql_model_fns(
                 let _ = writeln!(out, "pub async fn for_each_{fn_name}_ref<F>(handle: &DbHandle{params_sig}, page: i64, per_page: i64, mut f: F) -> Result<PageMeta, String>");
                 let _ = writeln!(out, "where F: FnMut(&{ref_ty}<'_>) -> Result<(), String> {{");
                 emit_otel_async_open(out, "PageMeta", enable_otel);
-                let _ = writeln!(out, "    let current_page = page.max(1);");
-                let _ = writeln!(out, "    let per_page = per_page.clamp(1, 1000);");
-                let _ = writeln!(out, "    let offset = (current_page - 1).saturating_mul(per_page);");
-                emit_mysql_plan_bind(&count_c, args, &sec.mysql_order, &[], out);
-                let _ = writeln!(out, "    let crow = q.fetch_one(&handle.pool).await.map_err(|e| format!(\"query `{fn_name}` count: {{e}}\"))?;");
-                let _ = writeln!(out, "    let total_count: i64 = ::sqlx::Row::try_get(&crow, 0usize).map_err(|e| format!(\"query `{fn_name}` count decode: {{e}}\"))?;");
-                let _ = writeln!(out, "    let total_pages = if total_count <= 0 {{ 0 }} else {{ (total_count + per_page - 1) / per_page }};");
-                emit_mysql_plan_bind(&prim_c, args, &p.primary_sql.mysql_order, &[("limit", "per_page"), ("offset", "offset")], out);
-                let _ = writeln!(out, "    let rows = q.fetch_all(&handle.pool).await.map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
+                emit_mysql_paginate_join(fn_name, read_pool_expr, &count_c, &page_sql_expr, args, &sec.mysql_order, &p.primary_sql.mysql_order, out);
                 let _ = writeln!(out, "    if !rows.is_empty() {{");
-                let _ = writeln!(out, "        let cols = ::sqlx::Row::columns(&rows[0]);");
                 emit_mysql_plan_hoist(p, "        ", out);
                 let _ = writeln!(out, "        for row in &rows {{");
                 emit_mysql_plan_ref_build(p, fn_name, "            ", out);
@@ -345,23 +401,31 @@ pub(crate) fn emit_mysql_model_fns(
                 let _ = writeln!(out);
             }
             ModelQueryKind::Includes { .. } => {
-                emit_mysql_includes_fn(p, &prim_c, &params_sig, params_arg, args, enable_otel, out);
+                crate::emit_model_includes::emit_mysql_includes_fn(p, &prim_c, &params_sig, params_arg, args, has_replica, enable_otel, out);
             }
-            ModelQueryKind::GroupHaving { .. } => {
+            ModelQueryKind::Preload { .. } => {
+                crate::emit_model_includes::emit_mysql_preload_fn(p, &prim_c, &params_sig, params_arg, args, has_replica, enable_otel, out);
+            }
+            ModelQueryKind::FindBatch { .. } => {
+                crate::emit_model_r2::emit_mysql_find_batch_fn(p, &prim_c, &params_sig, params_arg, args, has_replica, enable_otel, out);
+            }
+            ModelQueryKind::GroupHaving { group_by, .. } => {
                 let (row_name, row_fields) = p.group_row_struct.as_ref().expect("group row struct");
                 let ret_ty = format!("Vec<{row_name}>");
+                let static_ord = row_fields.len() == group_by.len() + 1;
                 emit_mysql_on_tx_header(fn_name, &params_sig, &ret_ty, out);
                 emit_mysql_plan_bind(&prim_c, args, &p.primary_sql.mysql_order, &[], out);
                 let _ = writeln!(out, "    let rows = q.fetch_all(exec).await.map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
                 let _ = writeln!(out, "    rows.iter().map(|row| Ok::<_, ::sqlx::Error>({row_name} {{");
-                for f in row_fields {
-                    let expr = mysql_owned_field_expr(f, &rust_str_lit(&f.name));
-                    let _ = writeln!(out, "        {}: {expr},", f.name);
+                for (i, f) in row_fields.iter().enumerate() {
+                    let col_arg = if static_ord { format!("{i}usize") } else { rust_str_lit(&f.name) };
+                    let expr = sqlx_decode_field_expr(&p.model_table, &p.model_encrypts, f, mysql_owned_field_expr(f, &col_arg));
+                    let _ = writeln!(out, "        {}: {expr},", crate::model_ext::rust_field_ident(&f.name));
                 }
                 let _ = writeln!(out, "    }})).collect::<Result<Vec<_>, _>>().map_err(|e| format!(\"query `{fn_name}` decode: {{e}}\"))");
                 let _ = writeln!(out, "}}");
                 let _ = writeln!(out);
-                emit_mysql_pool_wrapper(fn_name, &params_sig, params_arg, &ret_ty, enable_otel, out);
+                emit_mysql_read_pool_wrapper(fn_name, &params_sig, params_arg, &ret_ty, has_replica, enable_otel, out);
             }
             ModelQueryKind::UpsertAll { columns, .. } => {
                 let f_map: BTreeMap<&str, &RecordFieldSpec> = p.fields.iter().map(|f| (f.name.as_str(), f)).collect();
@@ -370,13 +434,10 @@ pub(crate) fn emit_mysql_model_fns(
                 let _ = writeln!(out, "    if items.is_empty() {{ return Ok(0); }}");
                 let _ = writeln!(out, "    let mut total = 0u64;");
                 let _ = writeln!(out, "    for item in items {{");
+                emit_upsert_pre_encrypts(p, columns, "        ", out);
                 let _ = write!(out, "        let q = ::sqlx::query({prim_c})");
                 for c in columns {
-                    match f_map.get(c.as_str()).map(|f| (f.ty, f.optional)) {
-                        Some((ScalarType::String, false)) => { let _ = write!(out, ".bind(item.{c}.as_str())"); }
-                        Some((ScalarType::String, true)) => { let _ = write!(out, ".bind(item.{c}.as_deref())"); }
-                        _ => { let _ = write!(out, ".bind(item.{c})"); }
-                    }
+                    let _ = write!(out, ".bind({})", upsert_bind_expr(p, c, &f_map));
                 }
                 let _ = writeln!(out, ";");
                 let _ = writeln!(out, "        let done = q.execute(&mut *conn).await.map_err(|e| format!(\"upsert `{fn_name}`: {{e}}\"))?;");
@@ -386,6 +447,7 @@ pub(crate) fn emit_mysql_model_fns(
                 let _ = writeln!(out, "}}");
                 let _ = writeln!(out);
                 let _ = writeln!(out, "pub async fn {fn_name}(handle: &DbHandle, items: &[{}]) -> Result<u64, String> {{", p.spec.model);
+                let _ = writeln!(out, "    guard_write_role(current_db_role())?;");
                 emit_otel_async_open(out, "u64", enable_otel);
                 let _ = writeln!(out, "    if items.is_empty() {{");
                 let _ = writeln!(out, "        Ok(0)");
@@ -400,112 +462,58 @@ pub(crate) fn emit_mysql_model_fns(
                 let _ = writeln!(out);
             }
             _ => {
-                emit_mysql_ext_model_fn(p, &prim_c, &params_sig, params_arg, args, enable_otel, out);
+                emit_mysql_ext_model_fn(p, &prim_c, &params_sig, params_arg, args, has_replica, enable_otel, out);
             }
         }
     }
 }
 
-fn emit_mysql_includes_fn(
-    p: &ModelQueryPlan,
-    prim_c: &str,
-    params_sig: &str,
-    params_arg: &str,
+fn emit_mysql_paginate_join(
+    fn_name: &str,
+    read_pool_expr: &str,
+    count_c: &str,
+    page_sql_expr: &str,
     args: &[ModelParamSpec],
-    enable_otel: bool,
+    sec_order: &[String],
+    prim_order: &[String],
     out: &mut String,
 ) {
-    let Some((kind, ref aname, ref tmodel, ref ttable, ref fk, ref tfields)) = p.includes_assoc else { return; };
-    let fn_name = &p.spec.fn_name;
-    let assoc_pascal = to_pascal(aname);
-    let ret_item = format!("{}With{assoc_pascal}", p.spec.model);
-    let child_cols: Vec<&str> = tfields.iter().map(|f| f.name.as_str()).collect();
-    let _ = writeln!(out, "#[allow(dead_code)]");
-    let _ = writeln!(out, "pub async fn {fn_name}_on_tx(conn: &mut ::sqlx::mysql::MySqlConnection{params_sig}) -> Result<Vec<{ret_item}>, String> {{");
-    emit_mysql_plan_bind(prim_c, args, &p.primary_sql.mysql_order, &[], out);
-    let _ = writeln!(out, "    let prows = q.fetch_all(&mut *conn).await.map_err(|e| format!(\"query `{fn_name}`: {{e}}\"))?;");
-    let _ = writeln!(out, "    let parents = prows.iter().map(decode_model_{}).collect::<Result<Vec<_>, _>>().map_err(|e| format!(\"query `{fn_name}` decode: {{e}}\"))?;", to_snake(&p.spec.model));
-    let _ = writeln!(out, "    if parents.is_empty() {{ return Ok(Vec::new()); }}");
-    let key_expr = match kind {
-        AssocKind::HasMany | AssocKind::HasOne => format!("p.{}", p.pk_col),
-        AssocKind::BelongsTo => format!("p.{fk}"),
-    };
-    let where_col = match kind {
-        AssocKind::HasMany | AssocKind::HasOne => fk.as_str(),
-        AssocKind::BelongsTo => "id",
-    };
-    let _ = writeln!(out, "    let mut ids = Vec::with_capacity(parents.len());");
-    let _ = writeln!(out, "    for p in &parents {{ if !ids.contains(&{key_expr}) {{ ids.push({key_expr}); }} }}");
-    let _ = writeln!(out, "    let mut in_sql = String::from({});", rust_str_lit(&format!("SELECT {} FROM {ttable} WHERE {where_col} IN (", child_cols.join(", "))));
-    let _ = writeln!(out, "    for i in 0..ids.len() {{ if i > 0 {{ in_sql.push_str(\", \"); }} in_sql.push('?'); }}");
-    let _ = writeln!(out, "    in_sql.push(')');");
-    let _ = writeln!(out, "    let mut cq = ::sqlx::query(::sqlx::AssertSqlSafe(in_sql));");
-    let _ = writeln!(out, "    for id in &ids {{ cq = cq.bind(*id); }}");
-    let _ = writeln!(out, "    let crows = cq.fetch_all(&mut *conn).await.map_err(|e| format!(\"query `{fn_name}` preload: {{e}}\"))?;");
-    let _ = writeln!(out, "    let children = crows.iter().map(decode_model_{}).collect::<Result<Vec<_>, _>>().map_err(|e| format!(\"query `{fn_name}` preload decode: {{e}}\"))?;", to_snake(tmodel));
-    match kind {
-        AssocKind::HasMany => {
-            let _ = writeln!(out, "    let mut grouped: std::collections::HashMap<_, Vec<{tmodel}>> = std::collections::HashMap::new();");
-            let _ = writeln!(out, "    for c in children {{ grouped.entry(c.{fk}).or_default().push(c); }}");
-            let _ = writeln!(out, "    let mut out = Vec::with_capacity(parents.len());");
-            let _ = writeln!(out, "    for p in parents {{");
-            let _ = writeln!(out, "        let ch = grouped.remove(&p.{}).unwrap_or_default();", p.pk_col);
-            let _ = writeln!(out, "        out.push({ret_item} {{");
-            for f in &p.fields { let _ = writeln!(out, "            {}: p.{},", f.name, f.name); }
-            let _ = writeln!(out, "            {aname}: ch,");
-            let _ = writeln!(out, "        }});");
-            let _ = writeln!(out, "    }}");
-            let _ = writeln!(out, "    Ok(out)");
-        }
-        AssocKind::HasOne => {
-            let _ = writeln!(out, "    let mut by_fk: std::collections::HashMap<_, {tmodel}> = std::collections::HashMap::new();");
-            let _ = writeln!(out, "    for c in children {{ by_fk.entry(c.{fk}).or_insert(c); }}");
-            let _ = writeln!(out, "    let mut out = Vec::with_capacity(parents.len());");
-            let _ = writeln!(out, "    for p in parents {{");
-            let _ = writeln!(out, "        let child = by_fk.remove(&p.{});", p.pk_col);
-            let _ = writeln!(out, "        out.push({ret_item} {{");
-            for f in &p.fields { let _ = writeln!(out, "            {}: p.{},", f.name, f.name); }
-            let _ = writeln!(out, "            {aname}: child,");
-            let _ = writeln!(out, "        }});");
-            let _ = writeln!(out, "    }}");
-            let _ = writeln!(out, "    Ok(out)");
-        }
-        AssocKind::BelongsTo => {
-            let _ = writeln!(out, "    let mut by_id: std::collections::HashMap<_, {tmodel}> = std::collections::HashMap::new();");
-            let _ = writeln!(out, "    for c in children {{ by_id.insert(c.id, c); }}");
-            let _ = writeln!(out, "    let mut out = Vec::with_capacity(parents.len());");
-            let _ = writeln!(out, "    for p in parents {{");
-            let _ = writeln!(out, "        let target = by_id.get(&p.{fk}).cloned().ok_or_else(|| format!(\"missing `{aname}` for fk={{}}\", p.{fk}))?;");
-            let _ = writeln!(out, "        out.push({ret_item} {{");
-            for f in &p.fields { let _ = writeln!(out, "            {}: p.{},", f.name, f.name); }
-            let _ = writeln!(out, "            {aname}: target,");
-            let _ = writeln!(out, "        }});");
-            let _ = writeln!(out, "    }}");
-            let _ = writeln!(out, "    Ok(out)");
-        }
-    }
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "pub async fn {fn_name}(handle: &DbHandle{params_sig}) -> Result<Vec<{ret_item}>, String> {{");
-    emit_otel_async_open(out, &format!("Vec<{ret_item}>"), enable_otel);
-    let _ = writeln!(out, "    let mut conn = handle.pool.acquire().await.map_err(|e| format!(\"acquire `{fn_name}`: {{e}}\"))?;");
-    let _ = writeln!(out, "    {fn_name}_on_tx(&mut *conn{params_arg}).await");
-    emit_otel_async_close(out, "mysql", fn_name, enable_otel);
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
+    let _ = writeln!(out, "    let current_page = page.max(1);");
+    let _ = writeln!(out, "    let per_page = per_page.clamp(1, 1000);");
+    let _ = writeln!(out, "    let offset = (current_page - 1).saturating_mul(per_page);");
+    let _ = writeln!(out, "    let pool = {read_pool_expr};");
+    let _ = writeln!(out, "    let (crow, rows) = ::tokio::try_join!(");
+    let _ = writeln!(out, "        async {{");
+    emit_mysql_plan_bind(count_c, args, sec_order, &[], out);
+    let _ = writeln!(out, "            q.fetch_one(pool).await.map_err(|e| format!(\"query `{fn_name}` count: {{e}}\" ))");
+    let _ = writeln!(out, "        }},");
+    let _ = writeln!(out, "        async {{");
+    emit_mysql_plan_bind(page_sql_expr, args, prim_order, &[("limit", "per_page"), ("offset", "offset")], out);
+    let _ = writeln!(out, "            q.fetch_all(pool).await.map_err(|e| format!(\"query `{fn_name}`: {{e}}\" ))");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    )?;");
+    let _ = writeln!(out, "    let total_count: i64 = ::sqlx::Row::try_get(&crow, 0usize).map_err(|e| format!(\"query `{fn_name}` count decode: {{e}}\" ))?;");
+    let _ = writeln!(out, "    let total_pages = if total_count <= 0 {{ 0 }} else {{ (total_count + per_page - 1) / per_page }};");
 }
 
 fn emit_mysql_plan_hoist(p: &ModelQueryPlan, indent: &str, out: &mut String) {
-    emit_mysql_hoist_ordinals(&p.fields, "", "v_", indent, out);
-    if let Some((ref aname, _, _, ref tfields)) = p.eager_assoc {
-        emit_mysql_hoist_ordinals(tfields, &format!("{aname}__"), "a_", indent, out);
+    for (i, f) in p.fields.iter().enumerate() {
+        let _ = writeln!(out, "{indent}let idx_v_{} = {i}usize;", f.name);
+    }
+    if let Some((_, _, _, ref tfields)) = p.eager_assoc {
+        let base = p.fields.len();
+        for (i, tf) in tfields.iter().enumerate() {
+            let _ = writeln!(out, "{indent}let idx_a_{} = {}usize;", tf.name, base + i);
+        }
     }
 }
 
 fn emit_mysql_plan_ref_build(p: &ModelQueryPlan, fn_name: &str, indent: &str, out: &mut String) {
     emit_mysql_decode_ref_fields(&p.fields, "v_", fn_name, indent, out);
-    if let Some((ref aname, ref tmodel, _, ref tfields)) = p.eager_assoc {
+    emit_sqlx_decrypt_ref_locals(&p.model_table, &p.model_encrypts, &p.fields, "v_", fn_name, indent, out);
+    if let Some((ref aname, ref tmodel, ref ttable, ref tfields)) = p.eager_assoc {
         emit_mysql_decode_ref_fields(tfields, "a_", fn_name, indent, out);
+        emit_sqlx_decrypt_ref_locals(ttable, &p.eager_encrypts, tfields, "a_", fn_name, indent, out);
         let assoc_pascal = to_pascal(aname);
         let _ = writeln!(out, "{indent}let ref_row = {}With{assoc_pascal}Ref {{", p.spec.model);
         for f in &p.fields {

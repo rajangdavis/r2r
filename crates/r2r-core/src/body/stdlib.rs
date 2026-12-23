@@ -12,17 +12,21 @@ const FS_METHODS: &[&str] = &[
     "remove_dir_all", "remove_dir_all!", "read_dir", "read_dir!",
     "walk_files", "walk_files!", "exists?", "is_dir?", "is_file?",
     "canonicalize", "canonicalize!", "file_size", "file_size!", "is_symlink?",
+    "remove_file", "remove_file!", "rename", "rename!", "mtime_ms", "mtime_ms!",
 ];
 const PATH_METHODS: &[&str] = &[
     "join", "parent", "file_name", "file_stem", "extension",
     "strip_prefix", "starts_with?", "contained_join", "contained_join!",
 ];
 const ENV_METHODS: &[&str] = &["get", "get_or", "temp_dir", "current_dir", "current_dir!", "pid"];
-const CRYPTO_METHODS: &[&str] = &["sha256_hex", "hex_encode"];
-const TIME_METHODS: &[&str] = &["now_ms", "elapsed_ms", "sleep_ms"];
+const CRYPTO_METHODS: &[&str] = &[
+    "sha256_hex", "hex_encode", "random_hex", "random_hex!", "ct_eq",
+    "aes256_gcm_encrypt", "aes256_gcm_encrypt!", "aes256_gcm_decrypt", "aes256_gcm_decrypt!",
+];
+const TIME_METHODS: &[&str] = &["now_ms", "elapsed_ms", "sleep_ms", "sleep"];
 const BASE64_METHODS: &[&str] = &["encode"];
-const STDIN_METHODS: &[&str] = &["read_all", "read_all!"];
-const IO_METHODS: &[&str] = &["print", "puts", "eprintln"];
+const STDIN_METHODS: &[&str] = &["read_all", "read_all!", "read_line", "read_line!", "each_line!"];
+const IO_METHODS: &[&str] = &["print", "puts", "eprintln", "buffered", "tty?", "flush"];
 
 impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
     pub(super) fn stdlib_pos_args(
@@ -142,13 +146,15 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
     ) -> Result<LoweredExpr, CompileError> {
         match const_name {
             "Fs" => self.lower_fs_call(call, name, env),
+            "File" => self.lower_file_call(call, name, env),
             "Path" => self.lower_path_call(call, name, env),
             "Env" => self.lower_env_call(call, name, env),
             "Crypto" => self.lower_crypto_call(call, name, env),
             "Time" => self.lower_time_call(call, name, env),
             "Base64" => self.lower_base64_call(call, name, env),
-            "Stdin" => self.lower_stdin_call(call, name),
+            "Stdin" => self.lower_stdin_call(call, name, env),
             "Io" => self.lower_io_call(call, name, env),
+            "Par" => self.lower_par_call(call, name, env),
             _ => unreachable!(),
         }
     }
@@ -238,6 +244,28 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 let p = self.lower_str_arg(&args[0], env, &label)?;
                 self.mark_effect(EffectMask::IO);
                 Ok(LoweredExpr::new(format!("std::fs::symlink_metadata({p}).map(|__m| __m.file_type().is_symlink()).unwrap_or(false)"), Type::bool(), true))
+            }
+            ("remove_file", _) => {
+                let args = self.stdlib_pos_args(call, &label, 1)?;
+                let p = self.lower_str_arg(&args[0], env, &label)?;
+                self.mark_effect(EffectMask::IO);
+                let code = format!("std::fs::remove_file({p}).map_err(|__e| __e.to_string())");
+                Ok(self.finish_stdlib_fallible(is_bang, code, Type::Unit))
+            }
+            ("rename", _) => {
+                let args = self.stdlib_pos_args(call, &label, 2)?;
+                let from = self.lower_str_arg(&args[0], env, &label)?;
+                let to = self.lower_str_arg(&args[1], env, &label)?;
+                self.mark_effect(EffectMask::IO);
+                let code = format!("std::fs::rename({from}, {to}).map_err(|__e| __e.to_string())");
+                Ok(self.finish_stdlib_fallible(is_bang, code, Type::Unit))
+            }
+            ("mtime_ms", _) => {
+                let args = self.stdlib_pos_args(call, &label, 1)?;
+                let p = self.lower_str_arg(&args[0], env, &label)?;
+                self.mark_effect(EffectMask::IO);
+                self.require_runtime("fs_cli_helpers");
+                Ok(self.finish_stdlib_fallible(is_bang, format!("r2r_fs_mtime_ms({p})"), Type::i64()))
             }
             _ => Err(self.bad_suggest(
                 &call.location(),
@@ -374,19 +402,49 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         env: &BTreeMap<String, Type>,
     ) -> Result<LoweredExpr, CompileError> {
         let label = format!("Crypto.{name}");
-        match name {
-            "sha256_hex" => {
+        let (base, is_bang) = match name.strip_suffix('!') {
+            Some(b) => (b, true),
+            None => (name, false),
+        };
+        match (base, is_bang) {
+            ("sha256_hex", false) => {
                 let args = self.stdlib_pos_args(call, &label, 1)?;
-                let s = self.lower_str_arg(&args[0], env, &label)?;
+                let expr = self.lower_expr(&args[0], env, None)?;
                 self.mark_effect(EffectMask::CRYPTO);
                 self.require_runtime("crypto_sha256");
-                Ok(LoweredExpr::new(format!("r2r_crypto_sha256_hex({s})"), Type::string(), true))
+                if expr.ty.is_secret() {
+                    self.mark_effect(EffectMask::SECRET);
+                    Ok(LoweredExpr::new(format!("r2r_crypto_sha256_bytes({}.as_bytes())", expr.wrap()), Type::string(), true))
+                } else if expr.ty == Type::string() || matches!(expr.ty, Type::Enum { scalar: ScalarType::String, .. }) {
+                    Ok(LoweredExpr::new(format!("r2r_crypto_sha256_hex({})", expr.as_str_ref()), Type::string(), true))
+                } else {
+                    Err(self.bad(&args[0].location(), format!("`{label}` expects a string or secret argument, got `{}`", expr.ty.rust_type())))
+                }
             }
-            "hex_encode" => {
+            ("ct_eq", false) => self.lower_crypto_ct_eq(call, env),
+            ("hex_encode", false) => {
                 let args = self.stdlib_pos_args(call, &label, 1)?;
                 let s = self.lower_str_arg(&args[0], env, &label)?;
                 self.require_runtime("crypto_hex");
                 Ok(LoweredExpr::new(format!("r2r_crypto_hex_encode({s})"), Type::string(), true))
+            }
+            ("random_hex", _) => {
+                let args = self.stdlib_pos_args(call, &label, 1)?;
+                let n = self.lower_int_as_i64_arg(&args[0], env, &label)?;
+                self.mark_effect(EffectMask::CRYPTO);
+                self.require_runtime("crypto_aead");
+                Ok(self.finish_stdlib_fallible(is_bang, format!("r2r_crypto_random_hex({n})"), Type::string()))
+            }
+            ("aes256_gcm_encrypt", _) | ("aes256_gcm_decrypt", _) => {
+                let args = self.stdlib_pos_args(call, &label, 4)?;
+                let k = self.lower_str_arg(&args[0], env, &label)?;
+                let payload = self.lower_str_arg(&args[1], env, &label)?;
+                let salt = self.lower_str_arg(&args[2], env, &label)?;
+                let info = self.lower_str_arg(&args[3], env, &label)?;
+                self.mark_effect(EffectMask::CRYPTO);
+                self.require_runtime("crypto_aead");
+                let helper = if base == "aes256_gcm_encrypt" { "r2r_crypto_aes256_gcm_encrypt" } else { "r2r_crypto_aes256_gcm_decrypt" };
+                Ok(self.finish_stdlib_fallible(is_bang, format!("{helper}({k}, {payload}, {salt}, {info})"), Type::string()))
             }
             _ => Err(self.bad_suggest(
                 &call.location(),
@@ -425,6 +483,26 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 self.require_runtime("time_helpers");
                 Ok(LoweredExpr::new(format!("r2r_time_sleep_ms({ms})"), Type::Unit, true))
             }
+            "sleep" => {
+                let args = self.stdlib_pos_args(call, &label, 1)?;
+                let dur_ty = Type::Opaque(crate::duration::DURATION_TYPE.to_string());
+                let expr = self.lower_expr(&args[0], env, Some(&dur_ty))?;
+                if expr.ty != dur_ty {
+                    return Err(self.bad(
+                        &args[0].location(),
+                        format!(
+                            "`Time.sleep` expects a `Duration` argument (e.g. `5.seconds` or `250.milliseconds`; use `Time.sleep_ms` for integer milliseconds), got `{}`",
+                            expr.ty.rust_type()
+                        ),
+                    ));
+                }
+                self.mark_effect(EffectMask::CLOCK);
+                Ok(LoweredExpr::new(
+                    format!("std::thread::sleep({})", strip_single_outer_parens(&expr.code)),
+                    Type::Unit,
+                    true,
+                ))
+            }
             _ => Err(self.bad_suggest(
                 &call.location(),
                 format!("unknown method `{name}` on `Time`"),
@@ -461,7 +539,11 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         &mut self,
         call: &ruby_prism::CallNode<'a>,
         name: &str,
+        env: &BTreeMap<String, Type>,
     ) -> Result<LoweredExpr, CompileError> {
+        if name == "each_line!" {
+            return self.lower_stdin_each_line(call, env);
+        }
         let label = format!("Stdin.{name}");
         let (base, is_bang) = match name.strip_suffix('!') {
             Some(b) => (b, true),
@@ -473,6 +555,12 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 self.mark_effect(EffectMask::IO);
                 self.require_runtime("stdin_helpers");
                 Ok(self.finish_stdlib_fallible(is_bang, "r2r_stdin_read_all()".to_string(), Type::string()))
+            }
+            "read_line" => {
+                let _ = self.stdlib_pos_args(call, &label, 0)?;
+                self.mark_effect(EffectMask::IO);
+                self.require_runtime("stdin_line");
+                Ok(self.finish_stdlib_fallible(is_bang, "r2r_stdin_read_line()".to_string(), Type::opt(Type::string())))
             }
             _ => Err(self.bad_suggest(
                 &call.location(),
@@ -489,7 +577,21 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         name: &str,
         env: &BTreeMap<String, Type>,
     ) -> Result<LoweredExpr, CompileError> {
+        if name == "buffered" {
+            return self.lower_io_buffered(call, env);
+        }
         let label = format!("Io.{name}");
+        if name == "tty?" {
+            let _ = self.stdlib_pos_args(call, &label, 0)?;
+            self.mark_effect(EffectMask::IO);
+            return Ok(LoweredExpr::new("std::io::IsTerminal::is_terminal(&std::io::stdin())".to_string(), Type::bool(), true));
+        }
+        if name == "flush" {
+            let _ = self.stdlib_pos_args(call, &label, 0)?;
+            self.mark_effect(EffectMask::IO);
+            self.require_runtime("io_helpers");
+            return Ok(LoweredExpr::new("r2r_io_flush()".to_string(), Type::Unit, true));
+        }
         let helper = match name {
             "print" => "r2r_io_print",
             "puts" => "r2r_io_puts",
@@ -504,9 +606,21 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             }
         };
         let args = self.stdlib_pos_args(call, &label, 1)?;
-        let s = self.lower_str_arg(&args[0], env, &label)?;
+        if name == "puts" {
+            if let Some(fused) = self.try_lower_io_puts_fusion(&args[0], env)? {
+                return Ok(fused);
+            }
+        }
+        let expr = self.lower_expr(&args[0], env, Some(&Type::string()))?;
+        self.check_secret_log_arg(&args[0].location(), &expr.ty, &label)?;
+        let s = if expr.ty == Type::string() || matches!(expr.ty, Type::Enum { scalar: ScalarType::String, .. }) {
+            expr.as_str_ref()
+        } else {
+            return Err(self.bad(&args[0].location(), format!("`{label}` expects a string argument, got `{}`", expr.ty.rust_type())));
+        };
         self.mark_effect(EffectMask::IO);
         self.require_runtime("io_helpers");
         Ok(LoweredExpr::new(format!("{helper}({s})"), Type::Unit, true))
     }
+
 }

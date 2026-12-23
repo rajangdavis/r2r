@@ -2,18 +2,18 @@
 
 /// Default `ammonia` sanitizer, plain text converter, and ASCII strip helper.
 pub(crate) const BASE_RUNTIME: &str = r##"#[allow(dead_code)]
-fn trax_ruby_strip(text: &str) -> &str {
+fn sokuryu_ruby_strip(text: &str) -> &str {
     text.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace() || c == '\u{b}')
 }
 
-static TRAX_DEFAULT_SANITIZER: std::sync::LazyLock<::ammonia::Builder<'static>> = std::sync::LazyLock::new(|| {
+static SOKURYU_DEFAULT_SANITIZER: std::sync::LazyLock<::ammonia::Builder<'static>> = std::sync::LazyLock::new(|| {
     let mut builder = ::ammonia::Builder::default();
     builder.add_generic_attributes(&["class"]);
     builder
 });
-static TRAX_DEFAULT_CACHE: std::sync::LazyLock<std::sync::RwLock<(std::collections::HashMap<String, String>, usize)>> =
+static SOKURYU_DEFAULT_CACHE: std::sync::LazyLock<std::sync::RwLock<(std::collections::HashMap<String, String>, usize)>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new((std::collections::HashMap::new(), 0)));
-const TRAX_CACHE_MAX: usize = 8 << 20;
+const SOKURYU_CACHE_MAX: usize = 8 << 20;
 
 #[allow(dead_code)]
 pub fn sanitize_default_into(buf: &mut String, html: &str) {
@@ -22,17 +22,17 @@ pub fn sanitize_default_into(buf: &mut String, html: &str) {
     }
     let cacheable = html.len() <= 64 << 10;
     if cacheable {
-        let cache = TRAX_DEFAULT_CACHE.read().unwrap_or_else(|p| p.into_inner());
+        let cache = SOKURYU_DEFAULT_CACHE.read().unwrap_or_else(|p| p.into_inner());
         if let Some(out) = cache.0.get(html) { buf.push_str(out); return; }
     }
-    let out = TRAX_DEFAULT_SANITIZER.clean(html).to_string();
+    let out = SOKURYU_DEFAULT_SANITIZER.clean(html).to_string();
     buf.push_str(&out);
     if cacheable {
-        let mut cache = TRAX_DEFAULT_CACHE.write().unwrap_or_else(|p| p.into_inner());
+        let mut cache = SOKURYU_DEFAULT_CACHE.write().unwrap_or_else(|p| p.into_inner());
         let (map, bytes) = &mut *cache;
         if !map.contains_key(html) {
             let size = html.len() + out.len();
-            if *bytes + size > TRAX_CACHE_MAX { map.clear(); *bytes = 0; }
+            if *bytes + size > SOKURYU_CACHE_MAX { map.clear(); *bytes = 0; }
             map.insert(html.to_owned(), out);
             *bytes += size;
         }
@@ -47,26 +47,65 @@ pub fn sanitize_default(html: &str) -> String {
 }
 
 #[allow(dead_code)]
+fn unescape_basic_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let (mut i, mut copied) = (0, 0);
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &s[i..];
+            let repl = if rest.starts_with("&nbsp;") { Some((6, "\u{a0}")) }
+                else if rest.starts_with("&lt;") { Some((4, "<")) }
+                else if rest.starts_with("&gt;") { Some((4, ">")) }
+                else if rest.starts_with("&quot;") { Some((6, "\"")) }
+                else if rest.starts_with("&#39;") { Some((5, "'")) }
+                else if rest.starts_with("&#x27;") { Some((6, "'")) }
+                else if rest.starts_with("&amp;") { Some((5, "&")) }
+                else { None };
+            if let Some((len, ch)) = repl {
+                out.push_str(&s[copied..i]);
+                out.push_str(ch);
+                i += len;
+                copied = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&s[copied..]);
+    out
+}
+
+#[allow(dead_code)]
 pub fn plain_text(html: &str) -> String {
-    if !html.contains('<') && !html.contains('&') { return trax_ruby_strip(html).to_string(); }
+    if !html.contains('<') && !html.contains('&') { return sokuryu_ruby_strip(html).to_string(); }
+    if let Some(inner) = html.strip_prefix("<div>").and_then(|s| s.strip_suffix("</div>"))
+        .or_else(|| html.strip_prefix("<p>").and_then(|s| s.strip_suffix("</p>")))
+    {
+        if !inner.contains('<') && !inner.contains('>') && !inner.contains('&') {
+            return sokuryu_ruby_strip(inner).to_string();
+        }
+    }
     static EMPTY: std::sync::LazyLock<::ammonia::Builder<'static>> = std::sync::LazyLock::new(::ammonia::Builder::empty);
     let cleaned = EMPTY.clean(html).to_string();
-    let text = cleaned.replace("&nbsp;", "\u{a0}").replace("&lt;", "<").replace("&gt;", ">")
-        .replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&amp;", "&");
-    trax_ruby_strip(&text).to_string()
+    let stripped = sokuryu_ruby_strip(&cleaned);
+    if !stripped.contains('&') {
+        return if stripped.len() == cleaned.len() { cleaned } else { stripped.to_string() };
+    }
+    unescape_basic_html(stripped)
 }
 "##;
 
 /// `action_text_html` backed by HTML5 fragment parsing via `scraper`.
 pub(crate) const ACTION_TEXT_HTML_SCRAPER: &str = r##"#[allow(dead_code)]
 pub fn action_text_html(html: &str) -> String {
-    ::scraper::Html::parse_fragment(trax_ruby_strip(html)).root_element().inner_html()
+    ::scraper::Html::parse_fragment(sokuryu_ruby_strip(html)).root_element().inner_html()
 }
 "##;
 
 /// `action_text_html` fallback when `scraper` is not enabled.
 pub(crate) const ACTION_TEXT_HTML_PLAIN: &str = r##"#[allow(dead_code)]
-pub fn action_text_html(html: &str) -> String { trax_ruby_strip(html).to_string() }
+pub fn action_text_html(html: &str) -> String { sokuryu_ruby_strip(html).to_string() }
 "##;
 
 /// `is_all_emoji` backed by `regex` Unicode emoji/ZWJ/VS16 matching.
@@ -77,6 +116,9 @@ pub fn is_all_emoji(html: &str) -> bool {
     static EMOJI: std::sync::LazyLock<::regex::Regex> = std::sync::LazyLock::new(|| {
         ::regex::Regex::new(r"\A(?:\p{Emoji_Presentation}|\p{Extended_Pictographic}|\x{FE0F}|\x{200D}|\x{20E3}|[\x{1F3FB}-\x{1F3FF}])+\z").expect("emoji regex")
     });
+    if !html.contains('<') && !html.contains('&') {
+        return EMOJI.is_match(html.trim());
+    }
     EMOJI.is_match(EMPTY.clean(html).to_string().trim())
 }
 "##;
@@ -101,44 +143,61 @@ pub fn is_all_emoji(html: &str) -> bool {
 /// Shared runtime for custom declared `sanitizer` profiles, autolinker, and `/play` parser.
 pub(crate) const PROFILE_RUNTIME: &str = r##"#[allow(dead_code)]
 #[derive(serde::Deserialize)]
-struct TraxMention { id: i64, #[serde(default)] name: String, #[serde(default)] title: String, #[serde(default)] version: String }
+struct SokuryuMention { id: i64, #[serde(default)] name: String, #[serde(default)] title: String, #[serde(default)] version: String }
 
 #[allow(dead_code)]
-fn trax_parse_mentions(mentions_json: &str) -> Vec<TraxMention> {
+fn sokuryu_parse_mentions(mentions_json: &str) -> Vec<SokuryuMention> {
     let trimmed = mentions_json.trim();
     if trimmed.is_empty() || trimmed == "[]" { return Vec::new(); }
-    serde_json::from_str::<Vec<TraxMention>>(trimmed).unwrap_or_default()
+    serde_json::from_str::<Vec<SokuryuMention>>(trimmed).unwrap_or_default()
 }
 
-type TraxAttachmentFn = fn(&str, &str, &[TraxMention]) -> Option<String>;
-type TraxSoundFn = fn(&str) -> Option<String>;
+type SokuryuAttachmentFn = fn(&str, &str, &[SokuryuMention]) -> Option<String>;
+type SokuryuSoundFn = fn(&str) -> Option<String>;
 
-struct TraxSanitizer {
+struct SokuryuSanitizer {
     builder: ::ammonia::Builder<'static>,
+    allows_div: bool,
+    allows_p: bool,
     autolink: Option<&'static str>,
     cache: std::sync::RwLock<(std::collections::HashMap<String, String>, usize)>,
-    attachments: Option<TraxAttachmentFn>,
-    sounds: Option<TraxSoundFn>,
+    attachments: Option<SokuryuAttachmentFn>,
+    sounds: Option<SokuryuSoundFn>,
 }
 
-impl TraxSanitizer {
+impl SokuryuSanitizer {
     fn new(tags: &[&'static str], attributes: &[&'static str], link_rel: bool, autolink: Option<&'static str>) -> Self {
         let mut builder = ::ammonia::Builder::default();
+        let allows_div = tags.contains(&"div");
+        let allows_p = tags.contains(&"p");
         builder.tags(tags.iter().copied().collect());
         builder.tag_attributes(std::collections::HashMap::new());
         builder.generic_attributes(attributes.iter().copied().collect());
         if !link_rel { builder.link_rel(None); }
-        TraxSanitizer { builder, autolink, cache: std::sync::RwLock::new((std::collections::HashMap::new(), 0)), attachments: None, sounds: None }
+        SokuryuSanitizer { builder, allows_div, allows_p, autolink, cache: std::sync::RwLock::new((std::collections::HashMap::new(), 0)), attachments: None, sounds: None }
     }
-    #[allow(dead_code)] fn with_attachments(mut self, draw: TraxAttachmentFn) -> Self { self.attachments = Some(draw); self }
-    #[allow(dead_code)] fn with_sounds(mut self, draw: TraxSoundFn) -> Self { self.sounds = Some(draw); self }
+    #[allow(dead_code)] fn with_attachments(mut self, draw: SokuryuAttachmentFn) -> Self { self.attachments = Some(draw); self }
+    #[allow(dead_code)] fn with_sounds(mut self, draw: SokuryuSoundFn) -> Self { self.sounds = Some(draw); self }
 
-    fn clean_into(&self, buf: &mut String, html: &str, host: &str, mentions: &[TraxMention]) {
-        let bytes = html.as_bytes();
-        if !bytes.iter().any(|&b| (b < 0x20 && b != b'\n' && b != b'\t') || b >= 0x7f || matches!(b, b'<' | b'>' | b'&'))
-            && (self.sounds.is_none() || !html.contains("/play "))
-            && (self.autolink.is_none() || (!bytes.contains(&b'@') && !html.contains("://") && !bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"www."))))
-        { buf.push_str(html); return; }
+    fn is_safe_plain_fragment(&self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        !bytes.iter().any(|&b| (b < 0x20 && b != b'\n' && b != b'\t') || b >= 0x7f || matches!(b, b'<' | b'>' | b'&'))
+            && (self.sounds.is_none() || !text.contains("/play "))
+            && (self.autolink.is_none() || (!bytes.contains(&b'@') && !text.contains("://") && !bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"www."))))
+    }
+
+    fn clean_into(&self, buf: &mut String, html: &str, host: &str, mentions: &[SokuryuMention]) {
+        if self.is_safe_plain_fragment(html) { buf.push_str(html); return; }
+        if self.allows_div {
+            if let Some(inner) = html.strip_prefix("<div>").and_then(|s| s.strip_suffix("</div>")) {
+                if self.is_safe_plain_fragment(inner) { buf.push_str(html); return; }
+            }
+        }
+        if self.allows_p {
+            if let Some(inner) = html.strip_prefix("<p>").and_then(|s| s.strip_suffix("</p>")) {
+                if self.is_safe_plain_fragment(inner) { buf.push_str(html); return; }
+            }
+        }
         let drawn = self.attachments.is_some() && html.contains("<action-text-attachment");
         let cacheable = html.len() <= 64 << 10 && !drawn;
         if cacheable {
@@ -150,7 +209,7 @@ impl TraxSanitizer {
             None => {
                 let rewritten = self.attachments.filter(|_| drawn).and_then(|draw| draw(html, host, mentions));
                 let mut out = self.builder.clean(rewritten.as_deref().unwrap_or(html)).to_string();
-                if let Some(target) = self.autolink { out = trax_autolink(&out, target); }
+                if let Some(target) = self.autolink { out = sokuryu_autolink(&out, target); }
                 out
             }
         };
@@ -160,7 +219,7 @@ impl TraxSanitizer {
             let (map, bytes) = &mut *cache;
             if !map.contains_key(html) {
                 let size = html.len() + out.len();
-                if *bytes + size > TRAX_CACHE_MAX { map.clear(); *bytes = 0; }
+                if *bytes + size > SOKURYU_CACHE_MAX { map.clear(); *bytes = 0; }
                 map.insert(html.to_owned(), out);
                 *bytes += size;
             }
@@ -168,45 +227,44 @@ impl TraxSanitizer {
     }
 }
 
-const TRAX_AUTOLINK_SCHEMES: [&str; 24] = [
+const SOKURYU_AUTOLINK_SCHEMES: [&str; 24] = [
     "ed2k", "ftp", "http", "https", "irc", "mailto", "news", "gopher", "nntp", "telnet", "webcal", "xmpp",
     "callto", "feed", "svn", "urn", "aim", "rsync", "tag", "ssh", "sftp", "rtsp", "afs", "file",
 ];
 
-fn trax_autolink(html: &str, target: &str) -> String {
+fn sokuryu_autolink(html: &str, target: &str) -> String {
     let has_at = html.as_bytes().contains(&b'@');
     let has_url = html.contains("://") || html.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"www."));
     match (has_at, has_url) {
         (false, false) => html.to_owned(),
-        (true, false) => trax_autolink_emails(html, target),
-        (false, true) => trax_autolink_urls(html, target),
-        (true, true) => trax_autolink_emails(&trax_autolink_urls(html, target), target),
+        (true, false) => sokuryu_autolink_emails(html, target),
+        (false, true) => sokuryu_autolink_urls(html, target),
+        (true, true) => sokuryu_autolink_emails(&sokuryu_autolink_urls(html, target), target),
     }
 }
 
-fn trax_inside_tag(lower: &str, tag: &str) -> bool {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
+fn sokuryu_inside_tag(lower: &str, open: &str, close: &str) -> bool {
     let mut end = lower.len();
-    while let Some(at) = lower[..end].rfind(&open) {
+    while let Some(at) = lower[..end].rfind(open) {
         end = at;
         let after = &lower[at + open.len()..];
         if after.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') { continue; }
-        if let Some(gt) = after.find('>') { return !after[gt + 1..].contains(&close); }
+        if let Some(gt) = after.find('>') { return !after[gt + 1..].contains(close); }
     }
     false
 }
 
-fn trax_autolinked(left: &str, right: &str) -> bool {
+fn sokuryu_autolinked(left: &str, right: &str) -> bool {
     let after_gt = left.rfind('>').map_or(0, |at| at + 1);
     let tail = &left[after_gt..];
     let inner = tail.char_indices().last().map_or("", |(k, _)| &tail[..k]);
     if inner.contains('<') && right.contains('>') { return true; }
+    if !left.contains('<') { return false; }
     let lower = left.to_ascii_lowercase();
-    trax_inside_tag(&lower, "a") || trax_inside_tag(&lower, "code") || trax_inside_tag(&lower, "pre")
+    sokuryu_inside_tag(&lower, "<a", "</a>") || sokuryu_inside_tag(&lower, "<code", "</code>") || sokuryu_inside_tag(&lower, "<pre", "</pre>")
 }
 
-fn trax_autolink_urls(html: &str, target: &str) -> String {
+fn sokuryu_autolink_urls(html: &str, target: &str) -> String {
     let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len() + 64);
     let (mut i, mut copied) = (0, 0);
@@ -217,7 +275,7 @@ fn trax_autolink_urls(html: &str, target: &str) -> String {
         let lower: String = rest.bytes().take(12).map(|b| b.to_ascii_lowercase() as char).collect();
         let www_ok = i == 0 || !matches!(bytes[i - 1], b'.' | b'_' | b'-' | b'/');
         let prefix = if www_ok && lower.starts_with("www.") { Some((4, false)) } else {
-            TRAX_AUTOLINK_SCHEMES.iter().filter(|s| lower.starts_with(*s) && rest[s.len()..].starts_with("://")).map(|s| (s.len() + 3, true)).next()
+            SOKURYU_AUTOLINK_SCHEMES.iter().filter(|s| lower.starts_with(*s) && rest[s.len()..].starts_with("://")).map(|s| (s.len() + 3, true)).next()
         };
         let Some((plen, scheme)) = prefix else { i += 1; continue; };
         let body = &rest[plen..];
@@ -226,7 +284,7 @@ fn trax_autolink_urls(html: &str, target: &str) -> String {
         let end = i + plen + body_len;
         out.push_str(&html[copied..i]);
         copied = end;
-        if trax_autolinked(&html[..i], &html[end..]) { out.push_str(&html[i..end]); i = end; continue; }
+        if sokuryu_autolinked(&html[..i], &html[end..]) { out.push_str(&html[i..end]); i = end; continue; }
         let mut href = html[i..end].to_string();
         let mut trailing = String::new();
         loop {
@@ -254,7 +312,7 @@ fn trax_autolink_urls(html: &str, target: &str) -> String {
     out
 }
 
-fn trax_autolink_emails(html: &str, target: &str) -> String {
+fn sokuryu_autolink_emails(html: &str, target: &str) -> String {
     let local = |c: char| c.is_ascii_alphanumeric() || "_.!#$%&'*/=?^`{|}~+-".contains(c);
     let first = |c: char| c.is_ascii_alphanumeric() || "_.!#$%+-".contains(c);
     let label = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
@@ -280,7 +338,7 @@ fn trax_autolink_emails(html: &str, target: &str) -> String {
         if labels < 2 { continue; }
         let end = at + 1 + len;
         search = end;
-        if trax_autolinked(&html[..start], &html[end..]) { continue; }
+        if sokuryu_autolinked(&html[..start], &html[end..]) { continue; }
         let address = html[start..end].replace('&', "&amp;").replace('\'', "&#39;");
         out.push_str(&html[copied..start]);
         out.push_str(&format!("<a target=\"{target}\" href=\"mailto:{address}\">{address}</a>"));
@@ -291,7 +349,7 @@ fn trax_autolink_emails(html: &str, target: &str) -> String {
 }
 
 #[allow(dead_code)]
-fn trax_play_name(html: &str) -> Option<String> {
+fn sokuryu_play_name(html: &str) -> Option<String> {
     if !html.contains("/play ") { return None; }
     let text = plain_text(html);
     let name = text.strip_prefix("/play ")?;
@@ -299,8 +357,8 @@ fn trax_play_name(html: &str) -> Option<String> {
 }
 
 #[allow(dead_code)]
-fn trax_editable_simple(buf: &mut String, html: &str) {
-    let source = trax_ruby_strip(html);
+fn sokuryu_editable_simple(buf: &mut String, html: &str) {
+    let source = sokuryu_ruby_strip(html);
     if source.chars().all(char::is_whitespace) { return; }
     buf.push_str("value=\"");
     for c in source.chars() {
@@ -312,7 +370,7 @@ fn trax_editable_simple(buf: &mut String, html: &str) {
 
 /// Base64 GlobalID `sgid` decoder for ActionText mention attachables.
 pub(crate) const ATTACHABLE_BASE64_RUNTIME: &str = r##"#[allow(dead_code)]
-fn trax_attachable_gid(sgid: &str) -> Option<(String, i64)> {
+fn sokuryu_attachable_gid(sgid: &str) -> Option<(String, i64)> {
     use ::base64::Engine;
     let decode = |text: &str| -> Option<String> {
         let text = text.trim_end_matches('=');
@@ -336,30 +394,30 @@ fn trax_attachable_gid(sgid: &str) -> Option<(String, i64)> {
 
 /// Fallback `sgid` decoder stub when mentions are not configured.
 pub(crate) const ATTACHABLE_NOOP_RUNTIME: &str = r##"#[allow(dead_code)]
-fn trax_attachable_gid(_sgid: &str) -> Option<(String, i64)> { None }
+fn sokuryu_attachable_gid(_sgid: &str) -> Option<(String, i64)> { None }
 "##;
 
 /// ActionText opengraph embed and mention DOM rewriting runtime.
-pub(crate) const ATTACHMENT_RUNTIME: &str = r##"struct TraxOpengraph { href: Option<String>, url: Option<String>, filename: Option<String>, description: Option<String> }
-const TRAX_OPENGRAPH: &str = "application/vnd.actiontext.opengraph-embed";
-const TRAX_MENTION: &str = "application/vnd.campfire.mention";
-const TRAX_TWITTER_AVATAR: &str = "https://pbs.twimg.com/profile_images";
-const TRAX_VOID_TAGS: [&str; 14] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
-enum TraxAttachment { Opengraph(TraxOpengraph), Mention(Option<i64>) }
-type TraxOpengraphDrawFn = fn(&str, &str, &str, &str, &str, bool, bool, bool) -> String;
-type TraxMentionDrawFn = fn(i64, &str, &str, &str) -> String;
+pub(crate) const ATTACHMENT_RUNTIME: &str = r##"struct SokuryuOpengraph { href: Option<String>, url: Option<String>, filename: Option<String>, description: Option<String> }
+const SOKURYU_OPENGRAPH: &str = "application/vnd.actiontext.opengraph-embed";
+const SOKURYU_MENTION: &str = "application/vnd.campfire.mention";
+const SOKURYU_TWITTER_AVATAR: &str = "https://pbs.twimg.com/profile_images";
+const SOKURYU_VOID_TAGS: [&str; 14] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
+enum SokuryuAttachment { Opengraph(SokuryuOpengraph), Mention(Option<i64>) }
+type SokuryuOpengraphDrawFn = fn(&str, &str, &str, &str, &str, bool, bool, bool) -> String;
+type SokuryuMentionDrawFn = fn(i64, &str, &str, &str) -> String;
 
-fn trax_rails_plain_text(element: ::scraper::ElementRef) -> String {
+fn sokuryu_rails_plain_text(element: ::scraper::ElementRef) -> String {
     let chomp = |text: String| text.trim_end_matches(['\n', '\r']).to_string();
     let mut out = String::new();
     for child in element.children() {
         if let Some(child) = ::scraper::ElementRef::wrap(child) {
             match child.value().name() {
                 "action-text-attachment" => {}
-                "p" | "h1" => out.push_str(&format!("{}\n\n", chomp(trax_rails_plain_text(child)))),
-                "div" => out.push_str(&format!("{}\n", chomp(trax_rails_plain_text(child)))),
+                "p" | "h1" => out.push_str(&format!("{}\n\n", chomp(sokuryu_rails_plain_text(child)))),
+                "div" => out.push_str(&format!("{}\n", chomp(sokuryu_rails_plain_text(child)))),
                 "br" => out.push('\n'),
-                _ => out.push_str(&trax_rails_plain_text(child)),
+                _ => out.push_str(&sokuryu_rails_plain_text(child)),
             }
         } else if let Some(text) = child.value().as_text() {
             let text: &str = text;
@@ -369,7 +427,7 @@ fn trax_rails_plain_text(element: ::scraper::ElementRef) -> String {
     out
 }
 
-fn trax_web_url(value: Option<&str>, request_host: &str) -> Option<String> {
+fn sokuryu_web_url(value: Option<&str>, request_host: &str) -> Option<String> {
     let value = value?;
     if value.trim().is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) || value.bytes().any(|b| b"<>\"\\^`{|}".contains(&b)) { return None; }
     let bytes = value.as_bytes();
@@ -389,69 +447,72 @@ fn trax_web_url(value: Option<&str>, request_host: &str) -> Option<String> {
     (named && canonical(host) != canonical(request_host)).then(|| value.to_string())
 }
 
-fn trax_request_host(base: &str) -> &str {
+fn sokuryu_request_host(base: &str) -> &str {
     let rest = base.split_once("://").map_or(base, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     authority.rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("")
 }
 
-fn trax_element_text(element: ::scraper::ElementRef) -> String { trax_ruby_strip(&element.text().collect::<String>()).to_string() }
+fn sokuryu_element_text(element: ::scraper::ElementRef) -> String { sokuryu_ruby_strip(&element.text().collect::<String>()).to_string() }
 
-fn trax_opengraph(element: ::scraper::ElementRef, host: &str) -> TraxOpengraph {
+fn sokuryu_opengraph(element: ::scraper::ElementRef, host: &str) -> SokuryuOpengraph {
     let attr = |name: &str| element.value().attr(name);
     if attr("filename").is_some_and(|f| !f.trim().is_empty()) {
-        return TraxOpengraph { href: trax_web_url(attr("href"), host), url: trax_web_url(attr("url"), host), filename: attr("filename").map(str::to_string), description: attr("caption").map(str::to_string) };
+        return SokuryuOpengraph { href: sokuryu_web_url(attr("href"), host), url: sokuryu_web_url(attr("url"), host), filename: attr("filename").map(str::to_string), description: attr("caption").map(str::to_string) };
     }
+    static SEL_TITLE: std::sync::LazyLock<::scraper::Selector> = std::sync::LazyLock::new(|| ::scraper::Selector::parse(".og-embed__title").expect("selector"));
+    static SEL_A: std::sync::LazyLock<::scraper::Selector> = std::sync::LazyLock::new(|| ::scraper::Selector::parse("a").expect("selector"));
+    static SEL_IMG: std::sync::LazyLock<::scraper::Selector> = std::sync::LazyLock::new(|| ::scraper::Selector::parse(".og-embed__image img").expect("selector"));
+    static SEL_DESC: std::sync::LazyLock<::scraper::Selector> = std::sync::LazyLock::new(|| ::scraper::Selector::parse(".og-embed__description").expect("selector"));
     let fragment = ::scraper::Html::parse_fragment(attr("content").unwrap_or(""));
-    let find = |css: &str| fragment.select(&::scraper::Selector::parse(css).expect("selector")).next();
-    let title = find(".og-embed__title");
-    let link = title.and_then(|t| t.select(&::scraper::Selector::parse("a").expect("selector")).next());
-    TraxOpengraph {
-        href: trax_web_url(link.and_then(|l| l.value().attr("href")), host),
-        url: trax_web_url(find(".og-embed__image img").and_then(|i| i.value().attr("src")), host),
-        filename: link.or(title).map(trax_element_text),
-        description: find(".og-embed__description").map(trax_element_text),
+    let title = fragment.select(&SEL_TITLE).next();
+    let link = title.and_then(|t| t.select(&SEL_A).next());
+    SokuryuOpengraph {
+        href: sokuryu_web_url(link.and_then(|l| l.value().attr("href")), host),
+        url: sokuryu_web_url(fragment.select(&SEL_IMG).next().and_then(|i| i.value().attr("src")), host),
+        filename: link.or(title).map(sokuryu_element_text),
+        description: fragment.select(&SEL_DESC).next().map(sokuryu_element_text),
     }
 }
 
-fn trax_truncate(text: &str, length: usize) -> String {
+fn sokuryu_truncate(text: &str, length: usize) -> String {
     if text.chars().count() <= length { return text.to_string(); }
     let kept: String = text.chars().take(length - 1).collect();
     format!("{kept}…")
 }
 
-fn trax_draw_opengraph(draw: TraxOpengraphDrawFn, embed: &TraxOpengraph) -> String {
+fn sokuryu_draw_opengraph(draw: SokuryuOpengraphDrawFn, embed: &SokuryuOpengraph) -> String {
     let href = embed.href.as_deref().unwrap_or("");
     let filename = embed.filename.as_deref().unwrap_or("");
-    let title = match &embed.filename { Some(f) => trax_truncate(f, 280), None => href.to_string() };
-    let description = trax_truncate(embed.description.as_deref().unwrap_or(""), 560);
+    let title = match &embed.filename { Some(f) => sokuryu_truncate(f, 280), None => href.to_string() };
+    let description = sokuryu_truncate(embed.description.as_deref().unwrap_or(""), 560);
     let image = embed.url.as_deref().unwrap_or("");
-    draw(href, &title, &description, image, filename, image.starts_with(TRAX_TWITTER_AVATAR), embed.href.is_some(), embed.url.is_some())
+    draw(href, &title, &description, image, filename, image.starts_with(SOKURYU_TWITTER_AVATAR), embed.href.is_some(), embed.url.is_some())
 }
 
-fn trax_is_embed(element: ::scraper::ElementRef) -> bool {
-    element.value().name() == "action-text-attachment" && element.value().attr("content-type").is_some_and(|t| t.contains(TRAX_OPENGRAPH) || t.contains(TRAX_MENTION))
+fn sokuryu_is_embed(element: ::scraper::ElementRef) -> bool {
+    element.value().name() == "action-text-attachment" && element.value().attr("content-type").is_some_and(|t| t.contains(SOKURYU_OPENGRAPH) || t.contains(SOKURYU_MENTION))
 }
 
-fn trax_find_embeds(element: ::scraper::ElementRef, host: &str, found: &mut Vec<TraxAttachment>) {
+fn sokuryu_find_embeds(element: ::scraper::ElementRef, host: &str, found: &mut Vec<SokuryuAttachment>) {
     for child in element.children() {
         if let Some(child) = ::scraper::ElementRef::wrap(child) {
-            if trax_is_embed(child) {
-                if child.value().attr("content-type").is_some_and(|t| t.contains(TRAX_MENTION)) {
-                    let user = child.value().attr("sgid").and_then(trax_attachable_gid).filter(|(model, _)| model == "User");
-                    found.push(TraxAttachment::Mention(user.map(|(_, id)| id)));
+            if sokuryu_is_embed(child) {
+                if child.value().attr("content-type").is_some_and(|t| t.contains(SOKURYU_MENTION)) {
+                    let user = child.value().attr("sgid").and_then(sokuryu_attachable_gid).filter(|(model, _)| model == "User");
+                    found.push(SokuryuAttachment::Mention(user.map(|(_, id)| id)));
                 } else {
-                    found.push(TraxAttachment::Opengraph(trax_opengraph(child, host)));
+                    found.push(SokuryuAttachment::Opengraph(sokuryu_opengraph(child, host)));
                 }
-            } else { trax_find_embeds(child, host, found); }
+            } else { sokuryu_find_embeds(child, host, found); }
         }
     }
 }
 
-fn trax_has_attachment(element: ::scraper::ElementRef) -> bool { element.descendants().filter_map(::scraper::ElementRef::wrap).any(|e| e.value().name() == "action-text-attachment") }
-fn trax_has_div(element: ::scraper::ElementRef) -> bool { element.descendants().filter_map(::scraper::ElementRef::wrap).any(|e| e.value().name() == "div") }
+fn sokuryu_has_attachment(element: ::scraper::ElementRef) -> bool { element.descendants().filter_map(::scraper::ElementRef::wrap).any(|e| e.value().name() == "action-text-attachment") }
+fn sokuryu_has_div(element: ::scraper::ElementRef) -> bool { element.descendants().filter_map(::scraper::ElementRef::wrap).any(|e| e.value().name() == "div") }
 
-fn trax_normalize_tweet_url(url: &str) -> String {
+fn sokuryu_normalize_tweet_url(url: &str) -> String {
     if url.trim().is_empty() || url.chars().any(char::is_whitespace) || !(url.contains("x.com") || url.contains("twitter.com")) { return url.to_string(); }
     let (rest, fragment) = match url.split_once('#') { Some((r, f)) => (r, format!("#{f}")), None => (url, String::new()) };
     let rest = rest.split_once('?').map_or(rest, |(r, _)| r);
@@ -463,67 +524,67 @@ fn trax_normalize_tweet_url(url: &str) -> String {
     format!("{scheme}://{userinfo}{host}{port}{path}{fragment}")
 }
 
-fn trax_escape_into(out: &mut String, text: &str, attribute: bool) {
+fn sokuryu_escape_into(out: &mut String, text: &str, attribute: bool) {
     for c in text.chars() {
         match c { '&' => out.push_str("&amp;"), '<' => out.push_str("&lt;"), '>' => out.push_str("&gt;"), '"' if attribute => out.push_str("&quot;"), _ => out.push(c) }
     }
 }
 
-struct TraxBody { drawn: Vec<String>, solo: bool, trix: bool }
+struct SokuryuBody { drawn: Vec<String>, solo: bool, trix: bool }
 
-fn trax_write_body(element: ::scraper::ElementRef, body: &TraxBody, next: &mut usize, out: &mut String) {
+fn sokuryu_write_body(element: ::scraper::ElementRef, body: &SokuryuBody, next: &mut usize, out: &mut String) {
     for child in element.children() {
         if let Some(child) = ::scraper::ElementRef::wrap(child) {
             let name = child.value().name();
-            if trax_is_embed(child) {
+            if sokuryu_is_embed(child) {
                 if let Some(drawn) = body.drawn.get(*next) { out.push_str(drawn); }
                 *next += 1; continue;
             }
-            if body.solo && !body.trix && name == "p" && !trax_has_attachment(child) { continue; }
+            if body.solo && !body.trix && name == "p" && !sokuryu_has_attachment(child) { continue; }
             out.push('<'); out.push_str(name);
             for (key, value) in child.value().attrs() {
-                out.push(' '); out.push_str(key); out.push_str("=\""); trax_escape_into(out, value, true); out.push('"');
+                out.push(' '); out.push_str(key); out.push_str("=\""); sokuryu_escape_into(out, value, true); out.push('"');
             }
             out.push('>');
             if body.solo && body.trix && name == "div" {
                 if let Some(drawn) = body.drawn.first() { out.push_str(drawn); }
-            } else if !TRAX_VOID_TAGS.contains(&name) { trax_write_body(child, body, next, out); }
-            if !TRAX_VOID_TAGS.contains(&name) { out.push_str("</"); out.push_str(name); out.push('>'); }
+            } else if !SOKURYU_VOID_TAGS.contains(&name) { sokuryu_write_body(child, body, next, out); }
+            if !SOKURYU_VOID_TAGS.contains(&name) { out.push_str("</"); out.push_str(name); out.push('>'); }
         } else if let Some(text) = child.value().as_text() {
             let text: &str = text;
-            trax_escape_into(out, text, false);
+            sokuryu_escape_into(out, text, false);
         }
     }
 }
 
-fn trax_draw_embeds(html: &str, host: &str, draw: Option<TraxOpengraphDrawFn>, draw_mention: Option<TraxMentionDrawFn>, mentions: &[TraxMention]) -> Option<String> {
-    let host = trax_request_host(host);
+fn sokuryu_draw_embeds(html: &str, host: &str, draw: Option<SokuryuOpengraphDrawFn>, draw_mention: Option<SokuryuMentionDrawFn>, mentions: &[SokuryuMention]) -> Option<String> {
+    let host = sokuryu_request_host(host);
     let fragment = ::scraper::Html::parse_fragment(html);
     let root = fragment.root_element();
     let mut found = Vec::new();
-    trax_find_embeds(root, host, &mut found);
+    sokuryu_find_embeds(root, host, &mut found);
     if found.is_empty() { return None; }
-    let solo = found.len() == 1 && matches!(&found[0], TraxAttachment::Opengraph(embed) if embed.href.as_deref().is_some_and(|href| {
-        let text = trax_rails_plain_text(root);
-        trax_normalize_tweet_url(href) == trax_normalize_tweet_url(text.trim_end_matches(['\n', '\r']))
+    let solo = found.len() == 1 && matches!(&found[0], SokuryuAttachment::Opengraph(embed) if embed.href.as_deref().is_some_and(|href| {
+        let text = sokuryu_rails_plain_text(root);
+        sokuryu_normalize_tweet_url(href) == sokuryu_normalize_tweet_url(text.trim_end_matches(['\n', '\r']))
     }));
-    let draw_one = |attachment: &TraxAttachment| match attachment {
-        TraxAttachment::Opengraph(embed) => draw.map(|d| trax_draw_opengraph(d, embed)).unwrap_or_default(),
-        TraxAttachment::Mention(id) => match (draw_mention, id.and_then(|uid| mentions.iter().find(|m| m.id == uid))) {
+    let draw_one = |attachment: &SokuryuAttachment| match attachment {
+        SokuryuAttachment::Opengraph(embed) => draw.map(|d| sokuryu_draw_opengraph(d, embed)).unwrap_or_default(),
+        SokuryuAttachment::Mention(id) => match (draw_mention, id.and_then(|uid| mentions.iter().find(|m| m.id == uid))) {
             (Some(d), Some(user)) => d(user.id, &user.name, &user.title, &user.version),
             _ => String::new(),
         },
     };
-    let body = TraxBody {
+    let body = SokuryuBody {
         drawn: found.iter().map(|a| {
             let mut drawn = draw_one(a);
             if drawn.ends_with('\n') { drawn.pop(); if drawn.ends_with('\r') { drawn.pop(); } }
             drawn
         }).collect(),
-        solo, trix: trax_has_div(root),
+        solo, trix: sokuryu_has_div(root),
     };
     let mut out = String::new();
-    trax_write_body(root, &body, &mut 0, &mut out);
+    sokuryu_write_body(root, &body, &mut 0, &mut out);
     Some(out)
 }
 "##;

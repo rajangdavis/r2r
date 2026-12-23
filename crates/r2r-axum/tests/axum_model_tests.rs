@@ -1,6 +1,6 @@
 use r2r_axum::{compile, emit_files};
 use std::path::PathBuf;
-mod common;
+use crate::common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -46,9 +46,9 @@ fn assert_emitted_crate_checks(dir: &std::path::Path, label: &str, files: &std::
     );
 }
 
-fn full_trax_app_source(db_line: &str) -> String {
+fn full_sokuryu_app_source(db_line: &str) -> String {
     format!(r##"
-application "chirper_trax", version: "0.2.0" do
+application "chirper_sokuryu", version: "0.2.0" do
   set :rust, :none
   set :port, 8080
   use_layer :front, cache_mb: 0
@@ -253,11 +253,11 @@ fn assert_routes_streaming_invariants(routes_rs: &str) {
 }
 
 #[test]
-fn trax_models_serializers_and_html_streaming_sqlite_full_check() {
-    let src = full_trax_app_source(
+fn sokuryu_models_serializers_and_html_streaming_sqlite_full_check() {
+    let src = full_sokuryu_app_source(
         r#"database :sqlite, path: "chirps.sqlite3", env: "DATABASE_PATH", pool: 4"#,
     );
-    let ir = compile("chirper_sqlite.rbst", &src).expect("SQLite Trax app must compile");
+    let ir = compile("chirper_sqlite.rbst", &src).expect("SQLite Sokuryu app must compile");
     assert!(ir.has_sql());
     assert_eq!(ir.sql.models.len(), 2);
     assert_eq!(ir.sql.serializers.len(), 2);
@@ -270,16 +270,16 @@ fn trax_models_serializers_and_html_streaming_sqlite_full_check() {
     assert_routes_streaming_invariants(&files["src/routes.rs"]);
 
     let dir = make_temp_dir("sqlite");
-    assert_emitted_crate_checks(&dir, "SQLite Trax", &files);
+    assert_emitted_crate_checks(&dir, "SQLite Sokuryu", &files);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn trax_models_serializers_and_html_streaming_mysql_full_check() {
-    let src = full_trax_app_source(
+fn sokuryu_models_serializers_and_html_streaming_mysql_full_check() {
+    let src = full_sokuryu_app_source(
         r#"database :mysql, url: "mysql://root:pass@127.0.0.1:3306/chirps", env: "DATABASE_URL", pool: 32"#,
     );
-    let ir = compile("chirper_mysql.rbst", &src).expect("MySQL Trax app must compile");
+    let ir = compile("chirper_mysql.rbst", &src).expect("MySQL Sokuryu app must compile");
     let files = emit_files(&ir);
     assert!(files["Cargo.toml"].contains("bytes = \"1\""));
     assert!(files["Cargo.toml"].contains("sqlx"));
@@ -287,14 +287,14 @@ fn trax_models_serializers_and_html_streaming_mysql_full_check() {
     assert_routes_streaming_invariants(&files["src/routes.rs"]);
 
     let dir = make_temp_dir("mysql");
-    assert_emitted_crate_checks(&dir, "MySQL Trax", &files);
+    assert_emitted_crate_checks(&dir, "MySQL Sokuryu", &files);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn refusal_invalid_model_chain_columns_and_associations() {
     let base = r##"
-application "bad_trax", version: "0.1.0" do
+application "bad_sokuryu", version: "0.1.0" do
   database :sqlite, path: "bad.sqlite3"
   table :authors do
     column :id, :i64, primary_key: true

@@ -47,6 +47,8 @@ pub struct CausalProvenance {
     pub ir_sha384: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_suite_digest: Option<String>,
+    #[serde(default)]
+    pub laws_declared_count: u64,
     pub laws_executed_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_diff_severity: Option<String>,
@@ -80,7 +82,22 @@ impl CausalProvenance {
     ) -> Self {
         let spec_ir_digest = spec_ir_digest.into();
         let stale_eval = check_stale_eval(&spec_ir_digest, eval_suite_digest.as_deref(), laws_executed_count);
-        Self { spec_ir_digest, ir_sha384, eval_suite_digest, laws_executed_count, schema_diff_severity, stale_eval, perf_notices }
+        Self {
+            spec_ir_digest,
+            ir_sha384,
+            eval_suite_digest,
+            laws_declared_count: laws_executed_count,
+            laws_executed_count,
+            schema_diff_severity,
+            stale_eval,
+            perf_notices,
+        }
+    }
+
+    /// Sets the number of laws declared by the compiled unit.
+    pub fn with_laws_declared(mut self, laws_declared_count: u64) -> Self {
+        self.laws_declared_count = laws_declared_count;
+        self
     }
 
     /// Recomputes whether this provenance record is stale or vacuous.
@@ -91,6 +108,9 @@ impl CausalProvenance {
     /// Appends a deterministic plain-text provenance summary to `out`.
     pub fn format_text(&self, out: &mut String) {
         let _ = write!(out, "provenance: spec_ir_digest={}, laws_executed={}, stale_eval={}", self.spec_ir_digest, self.laws_executed_count, self.stale_eval);
+        if self.laws_declared_count > 0 && self.laws_declared_count != self.laws_executed_count {
+            let _ = write!(out, ", laws_declared={}", self.laws_declared_count);
+        }
         if let Some(sha384) = &self.ir_sha384 { let _ = write!(out, ", ir_sha384={sha384}"); }
         if let Some(eval_digest) = &self.eval_suite_digest { let _ = write!(out, ", eval_suite_digest={eval_digest}"); }
         if let Some(diff) = &self.schema_diff_severity { let _ = write!(out, ", schema_diff_severity={diff}"); }
@@ -109,6 +129,9 @@ impl CausalProvenance {
     /// Appends a deterministic capability-receipt provenance section to `out`.
     pub fn format_receipt(&self, out: &mut String) {
         let _ = write!(out, "Provenance: spec_ir={} | eval_laws={} | stale_eval={}", self.spec_ir_digest, self.laws_executed_count, self.stale_eval);
+        if self.laws_declared_count > 0 && self.laws_declared_count != self.laws_executed_count {
+            let _ = write!(out, " | laws_declared={}", self.laws_declared_count);
+        }
         if let Some(diff) = &self.schema_diff_severity { let _ = write!(out, " | schema_diff={diff}"); }
         out.push('\n');
         if !self.perf_notices.is_empty() {
@@ -210,5 +233,37 @@ mod tests {
         let receipt = m_prov.format_receipt();
         assert!(receipt.contains("IR digests: sha256:deadbeef | sha384:384digest"));
         assert!(receipt.contains("Provenance: spec_ir=deadbeef | eval_laws=4 | stale_eval=false") && receipt.contains("P-IR-UNUSED-CAP"));
+    }
+
+    #[test]
+    fn laws_declared_count_preserves_stale_eval_and_legacy_json_compat() {
+        let prov = CausalProvenance::new(
+            "sha256:ir",
+            None,
+            Some("sha256:ir".into()),
+            0,
+            None,
+            Vec::new(),
+        )
+        .with_laws_declared(3);
+        assert_eq!(prov.laws_declared_count, 3);
+        assert_eq!(prov.laws_executed_count, 0);
+        assert!(prov.stale_eval && prov.is_stale_eval());
+
+        let json = serde_json::to_string(&prov).unwrap();
+        let decoded: CausalProvenance = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, prov);
+
+        let mut text = String::new();
+        prov.format_text(&mut text);
+        assert!(text.contains("laws_declared=3"));
+        let mut receipt = String::new();
+        prov.format_receipt(&mut receipt);
+        assert!(receipt.contains("laws_declared=3"));
+
+        let legacy_json = r#"{"spec_ir_digest":"abc","laws_executed_count":2,"stale_eval":false}"#;
+        let legacy: CausalProvenance = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.laws_declared_count, 0);
+        assert_eq!(legacy.laws_executed_count, 2);
     }
 }

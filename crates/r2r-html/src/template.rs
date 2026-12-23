@@ -1,10 +1,11 @@
-use crate::ir::{AttrSegment, BlockTagAttr, BlockTagKind, TagAttrValue, TemplateNode};
+use crate::ir::{AttrSegment, BlockTagAttr, BlockTagKind, FormContext, TagAttrValue, TemplateNode};
+use crate::template_actionview::{parse_cache_open, parse_turbo_frame_open, try_parse_actionview_expr, visit_actionview_vars, CacheOpen, TurboFrameOpen};
 use crate::template_block_tags::{
     block_tag_name, parse_block_tag_open, signed_helper_var, try_parse_signed_helper, BlockTagOpen,
 };
 use crate::template_tags::{
     parse_args_tag, parse_filtered_expr, parse_if_filter, parse_image_tag, parse_partial_call,
-    valid_loop_field, validate_scopes_and_loops, validate_var_path_syntax, IfFilterKind,
+    parse_var_path, valid_loop_field, validate_scopes_and_loops, IfFilterKind,
 };
 use r2r_core::diagnostic::{CompileError, Diagnostic, Span};
 use r2r_core::types::{is_rust_kw, is_snake};
@@ -40,6 +41,18 @@ pub fn split_parent_prefix(path: &str) -> (usize, &str) {
         rem = rest;
     }
     (depth, rem)
+}
+
+/// Normalizes a Rails `@ivar` variable path by stripping a single leading `@` from the root segment.
+pub fn normalize_var_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (climb, rest) = split_parent_prefix(trimmed);
+    if let Some(after) = rest.strip_prefix('@') {
+        if !after.is_empty() && !after.starts_with('@') && !after.starts_with("loop.") {
+            return format!("{}{after}", "../".repeat(climb));
+        }
+    }
+    trimmed.to_string()
 }
 
 /// Returns `true` if `s` is a valid variable path (flat, dotted, `../`-prefixed, or `loop.*`).
@@ -93,13 +106,15 @@ pub fn unquote_literal(raw: &str) -> Option<String> {
 }
 
 enum BlockFrame {
-    If { cond: String, line: usize, then_branch: Vec<TemplateNode>, else_branch: Vec<TemplateNode>, in_else: bool },
-    IfEq { var: String, literal: String, negated: bool, line: usize, then_branch: Vec<TemplateNode>, else_branch: Vec<TemplateNode>, in_else: bool },
+    If { cond: String, empty_check: bool, line: usize, then_branch: Vec<TemplateNode>, else_branch: Vec<TemplateNode>, in_else: bool },
+    IfEq { var: String, literal: String, negated: bool, rhs_is_var: bool, line: usize, then_branch: Vec<TemplateNode>, else_branch: Vec<TemplateNode>, in_else: bool },
     IfSound { var: String, profile: String, line: usize, then_branch: Vec<TemplateNode>, else_branch: Vec<TemplateNode>, in_else: bool },
     IfAllEmoji { var: String, line: usize, then_branch: Vec<TemplateNode>, else_branch: Vec<TemplateNode>, in_else: bool },
     For { item: String, list: String, line: usize, body: Vec<TemplateNode> },
     ContentFor { slot: String, line: usize, body: Vec<TemplateNode> },
     BlockTag { open: BlockTagOpen, body: Vec<TemplateNode> },
+    TurboFrame { open: TurboFrameOpen, body: Vec<TemplateNode> },
+    Cache { open: CacheOpen, body: Vec<TemplateNode> },
 }
 
 fn push_node(root: &mut Vec<TemplateNode>, stack: &mut [BlockFrame], node: TemplateNode) {
@@ -111,7 +126,7 @@ fn push_node(root: &mut Vec<TemplateNode>, stack: &mut [BlockFrame], node: Templ
         | Some(BlockFrame::IfAllEmoji { then_branch, else_branch, in_else, .. }) => {
             if *in_else { else_branch } else { then_branch }
         }
-        Some(BlockFrame::For { body, .. }) | Some(BlockFrame::ContentFor { body, .. }) | Some(BlockFrame::BlockTag { body, .. }) => body,
+        Some(BlockFrame::For { body, .. }) | Some(BlockFrame::ContentFor { body, .. }) | Some(BlockFrame::BlockTag { body, .. }) | Some(BlockFrame::TurboFrame { body, .. }) | Some(BlockFrame::Cache { body, .. }) => body,
     };
     if let TemplateNode::Literal(text) = node {
         if text.is_empty() { return; }
@@ -160,9 +175,10 @@ fn find_endraw(rest: &str) -> Option<(usize, usize)> {
     None
 }
 
-pub(crate) fn parse_expr_node(path: &str, name: &str, inner: &str, line: usize) -> Result<TemplateNode, CompileError> {
+pub(crate) fn parse_expr_node(path: &str, name: &str, inner: &str, form_ctx: Option<&FormContext>, line: usize) -> Result<TemplateNode, CompileError> {
     if inner.is_empty() { return Err(tpl_err(path, line, "E-HTML-TEMPLATE", format!("empty `{{{{ }}}}` expression in template `{name}`"))); }
     if let Some(node) = try_parse_signed_helper(path, name, inner, line)? { return Ok(node); }
+    if let Some(node) = try_parse_actionview_expr(path, name, inner, form_ctx, line)? { return Ok(node); }
     if inner == "yield" { return Ok(TemplateNode::Yield { line }); }
     if inner == "csrf_token" { return Ok(TemplateNode::CsrfToken { line }); }
     if inner == "importmap_tags" || inner == "javascript_importmap_tags" { return Ok(TemplateNode::ImportmapTags { line }); }
@@ -189,19 +205,17 @@ pub(crate) fn parse_expr_node(path: &str, name: &str, inner: &str, line: usize) 
     }
     if let Some(rest) = inner.strip_prefix("partial ") { return parse_partial_call(path, name, rest, line); }
     if let Some(rest) = inner.strip_prefix("sanitize ") {
-        let var_name = rest.trim();
-        validate_var_path_syntax(path, name, var_name, line)?;
-        return Ok(TemplateNode::SanitizedVar { name: var_name.to_string(), line });
+        let var_name = parse_var_path(path, name, rest, line)?;
+        return Ok(TemplateNode::SanitizedVar { name: var_name, line });
     }
     let parts: Vec<&str> = inner.split('|').collect();
     if parts.len() > 2 {
         return Err(tpl_err(path, line, "E-HTML-FILTER", format!("chained filters are not supported in `{{{{ {inner} }}}}` in template `{name}`")));
     }
-    let var_name = parts[0].trim();
-    validate_var_path_syntax(path, name, var_name, line)?;
+    let var_name = parse_var_path(path, name, parts[0], line)?;
     match parts.get(1).map(|f| f.trim()) {
-        None => Ok(TemplateNode::EscapedVar { name: var_name.to_string(), line }),
-        Some(filter_raw) => parse_filtered_expr(path, name, var_name, filter_raw, line),
+        None => Ok(TemplateNode::EscapedVar { name: var_name, line }),
+        Some(filter_raw) => parse_filtered_expr(path, name, &var_name, filter_raw, line),
     }
 }
 
@@ -238,9 +252,8 @@ pub fn parse_template(path: &str, name: &str, src: &str) -> Result<Vec<TemplateN
                 let raw_inner = &src[raw_after..raw_after + close_rel];
                 line += count_newlines(raw_inner);
                 pos = raw_after + close_rel + 3;
-                let var_name = raw_inner.trim();
-                validate_var_path_syntax(path, name, var_name, tag_line)?;
-                push_node(&mut root, &mut stack, TemplateNode::RawVar { name: var_name.to_string(), line: tag_line });
+                let var_name = parse_var_path(path, name, raw_inner, tag_line)?;
+                push_node(&mut root, &mut stack, TemplateNode::RawVar { name: var_name, line: tag_line });
             } else {
                 let Some(close_rel) = src[after..].find("}}") else {
                     return Err(tpl_err(path, tag_line, "E-HTML-TEMPLATE", format!("unclosed `{{{{` expression tag in template `{name}`")));
@@ -248,7 +261,8 @@ pub fn parse_template(path: &str, name: &str, src: &str) -> Result<Vec<TemplateN
                 let raw_inner = &src[after..after + close_rel];
                 line += count_newlines(raw_inner);
                 pos = after + close_rel + 2;
-                let node = parse_expr_node(path, name, raw_inner.trim(), tag_line)?;
+                let active_form = stack.iter().rev().find_map(|f| match f { BlockFrame::BlockTag { open, .. } => open.form_ctx.as_ref(), _ => None });
+                let node = parse_expr_node(path, name, raw_inner.trim(), active_form, tag_line)?;
                 push_node(&mut root, &mut stack, node);
             }
         } else {
@@ -275,15 +289,22 @@ pub fn parse_template(path: &str, name: &str, src: &str) -> Result<Vec<TemplateN
                         IfFilterKind::AllEmoji { var } => stack.push(BlockFrame::IfAllEmoji { var, line: tag_line, then_branch: Vec::new(), else_branch: Vec::new(), in_else: false }),
                     }
                 } else if let Some((lhs, rhs, negated)) = cond_raw.split_once(" == ").map(|(l, r)| (l, r, false)).or_else(|| cond_raw.split_once(" != ").map(|(l, r)| (l, r, true))) {
-                    let var = lhs.trim();
-                    let Some(literal) = unquote_literal(rhs.trim()) else {
-                        return Err(tpl_err(path, tag_line, "E-HTML-TEMPLATE", format!("invalid `{{% if %}}` comparison literal `{}` in template `{name}`", rhs.trim())));
+                    let var = parse_var_path(path, name, lhs, tag_line)?;
+                    let rhs_trimmed = rhs.trim();
+                    let (literal, rhs_is_var) = match unquote_literal(rhs_trimmed) {
+                        Some(lit) => (lit, false),
+                        None => (parse_var_path(path, name, rhs_trimmed, tag_line)?, true),
                     };
-                    validate_var_path_syntax(path, name, var, tag_line)?;
-                    stack.push(BlockFrame::IfEq { var: var.to_string(), literal, negated, line: tag_line, then_branch: Vec::new(), else_branch: Vec::new(), in_else: false });
+                    stack.push(BlockFrame::IfEq { var, literal, negated, rhs_is_var, line: tag_line, then_branch: Vec::new(), else_branch: Vec::new(), in_else: false });
+                } else if let Some(base) = cond_raw.strip_suffix(".empty?") {
+                    if base.is_empty() || base != base.trim() || base.starts_with("loop.") {
+                        return Err(tpl_err(path, tag_line, "E-HTML-TEMPLATE", format!("invalid `.empty?` condition `{cond_raw}` in template `{name}`")));
+                    }
+                    let cond = parse_var_path(path, name, base, tag_line)?;
+                    stack.push(BlockFrame::If { cond, empty_check: true, line: tag_line, then_branch: Vec::new(), else_branch: Vec::new(), in_else: false });
                 } else {
-                    validate_var_path_syntax(path, name, cond_raw, tag_line)?;
-                    stack.push(BlockFrame::If { cond: cond_raw.to_string(), line: tag_line, then_branch: Vec::new(), else_branch: Vec::new(), in_else: false });
+                    let cond = parse_var_path(path, name, cond_raw, tag_line)?;
+                    stack.push(BlockFrame::If { cond, empty_check: false, line: tag_line, then_branch: Vec::new(), else_branch: Vec::new(), in_else: false });
                 }
             } else if inner == "else" {
                 match stack.last_mut() {
@@ -292,8 +313,8 @@ pub fn parse_template(path: &str, name: &str, src: &str) -> Result<Vec<TemplateN
                 }
             } else if inner == "endif" {
                 match stack.pop() {
-                    Some(BlockFrame::If { cond, line: open_line, then_branch, else_branch, .. }) => push_node(&mut root, &mut stack, TemplateNode::If { cond, then_branch, else_branch, line: open_line }),
-                    Some(BlockFrame::IfEq { var, literal, negated, line: open_line, then_branch, else_branch, .. }) => push_node(&mut root, &mut stack, TemplateNode::IfEq { var, literal, negated, then_branch, else_branch, line: open_line }),
+                    Some(BlockFrame::If { cond, empty_check, line: open_line, then_branch, else_branch, .. }) => push_node(&mut root, &mut stack, TemplateNode::If { cond, empty_check, then_branch, else_branch, line: open_line }),
+                    Some(BlockFrame::IfEq { var, literal, negated, rhs_is_var, line: open_line, then_branch, else_branch, .. }) => push_node(&mut root, &mut stack, TemplateNode::IfEq { var, literal, negated, rhs_is_var, then_branch, else_branch, line: open_line }),
                     Some(BlockFrame::IfSound { var, profile, line: open_line, then_branch, else_branch, .. }) => push_node(&mut root, &mut stack, TemplateNode::IfSound { var, profile, then_branch, else_branch, line: open_line }),
                     Some(BlockFrame::IfAllEmoji { var, line: open_line, then_branch, else_branch, .. }) => push_node(&mut root, &mut stack, TemplateNode::IfAllEmoji { var, then_branch, else_branch, line: open_line }),
                     _ => return Err(tpl_err(path, tag_line, "E-HTML-TEMPLATE", format!("unmatched `{{% endif %}}` in template `{name}`"))),
@@ -315,8 +336,8 @@ pub fn parse_template(path: &str, name: &str, src: &str) -> Result<Vec<TemplateN
                 if toks.len() != 3 || toks[1] != "in" || !is_valid_var_ident(toks[0]) {
                     return Err(tpl_err(path, tag_line, "E-HTML-TEMPLATE", format!("expected `{{% for item in list %}}`, found `{{% {inner} %}}` in template `{name}`")));
                 }
-                validate_var_path_syntax(path, name, toks[2], tag_line)?;
-                stack.push(BlockFrame::For { item: toks[0].to_string(), list: toks[2].to_string(), line: tag_line, body: Vec::new() });
+                let list = parse_var_path(path, name, toks[2], tag_line)?;
+                stack.push(BlockFrame::For { item: toks[0].to_string(), list, line: tag_line, body: Vec::new() });
             } else if inner == "endfor" {
                 match stack.pop() {
                     Some(BlockFrame::For { item, list, line: open_line, body }) => push_node(&mut root, &mut stack, TemplateNode::For { item, list, body, line: open_line }),
@@ -326,6 +347,7 @@ pub fn parse_template(path: &str, name: &str, src: &str) -> Result<Vec<TemplateN
                 return Err(tpl_err(path, tag_line, "E-HTML-TEMPLATE", format!("expected `ident:` list in `{{% args %}}` in template `{name}`")));
             } else if let Some(rest) = inner.strip_prefix("args ") {
                 push_node(&mut root, &mut stack, parse_args_tag(path, name, rest, tag_line)?);
+                if src[pos..].starts_with("\r\n") { pos += 2; line += 1; } else if src[pos..].starts_with('\n') { pos += 1; line += 1; }
             } else if inner == "link_to" || inner.starts_with("link_to ") {
                 let open = parse_block_tag_open(path, name, BlockTagKind::LinkTo, inner.strip_prefix("link_to").unwrap_or(""), tag_line)?;
                 stack.push(BlockFrame::BlockTag { open, body: Vec::new() });
@@ -338,8 +360,24 @@ pub fn parse_template(path: &str, name: &str, src: &str) -> Result<Vec<TemplateN
             } else if matches!(inner, "endlink_to" | "endbutton_to" | "endform_with") {
                 let expected = match inner { "endlink_to" => BlockTagKind::LinkTo, "endbutton_to" => BlockTagKind::ButtonTo, _ => BlockTagKind::FormWith };
                 match stack.pop() {
-                    Some(BlockFrame::BlockTag { open, body }) if open.kind == expected => push_node(&mut root, &mut stack, TemplateNode::BlockTag { kind: open.kind, path: open.path, attrs: open.attrs, method: open.method, multipart: open.multipart, accept_charset: open.accept_charset, body, line: open.line }),
+                    Some(BlockFrame::BlockTag { open, body }) if open.kind == expected => push_node(&mut root, &mut stack, TemplateNode::BlockTag { kind: open.kind, path: open.path, attrs: open.attrs, method: open.method, multipart: open.multipart, accept_charset: open.accept_charset, form_ctx: open.form_ctx, body, line: open.line }),
                     _ => return Err(tpl_err(path, tag_line, "E-HTML-TAG", format!("unmatched `{{% {inner} %}}` in template `{name}`"))),
+                }
+            } else if inner == "turbo_frame_tag" || inner.starts_with("turbo_frame_tag ") {
+                let open = parse_turbo_frame_open(path, name, inner.strip_prefix("turbo_frame_tag").unwrap_or(""), tag_line)?;
+                stack.push(BlockFrame::TurboFrame { open, body: Vec::new() });
+            } else if inner == "endturbo_frame_tag" {
+                match stack.pop() {
+                    Some(BlockFrame::TurboFrame { open, body }) => push_node(&mut root, &mut stack, TemplateNode::TurboFrameTag { id_expr: open.id_expr, id_is_dom_id: open.id_is_dom_id, dom_id_prefix: open.dom_id_prefix, attrs: open.attrs, body, line: open.line }),
+                    _ => return Err(tpl_err(path, tag_line, "E-HTML-TEMPLATE", format!("unmatched `{{% endturbo_frame_tag %}}` in template `{name}`"))),
+                }
+            } else if inner == "cache" || inner.starts_with("cache ") {
+                let open = parse_cache_open(path, name, inner.strip_prefix("cache").unwrap_or(""), tag_line)?;
+                stack.push(BlockFrame::Cache { open, body: Vec::new() });
+            } else if inner == "endcache" {
+                match stack.pop() {
+                    Some(BlockFrame::Cache { open, body }) => push_node(&mut root, &mut stack, TemplateNode::CacheBlock { key: open.key, expires_in: open.expires_in, skip_digest: open.skip_digest, body, line: open.line }),
+                    _ => return Err(tpl_err(path, tag_line, "E-HTML-TEMPLATE", format!("unmatched `{{% endcache %}}` in template `{name}`"))),
                 }
             } else if let Some(rest) = inner.strip_prefix("render ").or_else(|| inner.strip_prefix("partial ")) {
                 push_node(&mut root, &mut stack, parse_partial_call(path, name, rest, tag_line)?);
@@ -354,6 +392,8 @@ pub fn parse_template(path: &str, name: &str, src: &str) -> Result<Vec<TemplateN
             BlockFrame::For { line, .. } => ("for", line),
             BlockFrame::ContentFor { line, .. } => ("content_for", line),
             BlockFrame::BlockTag { open, .. } => return Err(tpl_err(path, open.line, "E-HTML-TAG", format!("unclosed `{{% {} %}}` block in template `{name}`", block_tag_name(open.kind)))),
+            BlockFrame::TurboFrame { open, .. } => ("turbo_frame_tag", open.line),
+            BlockFrame::Cache { open, .. } => ("cache", open.line),
         };
         return Err(tpl_err(path, open_line, "E-HTML-TEMPLATE", format!("unclosed `{{% {kind} %}}` block in template `{name}`")));
     }
@@ -392,13 +432,18 @@ fn collect_vars_inner(nodes: &[TemplateNode], bound_stack: &[String], out: &mut 
                     if let TagAttrValue::Var(v) = &attr.value { record_var_ref(v, *line, bound_stack, out); }
                 }
             }
-            TemplateNode::If { cond, then_branch, else_branch, line } => {
+            TemplateNode::If { cond, then_branch, else_branch, line, .. } => {
                 record_var_ref(cond, *line, bound_stack, out);
                 collect_vars_inner(then_branch, bound_stack, out);
                 collect_vars_inner(else_branch, bound_stack, out);
             }
-            TemplateNode::IfEq { var, then_branch, else_branch, line, .. }
-            | TemplateNode::IfSound { var, then_branch, else_branch, line, .. }
+            TemplateNode::IfEq { var, literal, rhs_is_var, then_branch, else_branch, line, .. } => {
+                record_var_ref(var, *line, bound_stack, out);
+                if *rhs_is_var { record_var_ref(literal, *line, bound_stack, out); }
+                collect_vars_inner(then_branch, bound_stack, out);
+                collect_vars_inner(else_branch, bound_stack, out);
+            }
+            TemplateNode::IfSound { var, then_branch, else_branch, line, .. }
             | TemplateNode::IfAllEmoji { var, then_branch, else_branch, line, .. } => {
                 record_var_ref(var, *line, bound_stack, out);
                 collect_vars_inner(then_branch, bound_stack, out);
@@ -418,10 +463,30 @@ fn collect_vars_inner(nodes: &[TemplateNode], bound_stack: &[String], out: &mut 
             TemplateNode::SignedHelper { kind, line } => {
                 if let Some(v) = signed_helper_var(kind) { record_var_ref(v, *line, bound_stack, out); }
             }
-            TemplateNode::BlockTag { path, attrs, body, .. } => {
+            TemplateNode::BlockTag { path, attrs, form_ctx, body, line, .. } => {
+                if let Some(fc) = form_ctx {
+                    if let Some(m) = &fc.model { record_var_ref(m, *line, bound_stack, out); }
+                    if let Some(e) = &fc.errors_var { record_var_ref(e, *line, bound_stack, out); }
+                }
                 for seg in path { if let AttrSegment::Expr(n) = seg { collect_vars_inner(std::slice::from_ref(n), bound_stack, out); } }
                 for attr in attrs { if let BlockTagAttr::Static { segments, .. } = attr { for seg in segments { if let AttrSegment::Expr(n) = seg { collect_vars_inner(std::slice::from_ref(n), bound_stack, out); } } } }
                 collect_vars_inner(body, bound_stack, out);
+            }
+            TemplateNode::TurboFrameTag { attrs, body, .. } => {
+                visit_actionview_vars(node, |v, l| record_var_ref(v, l, bound_stack, out));
+                for attr in attrs { if let BlockTagAttr::Static { segments, .. } = attr { for seg in segments { if let AttrSegment::Expr(n) = seg { collect_vars_inner(std::slice::from_ref(n), bound_stack, out); } } } }
+                collect_vars_inner(body, bound_stack, out);
+            }
+            TemplateNode::CacheBlock { body, .. } => {
+                visit_actionview_vars(node, |v, l| record_var_ref(v, l, bound_stack, out));
+                collect_vars_inner(body, bound_stack, out);
+            }
+            TemplateNode::FormField { attrs, .. } => {
+                visit_actionview_vars(node, |v, l| record_var_ref(v, l, bound_stack, out));
+                for attr in attrs { if let BlockTagAttr::Static { segments, .. } = attr { for seg in segments { if let AttrSegment::Expr(n) = seg { collect_vars_inner(std::slice::from_ref(n), bound_stack, out); } } } }
+            }
+            TemplateNode::Localize { .. } | TemplateNode::ViewHelper { .. } | TemplateNode::TurboStreamFrom { .. } => {
+                visit_actionview_vars(node, |v, l| record_var_ref(v, l, bound_stack, out));
             }
         }
     }
@@ -453,7 +518,7 @@ pub fn collect_for_list_vars(nodes: &[TemplateNode]) -> BTreeSet<String> {
                     walk(then_branch, bound_stack, out);
                     walk(else_branch, bound_stack, out);
                 }
-                TemplateNode::ContentFor { body, .. } | TemplateNode::BlockTag { body, .. } => walk(body, bound_stack, out),
+                TemplateNode::ContentFor { body, .. } | TemplateNode::BlockTag { body, .. } | TemplateNode::TurboFrameTag { body, .. } | TemplateNode::CacheBlock { body, .. } => walk(body, bound_stack, out),
                 TemplateNode::For { item, list, body, .. } => {
                     if !list.starts_with("loop.") {
                         let (climb, rest) = split_parent_prefix(list);
@@ -485,7 +550,7 @@ pub fn contains_yield(nodes: &[TemplateNode]) -> Option<usize> {
             | TemplateNode::IfAllEmoji { then_branch, else_branch, .. } => {
                 if let Some(l) = contains_yield(then_branch).or_else(|| contains_yield(else_branch)) { return Some(l); }
             }
-            TemplateNode::For { body, .. } | TemplateNode::ContentFor { body, .. } | TemplateNode::BlockTag { body, .. } => {
+            TemplateNode::For { body, .. } | TemplateNode::ContentFor { body, .. } | TemplateNode::BlockTag { body, .. } | TemplateNode::TurboFrameTag { body, .. } | TemplateNode::CacheBlock { body, .. } => {
                 if let Some(l) = contains_yield(body) { return Some(l); }
             }
             _ => {}
@@ -507,7 +572,7 @@ pub fn collect_partial_calls(nodes: &[TemplateNode]) -> Vec<(String, Vec<(String
                     walk(then_branch, out);
                     walk(else_branch, out);
                 }
-                TemplateNode::For { body, .. } | TemplateNode::ContentFor { body, .. } | TemplateNode::BlockTag { body, .. } => walk(body, out),
+                TemplateNode::For { body, .. } | TemplateNode::ContentFor { body, .. } | TemplateNode::BlockTag { body, .. } | TemplateNode::TurboFrameTag { body, .. } | TemplateNode::CacheBlock { body, .. } => walk(body, out),
                 _ => {}
             }
         }

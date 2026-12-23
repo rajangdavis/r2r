@@ -90,6 +90,8 @@ struct LawJson<'a> {
     canonical_bytes: usize,
     seed_hex: &'a str,
     fuel: u64,
+    cache_hits: usize,
+    cache_misses: usize,
     regressions_executed: usize,
     regressions_passed: usize,
     #[serde(skip_serializing_if = "crate::regressions::no_failures")]
@@ -103,29 +105,45 @@ pub fn run_law(
     cases_opt: &str,
     fuel_opt: &str,
     format: &str,
+    no_cache: bool,
 ) -> Result<String, String> {
     let seed = parse_seed_opt(seed_opt)?;
     let cases_override = parse_cases_opt(cases_opt)?;
     let fuel = parse_fuel_opt(fuel_opt)?;
     let src = read_source_file(file)?;
-    if DomainRegistry::detect_root(&src).map_err(|e| e.to_string())?.as_deref() == Some("slm") {
-        let ir = r2r_slm::compile(file, &src).map_err(|e| e.to_string())?;
-        let report = r2r_slm::laws::eval_slm_laws(&ir);
-        let output = r2r_slm::laws::format_slm_law_report(file, &report, format)?;
-        return if report.passed { Ok(output) } else { Err(output) };
-    }
-    if DomainRegistry::detect_root(&src).map_err(|e| e.to_string())?.as_deref() == Some("dsp") {
-        let ir = r2r_dsp::compile(file, &src).map_err(|e| e.to_string())?;
-        let report = r2r_dsp::laws::eval_dsp_laws(&ir, seed, cases_override.map(|c| c as usize));
-        let output = r2r_dsp::laws::format_dsp_law_report(file, &report, format)?;
-        return if report.passed { Ok(output) } else { Err(output) };
+    let root_kw = DomainRegistry::detect_root(&src).map_err(|e| e.to_string())?;
+    if matches!(root_kw.as_deref(), Some("slm" | "dsp")) {
+        #[cfg(feature = "full")]
+        match root_kw.as_deref() {
+            Some("slm") => {
+                let ir = r2r_slm::compile(file, &src).map_err(|e| e.to_string())?;
+                let report = r2r_slm::laws::eval_slm_laws(&ir);
+                let output = r2r_slm::laws::format_slm_law_report(file, &report, format)?;
+                return if report.passed { Ok(output) } else { Err(output) };
+            }
+            Some("dsp") => {
+                let ir = r2r_dsp::compile(file, &src).map_err(|e| e.to_string())?;
+                let report = r2r_dsp::laws::eval_dsp_laws(&ir, seed, cases_override.map(|c| c as usize));
+                let output = r2r_dsp::laws::format_dsp_law_report(file, &report, format)?;
+                return if report.passed { Ok(output) } else { Err(output) };
+            }
+            _ => {}
+        }
+        #[cfg(not(feature = "full"))]
+        {
+            let _ = (seed, cases_override, format, no_cache);
+            return Err(format!("domain `{}` requires the `full` feature of `r2r-cli`", root_kw.as_deref().unwrap_or("unknown")));
+        }
     }
     ensure_core_domain(file, &src)?;
 
     let ir_module = r2r_zero_dsl::lower_to_ir(file, &src).map_err(|e| e.to_string())?;
     let digest = ir_digest(&ir_module);
     let cfg = EvalConfig { fuel, ..EvalConfig::default() };
-    let report = eval_module_laws(&ir_module, seed, cases_override, &cfg);
+    let cached = crate::proof_cache::eval_module_laws_cached(
+        std::path::Path::new(file), &ir_module, seed, cases_override, &cfg, no_cache,
+    );
+    let report = cached.report;
     let reg_report = crate::regressions::run_law_regressions(file, &ir_module, fuel)?;
     let overall_passed = report.passed && reg_report.all_passed();
     let seed_hex = format!("0x{seed:016x}");
@@ -134,6 +152,7 @@ pub fn run_law(
         serde_json::to_string_pretty(&LawJson {
             file, passed: overall_passed, ir_sha256: &digest.sha256,
             canonical_bytes: digest.canonical_bytes, seed_hex: &seed_hex, fuel,
+            cache_hits: cached.cache_hits, cache_misses: cached.cache_misses,
             regressions_executed: reg_report.regressions_executed,
             regressions_passed: reg_report.regressions_passed,
             regression_failures: &reg_report.failures,
@@ -143,8 +162,8 @@ pub fn run_law(
         let mut out = String::new();
         let status = if overall_passed { "PASS" } else { "FAIL" };
         let short_hash = &digest.sha256[..digest.sha256.len().min(16)];
-        let _ = writeln!(out, "tier0 law  {}  [{status}]\n  file:      {file}\n  ir_sha256: {short_hash} ({} bytes)\n  seed:      {seed_hex}  fuel: {fuel}  elapsed: {}",
-            report.module_name, digest.canonical_bytes, fmt_elapsed(report.elapsed_us));
+        let _ = writeln!(out, "tier0 law  {}  [{status}]\n  file:      {file}\n  ir_sha256: {short_hash} ({} bytes)\n  seed:      {seed_hex}  fuel: {fuel}  elapsed: {}  cache: {}/{} hits",
+            report.module_name, digest.canonical_bytes, fmt_elapsed(report.elapsed_us), cached.cache_hits, report.laws.len());
         let st_pass = report.states_checked.iter().filter(|s| s.passed).count();
         let _ = writeln!(out, "states ({st_pass}/{}):", report.states_checked.len());
         for st in &report.states_checked {
@@ -430,6 +449,7 @@ fn diff_rng_expr(ir: &ZeroCoreIr, ty: &ZeroType, min: Option<i128>, max: Option<
         ZeroType::F32 => "rng.gen_f32_unit()".into(),
         ZeroType::F64 => "rng.gen_f64_unit()".into(),
         ZeroType::Bytes(n) => format!("rng.gen_bytes::<{n}>()"),
+        ZeroType::SecretBytes(n) => format!("R2rZeroSecretBytes::new(rng.gen_bytes::<{n}>())"),
         ZeroType::Array(elem, _) => format!(
             "{{ let mut __a = {}; for __e in &mut __a {{ *__e = {}; }} __a }}",
             ty.default_rust_expr(&ir.enums), diff_rng_expr(ir, elem, None, None)

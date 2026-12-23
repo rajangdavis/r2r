@@ -63,7 +63,7 @@ impl Default for KeyEpochSpec {
         Self {
             current: 1,
             accept_previous: true,
-            secret_env: "TRAX_AUTH_SECRET".to_string(),
+            secret_env: "SOKURYU_AUTH_SECRET".to_string(),
         }
     }
 }
@@ -107,7 +107,7 @@ pub struct StdioAuthSpec {
 impl Default for StdioAuthSpec {
     fn default() -> Self {
         Self {
-            env: "TRAX_MCP_TOKEN".to_string(),
+            env: "SOKURYU_MCP_TOKEN".to_string(),
             default_scopes: Vec::new(),
             default_scope_mask: 0,
             allow_unauthenticated: false,

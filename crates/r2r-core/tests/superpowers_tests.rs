@@ -169,7 +169,79 @@ fn kani_emit_filters_impure_emits_assumes_and_compiles_cleanly() {
     assert!(refl_code.contains("kani::assume(port >= 1i64);"));
     assert!(refl_code.contains("kani::assume(!ratio.is_nan());"));
     assert!(refl_code.contains("Skipped impure law `net_probe`"));
+    assert!(!refl_code.contains("assert!(true)"), "reflection Kani stub must never emit vacuous assert!(true)");
     check_rustc_lib_clean("from_reflection", &refl_code);
+
+    let mut refl_empty_table = table.clone();
+    refl_empty_table.laws[0].forall = None;
+    let refl_empty = emit_kani_from_reflection(&refl_empty_table);
+    assert!(refl_empty.contains("E-KANI-UNVERIFIED"), "reflection stub without bounds must fail closed: {refl_empty}");
+    assert!(!refl_empty.contains("assert!(true)"), "reflection stub without bounds must never emit assert!(true)");
+    check_rustc_lib_clean("from_reflection_empty", &refl_empty);
+
+    let empty_specs = [KaniProofSpec {
+        law_name: "empty_law".into(),
+        fn_name: "proof_empty_law".into(),
+        params: vec![],
+        body_rust: String::new(),
+    }];
+    let empty_h = emit_kani_harnesses(&table, &empty_specs);
+    assert!(empty_h.contains("E-KANI-UNVERIFIED"), "empty Kani law must fail closed: {empty_h}");
+    assert!(!empty_h.contains("assert!(true)"), "empty Kani law must never emit vacuous assert!(true)");
+    check_rustc_lib_clean("empty_harnesses", &empty_h);
+
+    assert!(h1.contains("kani::cover!(true,"), "expected kani::cover! in harness: {h1}");
+    assert!(refl_code.contains("kani::cover!(true,"), "expected kani::cover! in reflection harness: {refl_code}");
+    let kl = r2r_core::KaniLedger::from_source(&h1);
+    assert!(kl.assumptions.iter().any(|a| a.contains("i64 bounded by min=1")), "{:?}", kl.assumptions);
+    assert!(kl.assumptions.iter().any(|a| a.contains("f64 finite")), "{:?}", kl.assumptions);
+
+    let full_specs = vec![KaniProofSpec {
+        law_name: "full_domains".to_string(),
+        fn_name: "proof_full_domains".to_string(),
+        params: vec![
+            ("tag".to_string(), Type::string()),
+            ("items".to_string(), Type::list(Type::i64())),
+        ],
+        body_rust: "tag.len() <= 16 && items.len() <= 4".to_string(),
+    }];
+    let full_h = emit_kani_harnesses(&table, &full_specs);
+    let kl_full = r2r_core::KaniLedger::from_source(&full_h);
+    assert!(kl_full.assumptions.iter().any(|a| a.contains("constant-char") && a.contains("64 cap")), "{:?}", kl_full.assumptions);
+    assert!(kl_full.assumptions.iter().any(|a| a.contains("List<i64> len in")), "{:?}", kl_full.assumptions);
+
+    let kdir = std::env::temp_dir().join(format!("r2r_kani_emit_oracle_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&kdir);
+    std::fs::create_dir_all(&kdir).expect("create kdir");
+    let proc_rs = kdir.join("kani_proc.rs");
+    let proc_so = kdir.join(format!("{}kani_proc{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX));
+    std::fs::write(&proc_rs, "extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro_attribute]\npub fn proof(_attr: TokenStream, item: TokenStream) -> TokenStream { format!(\"#[allow(dead_code)] {item}\").parse().unwrap() }\n").unwrap();
+    assert!(Command::new("rustc").args(["--crate-type", "proc-macro", "--edition", "2021", "--crate-name", "kani_proc", "-o"]).arg(&proc_so).arg(&proc_rs).output().unwrap().status.success());
+    let kani_shim = kdir.join("kani.rs");
+    let kani_rlib = kdir.join("libkani.rlib");
+    std::fs::write(&kani_shim, "pub use kani_proc::proof;\npub fn any<T: Default>() -> T { T::default() }\npub fn assume(_cond: bool) {}\n#[macro_export] macro_rules! cover { ($cond:expr $(, $($rest:tt)*)?) => {{ let _: bool = $cond; }}; }\n").unwrap();
+    assert!(Command::new("rustc").args(["--crate-type", "lib", "--edition", "2021", "--crate-name", "kani", "--extern"]).arg(format!("kani_proc={}", proc_so.display())).arg("-o").arg(&kani_rlib).arg(&kani_shim).output().unwrap().status.success());
+    let ktest_rs = kdir.join("ktest.rs");
+    let ktest_rlib = kdir.join("libktest.rlib");
+    std::fs::write(&ktest_rs, format!("{h1}\n")).unwrap();
+    let k_out = Command::new("rustc").args(["--crate-type", "lib", "--edition", "2021", "--cfg", "kani", "-D", "warnings", "--extern"]).arg(format!("kani={}", kani_rlib.display())).arg("-L").arg(&kdir).arg("-o").arg(&ktest_rlib).arg(&ktest_rs).output().unwrap();
+    let _ = std::fs::remove_dir_all(&kdir);
+    assert!(k_out.status.success(), "--cfg kani rustc failed: {}", String::from_utf8_lossy(&k_out.stderr));
+}
+
+#[test]
+fn kani_emit_fails_closed_on_unsupported_forall_type() {
+    let table = sample_table(true, None);
+    let specs = vec![KaniProofSpec {
+        law_name: "bad_type".to_string(),
+        fn_name: "proof_bad_type".to_string(),
+        params: vec![("m".to_string(), Type::Opaque("CustomBlob".to_string()))],
+        body_rust: "true".to_string(),
+    }];
+    let emitted = emit_kani_harnesses(&table, &specs);
+    assert!(emitted.contains("compile_error!"), "must fail closed with compile_error!: {emitted}");
+    assert!(emitted.contains("E-KANI-UNSUPPORTED-TYPE"), "{emitted}");
+    assert!(!emitted.contains("Default::default()"), "must never emit Default::default() theater: {emitted}");
 }
 
 #[test]

@@ -344,6 +344,18 @@ impl CargoLockGraph {
         for (idx, pkg) in self.packages.iter().enumerate() {
             by_name.entry(normalize_crate_name(&pkg.name)).or_default().push(idx);
         }
+        let webpki_weak_ring_inactive = !root_deps.contains("rustls-webpki")
+            && by_name.get("rustls").is_some_and(|idxs| {
+                !idxs.is_empty()
+                    && idxs.iter().all(|&i| {
+                        !self.packages[i]
+                            .dependencies
+                            .iter()
+                            .any(|d| normalize_crate_name(d) == "ring")
+                    })
+            });
+        let mut webpki_has_non_rustls_parent = false;
+        let mut skipped_webpki_ring = false;
         let mut queue: VecDeque<String> = root_deps.into_iter().collect();
         let mut visited_names: BTreeSet<String> = BTreeSet::new();
         let mut visited_indices: BTreeSet<usize> = BTreeSet::new();
@@ -354,12 +366,36 @@ impl CargoLockGraph {
                     visited_indices.insert(idx);
                     if let Some(local_deps) = local_runtime_deps.get(&norm_name) {
                         for dep in local_deps {
+                            if dep == "rustls-webpki" && norm_name != "rustls" {
+                                webpki_has_non_rustls_parent = true;
+                                if skipped_webpki_ring && !visited_names.contains("ring") {
+                                    queue.push_back("ring".to_string());
+                                }
+                            }
                             if !visited_names.contains(dep) { queue.push_back(dep.clone()); }
                         }
                     } else {
                         for dep in &self.packages[idx].dependencies {
                             let dep_norm = normalize_crate_name(dep);
-                            if !visited_names.contains(&dep_norm) { queue.push_back(dep_norm); }
+                            if dep_norm == "rustls-webpki" && norm_name != "rustls" {
+                                webpki_has_non_rustls_parent = true;
+                                if skipped_webpki_ring && !visited_names.contains("ring") {
+                                    queue.push_back("ring".to_string());
+                                }
+                            }
+                            let skip_weak_ring = webpki_weak_ring_inactive
+                                && !webpki_has_non_rustls_parent
+                                && norm_name == "rustls-webpki"
+                                && dep_norm == "ring"
+                                && self.packages[idx]
+                                    .dependencies
+                                    .iter()
+                                    .any(|d| normalize_crate_name(d) == "aws-lc-rs");
+                            if skip_weak_ring {
+                                skipped_webpki_ring = true;
+                            } else if !visited_names.contains(&dep_norm) {
+                                queue.push_back(dep_norm);
+                            }
                         }
                     }
                 }
@@ -472,5 +508,34 @@ mod tests {
         let minimal = "[[package]]\nname = \"chacha20poly1305\"\nversion = \"0.10.1\"\n";
         let synthetic = audit_cargo_lock_runtime(minimal, &[dev_toml]);
         assert!(!synthetic.passed && synthetic.violations.len() == 1 && synthetic.violations[0].crate_name == "chacha20poly1305");
+    }
+
+    #[test]
+    fn runtime_lockfile_audit_handles_rustls_webpki_weak_ring_artifact() {
+        let app_rustls = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nrustls = \"0.23\"\naws-lc-rs = \"1\"\n";
+        let lock_weak_artifact = "version = 3\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"rustls\", \"aws-lc-rs\"]\n[[package]]\nname = \"rustls\"\nversion = \"0.23.37\"\ndependencies = [\"aws-lc-rs\", \"rustls-webpki\"]\n[[package]]\nname = \"rustls-webpki\"\nversion = \"0.103.17\"\ndependencies = [\"aws-lc-rs\", \"ring\"]\n[[package]]\nname = \"aws-lc-rs\"\nversion = \"1.20.0\"\n[[package]]\nname = \"ring\"\nversion = \"0.17.14\"\n";
+        let pass = audit_cargo_lock_runtime(lock_weak_artifact, &[app_rustls]);
+        assert!(pass.passed && pass.violations.is_empty(), "weak ring artifact should pass: {:?}", pass.violations);
+
+        let lock_rustls_ring = "version = 3\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"rustls\", \"aws-lc-rs\"]\n[[package]]\nname = \"rustls\"\nversion = \"0.23.37\"\ndependencies = [\"aws-lc-rs\", \"ring\", \"rustls-webpki\"]\n[[package]]\nname = \"rustls-webpki\"\nversion = \"0.103.17\"\ndependencies = [\"aws-lc-rs\", \"ring\"]\n[[package]]\nname = \"aws-lc-rs\"\nversion = \"1.20.0\"\n[[package]]\nname = \"ring\"\nversion = \"0.17.14\"\n";
+        let fail_rustls_ring = audit_cargo_lock_runtime(lock_rustls_ring, &[app_rustls]);
+        assert!(!fail_rustls_ring.passed && fail_rustls_ring.violations.iter().any(|v| v.crate_name == "ring"));
+
+        let app_direct_webpki = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nrustls = \"0.23\"\nrustls-webpki = \"0.103\"\naws-lc-rs = \"1\"\n";
+        let fail_direct_webpki = audit_cargo_lock_runtime(lock_weak_artifact, &[app_direct_webpki]);
+        assert!(!fail_direct_webpki.passed && fail_direct_webpki.violations.iter().any(|v| v.crate_name == "ring"));
+
+        let lock_webpki_only_ring = "version = 3\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"rustls\"]\n[[package]]\nname = \"rustls\"\nversion = \"0.23.37\"\ndependencies = [\"rustls-webpki\"]\n[[package]]\nname = \"rustls-webpki\"\nversion = \"0.103.17\"\ndependencies = [\"ring\"]\n[[package]]\nname = \"ring\"\nversion = \"0.17.14\"\n";
+        let fail_only_ring = audit_cargo_lock_runtime(lock_webpki_only_ring, &[app_rustls]);
+        assert!(!fail_only_ring.passed && fail_only_ring.violations.iter().any(|v| v.crate_name == "ring"));
+
+        let app_third_party = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nrustls = \"0.23\"\naws-lc-rs = \"1\"\nthird-party = \"0.1\"\n";
+        let lock_third_party_webpki = "version = 3\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"rustls\", \"aws-lc-rs\", \"third-party\"]\n[[package]]\nname = \"rustls\"\nversion = \"0.23.37\"\ndependencies = [\"aws-lc-rs\", \"rustls-webpki\"]\n[[package]]\nname = \"third-party\"\nversion = \"0.1.0\"\ndependencies = [\"rustls-webpki\"]\n[[package]]\nname = \"rustls-webpki\"\nversion = \"0.103.17\"\ndependencies = [\"aws-lc-rs\", \"ring\"]\n[[package]]\nname = \"aws-lc-rs\"\nversion = \"1.20.0\"\n[[package]]\nname = \"ring\"\nversion = \"0.17.14\"\n";
+        let fail_third_party_webpki = audit_cargo_lock_runtime(lock_third_party_webpki, &[app_third_party]);
+        assert!(!fail_third_party_webpki.passed && fail_third_party_webpki.violations.iter().any(|v| v.crate_name == "ring"));
+
+        let lock_third_party_ring = "version = 3\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"rustls\", \"aws-lc-rs\", \"third-party\"]\n[[package]]\nname = \"rustls\"\nversion = \"0.23.37\"\ndependencies = [\"aws-lc-rs\", \"rustls-webpki\"]\n[[package]]\nname = \"third-party\"\nversion = \"0.1.0\"\ndependencies = [\"ring\"]\n[[package]]\nname = \"rustls-webpki\"\nversion = \"0.103.17\"\ndependencies = [\"aws-lc-rs\", \"ring\"]\n[[package]]\nname = \"aws-lc-rs\"\nversion = \"1.20.0\"\n[[package]]\nname = \"ring\"\nversion = \"0.17.14\"\n";
+        let fail_third_party_ring = audit_cargo_lock_runtime(lock_third_party_ring, &[app_third_party]);
+        assert!(!fail_third_party_ring.passed && fail_third_party_ring.violations.iter().any(|v| v.crate_name == "ring"));
     }
 }

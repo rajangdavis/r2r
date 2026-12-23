@@ -274,7 +274,9 @@ fn http_gzip_compresses_json_rpc_and_streams_sse_without_stalling() {
     let ir = compile("gzip_mcp_srv.rbst", GZIP_SRV).expect("gzip server compiles");
     assert!(ir.http_compression());
     let files = emit_files(&ir);
-    assert!(files["Cargo.toml"].contains(r#"flate2 = "1.1""#));
+    assert!(files["Cargo.toml"].contains(
+        r#"flate2 = { version = "1.1", features = ["zlib-rs", "runtime_detection"] }"#
+    ));
     assert!(files["src/main.rs"].contains("async fn apply_gzip_front("));
     assert!(files["src/main.rs"].contains(".layer(axum::middleware::from_fn(apply_gzip_front))"));
     assert!(files.contains_key("Cargo.lock"), "vetted lock must cover flate2 + tokio-stream");

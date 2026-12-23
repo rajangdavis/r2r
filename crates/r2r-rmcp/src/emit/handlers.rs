@@ -1,5 +1,6 @@
 use crate::ir::{BindingFnSpec, FieldSpec, McpIr, ParamsSpec};
 use crate::reader::body_ext::to_snake_case;
+use crate::reader::secret_check::{contains_secret_type, params_has_secret};
 use r2r_core::body::rust_string_literal;
 use r2r_core::type_defs::{emit_newtype_rust, emit_struct_rust, emit_tagged_enum_rust};
 use r2r_core::types::{ScalarType, Type};
@@ -78,6 +79,9 @@ pub fn emit_types_rs(ir: &McpIr) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "use schemars::JsonSchema;");
     let _ = writeln!(out, "use serde::{{Deserialize, Serialize}};");
+    if ir.params.iter().any(params_has_secret) || ir.structs.iter().any(|s| s.fields.iter().any(|(_, ty)| contains_secret_type(ty))) {
+        let _ = writeln!(out, "use super::secret_rt::{{R2rSecretBytes, R2rSecretString}};");
+    }
     if !all_field_regex_idents(ir).is_empty() {
         let _ = writeln!(out, "use regex::Regex;");
         let _ = writeln!(out, "use std::sync::LazyLock;");
@@ -124,10 +128,12 @@ pub fn emit_types_rs(ir: &McpIr) -> String {
 }
 
 fn emit_params_struct(out: &mut String, spec: &ParamsSpec, ir: &McpIr) {
-    let _ = writeln!(
-        out,
+    let derives = if params_has_secret(spec) {
+        "#[derive(Debug, Clone, Deserialize, JsonSchema)]"
+    } else {
         "#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]"
-    );
+    };
+    let _ = writeln!(out, "{derives}");
     let _ = writeln!(out, "pub struct {} {{", spec.name);
     for f in &spec.fields {
         emit_field_attrs(out, &spec.name, f);
@@ -385,8 +391,14 @@ pub fn emit_helpers_and_bindings(out: &mut String, ir: &McpIr) {
         out.push_str(&r2r_core::emit_embedded_file_consts(&ir.embedded_files));
         out.push('\n');
     }
-    if !ir.stdlib_runtime.is_empty() {
-        out.push_str(&r2r_core::emit_stdlib_runtime(&ir.stdlib_runtime));
+    let core_stdlib: BTreeSet<String> = ir
+        .stdlib_runtime
+        .iter()
+        .filter(|t| t.as_str() != "secret_types" && t.as_str() != "crypto_ct_eq")
+        .cloned()
+        .collect();
+    if !core_stdlib.is_empty() {
+        out.push_str(&r2r_core::emit_stdlib_runtime(&core_stdlib));
         out.push('\n');
     }
     if !ir.checked_ops.is_empty() {
@@ -468,9 +480,11 @@ fn param_sig_type(ty: &Type) -> String {
         Type::Struct(n) => format!("&{n}"),
         Type::Opaque(n) => format!("&{n}"),
         Type::Map(v) => format!("&std::collections::BTreeMap<String, {}>", v.rust_type()),
+        Type::Secret(k) => format!("&{}", k.rust_type()),
         Type::Opt(inner) => match inner.as_ref() {
             Type::Scalar(ScalarType::String) => "Option<&str>".to_string(),
             Type::List(elem) => format!("Option<&[{}]>", elem.rust_type()),
+            Type::Secret(k) => format!("Option<&{}>", k.rust_type()),
             _ => ty.rust_type(),
         },
         _ => ty.rust_type(),
@@ -485,7 +499,7 @@ fn emit_owned_rebind(out: &mut String, name: &str, ty: &Type) {
         Type::List(_) => {
             let _ = writeln!(out, "    let {name} = {name}.to_vec();");
         }
-        Type::Struct(_) | Type::Map(_) => {
+        Type::Struct(_) | Type::Map(_) | Type::Secret(_) => {
             let _ = writeln!(out, "    let {name} = {name}.clone();");
         }
         Type::Opt(inner) => match inner.as_ref() {
@@ -494,6 +508,9 @@ fn emit_owned_rebind(out: &mut String, name: &str, ty: &Type) {
             }
             Type::List(_) => {
                 let _ = writeln!(out, "    let {name} = {name}.map(|__v| __v.to_vec());");
+            }
+            Type::Secret(_) => {
+                let _ = writeln!(out, "    let {name} = {name}.cloned();");
             }
             _ => {}
         },

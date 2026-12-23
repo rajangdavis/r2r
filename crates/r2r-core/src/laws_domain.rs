@@ -6,7 +6,7 @@
 //! - deterministic `proptest` suites (`r2r_laws::emit_proptest_suite`),
 //! - bounded `#[cfg(kani)]` harnesses (`r2r_laws::emit_kani_harnesses_from_specs`),
 //! - zero-`unsafe` C-ABI scalar shims + zero-gem Ruby stdlib `Fiddle` wrappers, and
-//! - honest, fail-closed Lean 4 / `cargo-anneal` Profile v1 & Profile v2 bundles.
+//! - AST Lean 4 / `cargo-anneal` eligibility classification (`classify_fn`, `propagate_eligibility`).
 
 pub mod anneal;
 pub mod emit;
@@ -14,8 +14,7 @@ pub mod ir;
 pub mod reader;
 
 pub use anneal::{
-    classify_fn, emit_laws_anneal_bundle, has_v1_lean_roots, has_v2_memory_constructs,
-    v1_root_name, v2_root_name,
+    classify_fn, has_v1_lean_roots, has_v2_memory_constructs, propagate_eligibility,
 };
 pub use emit::{build_reflection, emit_laws_files};
 pub use ir::{

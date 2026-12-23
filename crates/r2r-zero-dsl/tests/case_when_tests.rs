@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! End-to-end coverage for Ruby case/when lowering in Zero-Core specs:
 //! integer, multi-pattern, bool, and declared-enum subjects compile to
 //! warning-free Rust, agree with the Tier-0 evaluator, and fail closed with

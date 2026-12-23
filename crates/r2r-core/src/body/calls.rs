@@ -26,6 +26,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             if !has_args && call.block().is_none() && env.contains_key(&name) {
                 return self.lower_var_read(&loc, &name, env);
             }
+            self.check_bare_log_secret_leak(call, &name, env)?;
             if name == "raise" {
                 return self.lower_raise(call, env);
             }
@@ -107,6 +108,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 }
                 "~" => return self.lower_unary_bitnot(&loc, recv),
                 "!" => {
+                    self.check_secret_cond(&loc, &recv.ty, "!")?;
                     if recv.ty != Type::bool() {
                         return Err(self.bad(
                             &loc,
@@ -491,7 +493,8 @@ pub(super) fn pass_param_expr(expr: &LoweredExpr, param_ty: &Type) -> String {
         | Type::Opaque(_)
         | Type::Result(_, _)
         | Type::TaggedEnum(_)
-        | Type::Newtype { inner: ScalarType::String, .. } => format!("&{}", expr.wrap()),
+        | Type::Newtype { inner: ScalarType::String, .. }
+        | Type::Secret(_) => format!("&{}", expr.wrap()),
         Type::Opt(inner) => match inner.as_ref() {
             Type::Scalar(ScalarType::String) | Type::List(_) => format!("{}.as_deref()", expr.wrap()),
             Type::Map(_)
@@ -499,7 +502,8 @@ pub(super) fn pass_param_expr(expr: &LoweredExpr, param_ty: &Type) -> String {
             | Type::Opaque(_)
             | Type::Result(_, _)
             | Type::TaggedEnum(_)
-            | Type::Newtype { inner: ScalarType::String, .. } => format!("{}.as_ref()", expr.wrap()),
+            | Type::Newtype { inner: ScalarType::String, .. }
+            | Type::Secret(_) => format!("{}.as_ref()", expr.wrap()),
             _ => expr.code.clone(),
         },
         _ => expr.code.clone(),

@@ -203,12 +203,29 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 };
                 Ok(LoweredExpr::new(code, ret_ty, true))
             }
-            _ => Err(self.bad_suggest(
-                &loc,
-                format!("unknown method `{name}` on optional `{}?`", inner.rust_type()),
-                name,
-                OPT_METHODS.iter().copied(),
-            )),
+            _ => {
+                let mut err = self.bad_suggest(
+                    &loc,
+                    format!("unknown method `{name}` on optional `{}?`", inner.rust_type()),
+                    name,
+                    OPT_METHODS.iter().copied(),
+                );
+                let related = self.nil_origin_related(recv.source_var.as_deref());
+                let safe_fix = call.call_operator_loc().and_then(|op_loc| {
+                    (op_loc.as_slice() == b".").then(|| crate::diagnostic::Fix {
+                        span: crate::prism_util::node_span(&self.index, self.config.source, &op_loc),
+                        replacement: "&.".to_string(),
+                        label: format!("use safe navigation `&.{name}`"),
+                    })
+                });
+                if let Some(diag) = err.diagnostics.first_mut() {
+                    if let Some(fix) = safe_fix {
+                        diag.fixes.insert(0, fix);
+                    }
+                    diag.related.extend(related);
+                }
+                Err(err)
+            }
         }
     }
 

@@ -2,14 +2,17 @@
 mod verify_anneal;
 
 use crate::runtime::{default_registry, default_suite, read_source_file};
+use r2r_core::r2r_laws::KaniRunStatus;
 use r2r_core::{BuildManifest, CompilePolicy, EvolutionReport, ReflectionTable};
-use verify_anneal::{build_pcc_ledger, parse_anneal_profile, resolve_anneal_result};
+use verify_anneal::{
+    build_pcc_ledger, execute_kani_harness, parse_anneal_profile, probe_kani_available,
+    resolve_anneal_result,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Serialize)]
 struct VerifyJson {
@@ -32,6 +35,8 @@ struct VerifyJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     kani_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    kani_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     anneal_profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     anneal_status: Option<String>,
@@ -52,6 +57,18 @@ struct SchemaDiffJson<'a> {
     breaking: bool,
 }
 
+#[derive(Serialize)]
+struct SchemaDdlDiffJson<'a> {
+    adapter: &'a str,
+    empty: bool,
+    destructive: bool,
+    requires_table_rebuild: bool,
+    warnings: &'a [String],
+    statements: &'a [String],
+    sql: &'a str,
+    diff: &'a r2r_sql::SchemaDiff,
+}
+
 fn is_excluded_verify_path(rel: &str) -> bool {
     matches!(rel, "r2r-manifest.json" | "receipt.html" | "kani_proofs.rs")
         || rel == "target"
@@ -60,6 +77,8 @@ fn is_excluded_verify_path(rel: &str) -> bool {
         || rel.starts_with("sandbox/")
         || rel == "anneal"
         || rel.starts_with("anneal/")
+        || rel == ".r2r-cache"
+        || rel.starts_with(".r2r-cache/")
 }
 
 fn collect_emitted_files(
@@ -114,6 +133,9 @@ fn load_verify_target(
         })?;
         let mut actual = BTreeMap::new();
         collect_emitted_files(path, path, &mut actual)?;
+        if !manifest.artifacts.iter().any(|a| a.path == "Cargo.lock") {
+            actual.remove("Cargo.lock");
+        }
         return Ok((manifest, None, actual, Some(path.to_path_buf())));
     }
 
@@ -140,19 +162,31 @@ fn load_verify_target(
         .to_path_buf();
     let mut actual = BTreeMap::new();
     collect_emitted_files(&out_dir, &out_dir, &mut actual)?;
+    if !manifest.artifacts.iter().any(|a| a.path == "Cargo.lock") {
+        actual.remove("Cargo.lock");
+    }
     Ok((manifest, None, actual, Some(out_dir)))
 }
 
-fn resolve_kani_source(
+fn resolve_kani_result(
     manifest: &BuildManifest,
     reflection: Option<&ReflectionTable>,
     out_dir: Option<&Path>,
-) -> Result<(String, usize, String), String> {
-    let kani_src = if let Some(refl) = reflection {
-        r2r_core::emit_kani_from_reflection(refl)
+    strict: bool,
+    cache_root: &Path,
+    no_cache: bool,
+) -> Result<(String, usize, KaniRunStatus, String), String> {
+    let emitted_crate_kani = out_dir
+        .map(verify_anneal::read_emitted_crate_kani_src)
+        .transpose()?
+        .flatten();
+    let kani_src = if let Some(crate_kani) = emitted_crate_kani {
+        crate_kani
     } else if let Some(existing) = out_dir.map(|d| d.join("kani_proofs.rs")).filter(|p| p.is_file()) {
         fs::read_to_string(&existing)
             .map_err(|e| format!("failed to read `{}`: {e}", existing.display()))?
+    } else if let Some(refl) = reflection {
+        r2r_core::emit_kani_from_reflection(refl)
     } else {
         let candidate = Path::new(&manifest.source);
         let source_path = if candidate.is_file() {
@@ -176,21 +210,30 @@ fn resolve_kani_source(
         r2r_core::emit_kani_from_reflection(&unit.reflection)
     };
 
-    let harness_count = kani_src.matches("#[kani::proof]").count();
-    let kani_available = Command::new("cargo")
-        .args(["kani", "--version"])
-        .output()
-        .is_ok_and(|o| o.status.success());
-    let note = if kani_available {
-        format!(
-            "[kani] cargo-kani available; emitted bounded #[cfg(kani)] harnesses ({harness_count} harness(es))"
-        )
-    } else {
-        format!(
-            "[kani] cargo-kani not installed; emitted bounded #[cfg(kani)] harnesses ({harness_count} harness(es))"
-        )
-    };
-    Ok((kani_src, harness_count, note))
+    let harness_count = r2r_core::r2r_laws::extract_kani_harness_names(&kani_src).len();
+    if harness_count == 0 {
+        return Ok((
+            kani_src,
+            0,
+            KaniRunStatus::Empty,
+            "[kani] status=empty; 0 #[kani::proof] harnesses emitted".to_string(),
+        ));
+    }
+    if !strict {
+        let note = if probe_kani_available() {
+            format!(
+                "[kani] status=emitted_unproved; cargo-kani available; emitted bounded #[cfg(kani)] harnesses ({harness_count} harness(es)); pass --strict to execute cargo kani"
+            )
+        } else {
+            format!(
+                "[kani] status=emitted_unproved; emitted bounded #[cfg(kani)] harnesses ({harness_count} harness(es)); pass --strict to execute cargo kani"
+            )
+        };
+        return Ok((kani_src, harness_count, KaniRunStatus::EmittedUnproved, note));
+    }
+
+    let (status, note) = execute_kani_harness(&kani_src, harness_count, out_dir, cache_root, no_cache);
+    Ok((kani_src, harness_count, status, note))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -206,9 +249,10 @@ pub fn run_verify(
     seed: &str,
     cases: &str,
     format: &str,
+    no_cache: bool,
 ) -> Result<String, String> {
-    if strict && !anneal {
-        return Err("--strict currently requires --anneal (fail-closed)".to_string());
+    if strict && !anneal && !kani {
+        return Err("--strict requires --anneal or --kani (fail-closed)".to_string());
     }
     if !anneal_profile.is_empty() && !anneal {
         return Err("--anneal-profile requires --anneal (fail-closed)".to_string());
@@ -247,6 +291,7 @@ pub fn run_verify(
                 kani_harnesses: None,
                 kani_source: None,
                 kani_note: None,
+                kani_status: None,
                 anneal_profile: None,
                 anneal_status: None,
                 anneal_roots: None,
@@ -265,12 +310,13 @@ pub fn run_verify(
         ));
     }
 
-    let (kani_source, kani_harnesses, kani_note) = if kani {
-        let (src, count, note) =
-            resolve_kani_source(&manifest, reflection.as_ref(), out_dir.as_deref())?;
-        (Some(src), Some(count), Some(note))
+    let cache_root = out_dir.as_deref().map(|d| d.join(".r2r-cache")).unwrap_or_else(|| crate::proof_cache::cache_root_for_file(Path::new(target)));
+    let (kani_source, kani_harnesses, kani_run_status, kani_note) = if kani {
+        let (src, count, status, note) =
+            resolve_kani_result(&manifest, reflection.as_ref(), out_dir.as_deref(), strict, &cache_root, no_cache)?;
+        (Some(src), Some(count), Some(status), Some(note))
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
 
     let anneal_outcome = if anneal {
@@ -279,15 +325,63 @@ pub fn run_verify(
         None
     };
     let pcc_ledger = (kani || anneal).then(|| {
-        build_pcc_ledger(reflection.as_ref(), kani_source.as_deref(), anneal_outcome.as_ref())
+        let kani_outcome = kani_source.as_deref().zip(kani_run_status);
+        build_pcc_ledger(reflection.as_ref(), kani_outcome, anneal_outcome.as_ref())
     });
     if strict {
         if let Some(ledger) = &pcc_ledger {
-            if ledger.has_unverified_anneal_failure() || !ledger.is_anneal_verified() {
+            if anneal && (ledger.has_unverified_anneal_failure() || !ledger.is_anneal_verified()) {
                 return Err(
                     "--anneal --strict FAILED (fail-closed): PCC ledger reports unverified or tainted Anneal proof"
                         .to_string(),
                 );
+            }
+            if kani && !ledger.is_kani_proved() {
+                let err_msg = match kani_run_status {
+                    Some(KaniRunStatus::Empty) => {
+                        "--kani --strict FAILED (fail-closed): 0 #[kani::proof] harnesses emitted"
+                            .to_string()
+                    }
+                    Some(KaniRunStatus::ToolchainMissing) => {
+                        "--kani --strict FAILED (fail-closed): cargo-kani is not installed"
+                            .to_string()
+                    }
+                    Some(KaniRunStatus::Failed) => kani_note.clone().unwrap_or_else(|| {
+                        "--kani --strict FAILED (fail-closed): cargo kani proof failed".to_string()
+                    }),
+                    _ => {
+                        "--kani --strict FAILED (fail-closed): PCC ledger reports unproved Kani harnesses"
+                            .to_string()
+                    }
+                };
+                if format == "json" {
+                    let payload = VerifyJson {
+                        verified: false,
+                        schema_fp: manifest.schema_fp.clone(),
+                        compiler: manifest.compiler.clone(),
+                        domain: manifest.domain.clone(),
+                        unit_name: manifest.unit_name.clone(),
+                        artifacts_verified: manifest.artifacts.len(),
+                        mismatches: vec![err_msg],
+                        receipt_mode,
+                        receipt: None,
+                        pcc_ledger,
+                        kani_harnesses,
+                        kani_source,
+                        kani_note,
+                        kani_status: kani_run_status.map(|s| s.as_str().to_string()),
+                        anneal_profile: anneal_outcome.as_ref().map(|a| a.profile.to_string()),
+                        anneal_status: anneal_outcome.as_ref().map(|a| a.status.to_string()),
+                        anneal_roots: anneal_outcome.as_ref().map(|a| a.roots.clone()),
+                        anneal_note: anneal_outcome.as_ref().map(|a| a.note.clone()),
+                        anneal_receipt: anneal_outcome.as_ref().and_then(|a| a.receipt.clone()),
+                        anneal_bundle: anneal_outcome.as_ref().map(|a| a.bundle.clone()),
+                    };
+                    let json = serde_json::to_string_pretty(&payload)
+                        .map_err(|e| format!("failed to serialize verify JSON: {e}"))?;
+                    return Err(json);
+                }
+                return Err(err_msg);
             }
         }
     }
@@ -304,7 +398,7 @@ pub fn run_verify(
 
     if format == "json" {
         let payload = VerifyJson {
-            verified: true,
+            verified: !kani || kani_run_status == Some(KaniRunStatus::Proved),
             schema_fp: manifest.schema_fp.clone(),
             compiler: manifest.compiler.clone(),
             domain: manifest.domain.clone(),
@@ -317,6 +411,7 @@ pub fn run_verify(
             kani_harnesses,
             kani_source,
             kani_note,
+            kani_status: kani_run_status.map(|s| s.as_str().to_string()),
             anneal_profile: anneal_outcome.as_ref().map(|a| a.profile.to_string()),
             anneal_status: anneal_outcome.as_ref().map(|a| a.status.to_string()),
             anneal_roots: anneal_outcome.as_ref().map(|a| a.roots.clone()),
@@ -399,7 +494,48 @@ fn load_reflection_table(path: &str) -> Result<ReflectionTable, String> {
         .map_err(|e| format!("failed to parse ReflectionTable JSON from `{path}`: {e}"))
 }
 
-pub fn run_schema_diff(old_path: &str, new_path: &str, format: &str) -> Result<String, String> {
+pub fn run_schema_diff(old_path: &str, new_path: &str, format: &str, ddl: &str) -> Result<String, String> {
+    if !ddl.is_empty() {
+        let adapter = r2r_sql::SqlAdapter::from_dsl(ddl).ok_or_else(|| {
+            format!("unsupported --ddl adapter `{ddl}` (expected sqlite, mysql, or postgres)")
+        })?;
+        let old_schema = if old_path == "-" || old_path == "/dev/null" {
+            r2r_sql::SchemaSpec::empty(old_path)
+        } else {
+            let raw = read_source_file(old_path)?;
+            if raw.trim().is_empty() {
+                r2r_sql::SchemaSpec::empty(old_path)
+            } else {
+                r2r_sql::extract_schema_from_rbst(old_path, &raw).map_err(|e| e.to_string())?
+            }
+        };
+        let new_raw = read_source_file(new_path)?;
+        let new_schema =
+            r2r_sql::extract_schema_from_rbst(new_path, &new_raw).map_err(|e| e.to_string())?;
+        let diff = r2r_sql::diff_schemas(&old_schema, &new_schema);
+        let plan = r2r_sql::emit_migration_ddl(&diff, adapter);
+        let sql = r2r_sql::format_migration_sql(&plan);
+        if format == "json" {
+            let payload = SchemaDdlDiffJson {
+                adapter: ddl,
+                empty: diff.is_empty(),
+                destructive: plan.destructive,
+                requires_table_rebuild: plan.requires_table_rebuild,
+                warnings: &plan.warnings,
+                statements: &plan.statements,
+                sql: &sql,
+                diff: &diff,
+            };
+            return serde_json::to_string_pretty(&payload)
+                .map_err(|e| format!("failed to serialize schema-diff DDL JSON: {e}"));
+        }
+        return if sql.trim().is_empty() {
+            Ok("-- schema is up to date (no changes)".to_string())
+        } else {
+            Ok(sql.trim_end().to_string())
+        };
+    }
+
     let old_table = load_reflection_table(old_path)?;
     let new_table = load_reflection_table(new_path)?;
     let report = r2r_core::check_evolution(&old_table, &new_table);

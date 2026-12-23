@@ -17,7 +17,7 @@ pub fn resolve_service_name(ir: &AxumIr) -> String {
 }
 
 /// Resolve the OTel collector mount prefix:
-/// explicit `mount:` / `collector: "/path"` -> `mount :traces, at: "..."` -> `"/trax/traces"`.
+/// explicit `mount:` / `collector: "/path"` -> `mount :traces, at: "..."` -> `"/sokuryu/traces"`.
 pub fn resolve_collector_mount(ir: &AxumIr) -> String {
     if let Some(m) = ir
         .t6
@@ -30,7 +30,7 @@ pub fn resolve_collector_mount(ir: &AxumIr) -> String {
     if let Some(m) = ir.packs_cfg.mounts.iter().find(|m| m.pack == "traces") {
         return m.at.clone();
     }
-    "/trax/traces".to_string()
+    "/sokuryu/traces".to_string()
 }
 
 /// Emit the generated application's self-contained `src/otel.rs` runtime module.

@@ -60,6 +60,17 @@ pub struct Diagnostic {
     pub related: Vec<Related>,
 }
 
+impl Diagnostic {
+    pub fn format_short(&self, fallback_path: &str) -> String {
+        let code = self.code.as_deref().unwrap_or("W-LINT");
+        let path = self.path.as_deref().unwrap_or(fallback_path);
+        match self.span {
+            Some(s) => format!("{}[{code}] {path}:{}:{}: {}", self.severity, s.line, s.col, self.message),
+            None => format!("{}[{code}] {path}: {}", self.severity, self.message),
+        }
+    }
+}
+
 /// Maps byte offsets in a UTF-8 source buffer to 1-based lines and 1-based character columns.
 #[derive(Debug, Clone)]
 pub struct LineIndex {

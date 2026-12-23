@@ -399,6 +399,7 @@ fn format_dsl_type(ty: &Type) -> String {
         Type::Map(v) => format!("map<{}>", format_dsl_type(v)),
         Type::Result(o, e) => format!("result<{}, {}>", format_dsl_type(o), format_dsl_type(e)),
         Type::Struct(n) | Type::Opaque(n) | Type::TaggedEnum(n) => n.clone(),
+        Type::Secret(k) => k.as_dsl().to_string(),
         Type::Newtype { name, .. } | Type::Enum { name, .. } => name.clone(),
         Type::Nil | Type::Unit => "()".to_string(),
         Type::IntLit => "i64".to_string(),

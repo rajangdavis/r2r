@@ -28,16 +28,90 @@ pub mod __r2r_crypto {
         0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
     ];
 
-    /// Constant-time branchless byte slice equality.
-    pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-        if a.len() != b.len() {
-            return false;
+    #[allow(unexpected_cfgs)]
+    #[cfg(feature = "ct-barriers")]
+    #[inline(never)]
+    pub fn scrub_bytes(buf: &mut [u8]) {
+        zeroize::Zeroize::zeroize(buf);
+    }
+
+    #[allow(unexpected_cfgs)]
+    #[cfg(not(feature = "ct-barriers"))]
+    #[inline(never)]
+    pub fn scrub_bytes(buf: &mut [u8]) {
+        let mut i = 0;
+        while i < buf.len() {
+            buf[i] = core::hint::black_box(0u8);
+            i += 1;
         }
+        let _ = core::hint::black_box(&*buf);
+    }
+
+    #[allow(unexpected_cfgs)]
+    #[cfg(feature = "ct-barriers")]
+    #[inline]
+    fn scrub_u32s(buf: &mut [u32]) {
+        zeroize::Zeroize::zeroize(buf);
+    }
+
+    #[allow(unexpected_cfgs)]
+    #[cfg(not(feature = "ct-barriers"))]
+    #[inline]
+    fn scrub_u32s(buf: &mut [u32]) {
+        let mut i = 0;
+        while i < buf.len() {
+            buf[i] = core::hint::black_box(0u32);
+            i += 1;
+        }
+        let _ = core::hint::black_box(&*buf);
+    }
+
+    /// Constant-time fixed 32-byte digest/MAC equality (no length branch).
+    #[allow(unexpected_cfgs)]
+    #[cfg(feature = "ct-barriers")]
+    #[inline(never)]
+    pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+        use subtle::ConstantTimeEq as _;
+        bool::from(a.ct_eq(b))
+    }
+
+    /// Constant-time fixed 32-byte digest/MAC equality (0-dep fallback).
+    #[allow(unexpected_cfgs)]
+    #[cfg(not(feature = "ct-barriers"))]
+    #[inline(never)]
+    pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
         let mut diff: u8 = 0;
         let mut i: usize = 0;
-        while i < a.len() {
-            diff |= a[i] ^ b[i];
+        while i < 32 {
+            diff = core::hint::black_box(diff | core::hint::black_box(a[i] ^ b[i]));
             i += 1;
+        }
+        core::hint::black_box(diff) == 0
+    }
+
+    /// Constant-time byte slice equality backed by `subtle::ConstantTimeEq` when `ct-barriers` is enabled.
+    #[allow(unexpected_cfgs)]
+    #[cfg(feature = "ct-barriers")]
+    #[inline(never)]
+    pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+        use subtle::ConstantTimeEq as _;
+        let min_len = if a.len() < b.len() { a.len() } else { b.len() };
+        let mut diff = (a.len() as u64).ct_ne(&(b.len() as u64));
+        for (&av, &bv) in a[..min_len].iter().zip(b[..min_len].iter()) {
+            diff |= av.ct_ne(&bv);
+        }
+        !bool::from(diff)
+    }
+
+    /// Constant-time byte slice equality (0-dep fallback when compiled directly via `rustc`).
+    #[allow(unexpected_cfgs)]
+    #[cfg(not(feature = "ct-barriers"))]
+    #[inline(never)]
+    pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+        let min_len = if a.len() < b.len() { a.len() } else { b.len() };
+        let mut diff: usize = a.len() ^ b.len();
+        for (&av, &bv) in a[..min_len].iter().zip(b[..min_len].iter()) {
+            diff |= core::hint::black_box((av ^ bv) as usize);
         }
         core::hint::black_box(diff) == 0
     }
@@ -156,6 +230,16 @@ pub mod __r2r_crypto {
         state[5] = state[5].wrapping_add(f);
         state[6] = state[6].wrapping_add(g);
         state[7] = state[7].wrapping_add(h);
+        scrub_u32s(&mut w);
+    }
+
+    impl Drop for Sha256 {
+        fn drop(&mut self) {
+            scrub_u32s(&mut self.state);
+            scrub_bytes(&mut self.buf);
+            self.buf_len = 0;
+            self.total_bytes = 0;
+        }
     }
 
     /// Pure `#![no_std]` stack-only FIPS 180-4 SHA-256.
@@ -165,12 +249,13 @@ pub mod __r2r_crypto {
         h.finalize()
     }
 
-    /// Pure `#![no_std]` stack-only RFC 2104 / RFC 4231 HMAC-SHA256.
+    /// Pure `#![no_std]` stack-only RFC 2104 / RFC 4231 HMAC-SHA256 with key/pad scrubbing.
     pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
         let mut k_block = [0u8; 64];
         if key.len() > 64 {
-            let hashed = sha256(key);
+            let mut hashed = sha256(key);
             k_block[..32].copy_from_slice(&hashed);
+            scrub_bytes(&mut hashed);
         } else {
             k_block[..key.len()].copy_from_slice(key);
         }
@@ -185,11 +270,80 @@ pub mod __r2r_crypto {
         let mut inner = Sha256::new();
         inner.update(&ipad);
         inner.update(msg);
-        let inner_hash = inner.finalize();
+        let mut inner_hash = inner.finalize();
         let mut outer = Sha256::new();
         outer.update(&opad);
         outer.update(&inner_hash);
-        outer.finalize()
+        let tag = outer.finalize();
+        scrub_bytes(&mut k_block);
+        scrub_bytes(&mut ipad);
+        scrub_bytes(&mut opad);
+        scrub_bytes(&mut inner_hash);
+        tag
+    }
+}
+
+"#
+}
+
+/// Emit the `#![no_std]`, zero-`unsafe` `R2rZeroSecretBytes<const N: usize>` wrapper type.
+pub(crate) fn emit_secret_bytes_type() -> &'static str {
+    r#"#[allow(dead_code)]
+pub struct R2rZeroSecretBytes<const N: usize>([u8; N]);
+
+impl<const N: usize> R2rZeroSecretBytes<N> {
+    #[allow(dead_code)]
+    pub const fn new(bytes: [u8; N]) -> Self {
+        Self(bytes)
+    }
+
+    #[allow(dead_code)]
+    pub fn as_bytes(&self) -> &[u8; N] {
+        &self.0
+    }
+
+    #[allow(dead_code)]
+    pub const fn len(&self) -> usize {
+        N
+    }
+
+    #[allow(dead_code)]
+    pub const fn is_empty(&self) -> bool {
+        N == 0
+    }
+}
+
+impl<const N: usize> Clone for R2rZeroSecretBytes<N> {
+    fn clone(&self) -> Self {
+        Self(self.0)
+    }
+}
+
+impl<const N: usize> core::fmt::Debug for R2rZeroSecretBytes<N> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl<const N: usize> core::ops::Index<usize> for R2rZeroSecretBytes<N> {
+    type Output = u8;
+
+    fn index(&self, idx: usize) -> &u8 {
+        &self.0[idx]
+    }
+}
+
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+impl<const N: usize> kani::Arbitrary for R2rZeroSecretBytes<N> {
+    fn any() -> Self {
+        Self(kani::any::<[u8; N]>())
+    }
+}
+
+impl<const N: usize> Drop for R2rZeroSecretBytes<N> {
+    fn drop(&mut self) {
+        __r2r_crypto::scrub_bytes(&mut self.0);
     }
 }
 

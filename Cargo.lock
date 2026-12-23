@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "aho-corasick"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -242,6 +251,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
+name = "generator"
+version = "0.8.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fea034181078c31c063a33da129bf8e36b8f9fbcf1441f5136e9c627a4c99a4"
+dependencies = [
+ "libc",
+ "log",
+ "windows-link 0.101.0",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -288,6 +308,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "lazy_static"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -300,10 +326,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "log"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "loom"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1611ddbf89dc6ae42cfbd51fc207836140130257646eab8d6d2fb16577db2d2"
+dependencies = [
+ "cfg-if",
+ "generator",
+ "scoped-tls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "matchers"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
+dependencies = [
+ "regex-automata",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "nu-ansi-term"
+version = "0.50.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
+dependencies = [
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "num-traits"
@@ -325,6 +388,12 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "pin-project-lite"
+version = "0.2.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "proc-macro-crate"
@@ -387,7 +456,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "r2r-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -397,14 +466,17 @@ dependencies = [
 
 [[package]]
 name = "r2r-axum"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "r2r-html",
  "r2r-hyper",
+ "r2r-i18n",
  "r2r-ir",
+ "r2r-jiff",
  "r2r-jobs",
  "r2r-otel",
+ "r2r-record",
  "r2r-sql",
  "r2r-tower",
  "ruby-prism",
@@ -414,9 +486,10 @@ dependencies = [
 
 [[package]]
 name = "r2r-clap"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
+ "r2r-hyper",
  "r2r-sql",
  "ruby-prism",
  "serde",
@@ -425,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "clap",
  "proptest",
@@ -457,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-compose"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "r2r-ir",
@@ -468,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-laws",
  "r2r-zero",
@@ -479,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-dsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -489,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-fframes"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "r2r-glsl",
@@ -500,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-glsl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -510,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-gpui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -520,9 +593,10 @@ dependencies = [
 
 [[package]]
 name = "r2r-html"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
+ "r2r-i18n",
  "r2r-ir",
  "ruby-prism",
  "serde",
@@ -531,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-hyper"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -540,8 +614,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "r2r-i18n"
+version = "0.2.0"
+dependencies = [
+ "r2r-core",
+ "serde",
+]
+
+[[package]]
 name = "r2r-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-zero",
  "serde",
@@ -549,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-jiff"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "r2r-ir",
@@ -560,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-jobs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -570,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-laws"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-zero",
  "serde",
@@ -579,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-midir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -589,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-nsh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -599,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-otel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "r2r-zero",
@@ -610,7 +692,17 @@ dependencies = [
 
 [[package]]
 name = "r2r-ratatui"
-version = "0.1.0"
+version = "0.2.0"
+dependencies = [
+ "r2r-core",
+ "ruby-prism",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "r2r-record"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -620,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-rmcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "r2r-ir",
@@ -634,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-slm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "r2r-glsl",
@@ -645,9 +737,10 @@ dependencies = [
 
 [[package]]
 name = "r2r-sql"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
+ "r2r-record",
  "ruby-prism",
  "serde",
  "serde_json",
@@ -655,9 +748,10 @@ dependencies = [
 
 [[package]]
 name = "r2r-tower"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
+ "r2r-jiff",
  "r2r-otel",
  "ruby-prism",
  "serde",
@@ -666,11 +760,14 @@ dependencies = [
 
 [[package]]
 name = "r2r-zero"
-version = "0.1.0"
+version = "0.2.0"
+dependencies = [
+ "loom",
+]
 
 [[package]]
 name = "r2r-zero-dsl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "r2r-core",
  "r2r-ir",
@@ -702,6 +799,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core",
+]
+
+[[package]]
+name = "regex-automata"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-syntax",
 ]
 
 [[package]]
@@ -757,6 +865,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "scoped-tls"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -800,10 +914,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "sharded-slab"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
+dependencies = [
+ "lazy_static",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "smallvec"
+version = "1.16.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "strsim"
@@ -833,6 +962,15 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "thread_local"
+version = "1.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
+dependencies = [
+ "cfg-if",
 ]
 
 [[package]]
@@ -866,6 +1004,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing"
+version = "0.1.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
+dependencies = [
+ "pin-project-lite",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-core"
+version = "0.1.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
+dependencies = [
+ "valuable",
+]
+
+[[package]]
+name = "tracing-log"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
+dependencies = [
+ "log",
+ "once_cell",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-subscriber"
+version = "0.3.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
+dependencies = [
+ "matchers",
+ "nu-ansi-term",
+ "once_cell",
+ "regex-automata",
+ "sharded-slab",
+ "smallvec",
+ "thread_local",
+ "tracing",
+ "tracing-core",
+ "tracing-log",
+]
+
+[[package]]
 name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -882,6 +1068,12 @@ name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
+
+[[package]]
+name = "valuable"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "wait-timeout"

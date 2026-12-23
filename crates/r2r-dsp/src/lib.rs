@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 pub mod analyzer;
-pub mod anneal;
 pub mod emit;
 pub mod emit_graph;
 pub mod emit_targets;

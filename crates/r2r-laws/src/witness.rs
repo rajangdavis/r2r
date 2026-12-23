@@ -235,7 +235,7 @@ impl LawSuite {
             total_laws: self.total_laws,
             property_laws: self.property_laws,
             total_cases: self.total_cases,
-            non_vacuous: self.total_laws > 0 && self.total_cases > 0,
+            non_vacuous: self.property_laws > 0 && self.total_cases > 0,
         }
     }
 

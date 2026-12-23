@@ -4,7 +4,7 @@ use r2r_axum::{
 use r2r_jobs::MailTransport;
 use r2r_tower::LayerKind;
 use std::path::PathBuf;
-mod common;
+use crate::common;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -64,7 +64,7 @@ application "t6_parse_app", version: "0.1.0" do
     arg :user_id, :i64
   end
   cron :NightlyDigest, schedule: "0 3 * * *", job: :DigestJob
-  mailer :UserMailer, from: "hi@trax.test" do
+  mailer :UserMailer, from: "hi@sokuryu.test" do
     mail :welcome, subject: "Welcome!", body: "Hello!" do
       arg :to, :string
     end
@@ -123,7 +123,7 @@ fn compile_refuses_invalid_t6_configs() {
 #[test]
 fn full_t6_sqlite_app_pins_lockfile_and_passes_live_runtime_e2e_with_d_warnings() {
     let src = r##"
-application "trax_t6_e2e", version: "0.1.0" do
+application "sokuryu_t6_e2e", version: "0.1.0" do
   set :rust, :none
   set :jobs_backend, :sqlite
   set :mail_transport, :dev
@@ -139,15 +139,15 @@ application "trax_t6_e2e", version: "0.1.0" do
     arg :email, :string
   end
   cron :NightlySweep, schedule: "*/5 * * * *", job: :WelcomeJob
-  mailer :UserMailer, from: "no-reply@trax.test" do
-    mail :welcome, subject: "Welcome to Trax", body: "Hello from Trax!" do
+  mailer :UserMailer, from: "no-reply@sokuryu.test" do
+    mail :welcome, subject: "Welcome to Sokuryu", body: "Hello from Sokuryu!" do
       arg :to, :string
     end
   end
   mail_inbox :dev
   storage :local, root: "uploads", max_bytes: 1_048_576
   cache :sqlite, default_ttl: 60
-  telemetry :otel, service: "trax_t6_e2e"
+  telemetry :otel, service: "sokuryu_t6_e2e"
   get "/cached/:key" do
     cache_fetch(params[:key], 30) { "computed-value" }
   end
@@ -161,10 +161,10 @@ application "trax_t6_e2e", version: "0.1.0" do
     cache.delete(params[:key])
   end
   post "/enqueue" do
-    enqueue_job(:WelcomeJob, { email: "a@trax.test" })
+    enqueue_job(:WelcomeJob, { email: "a@sokuryu.test" })
   end
   post "/send-mail" do
-    deliver_mail(:UserMailer, :welcome, "alice@trax.test")
+    deliver_mail(:UserMailer, :welcome, "alice@sokuryu.test")
   end
   put "/blobs/:key" do
     storage_put(params[:key], upload)
@@ -177,7 +177,7 @@ application "trax_t6_e2e", version: "0.1.0" do
   end
 end
 "##;
-    let ir = compile("trax_t6_e2e.rbst", src).unwrap();
+    let ir = compile("sokuryu_t6_e2e.rbst", src).unwrap();
     let mut files = emit_files(&ir);
     assert!(files.contains_key("Cargo.lock"), "Cargo.lock must be pinned for full T6 app (0 new external crates)");
     assert!(files.contains_key("src/jobs.rs"));
@@ -229,17 +229,17 @@ end
 #[test]
 fn s3_sigv4_storage_and_memory_cache_pins_lockfile_and_verifies_sigv4_signature() {
     let src = r##"
-application "trax_t6_s3", version: "0.1.0" do
+application "sokuryu_t6_s3", version: "0.1.0" do
   set :rust, :none
   storage :s3, bucket_env: "APP_S3_BUCKET", region_env: "APP_S3_REGION", endpoint_env: "APP_S3_ENDPOINT"
   cache :memory, default_ttl: 30, max_entries: 4
-  telemetry :otel, service: "trax_t6_s3"
+  telemetry :otel, service: "sokuryu_t6_s3"
   get "/ping" do
     cache_fetch("ping", 15) { "pong" }
   end
 end
 "##;
-    let ir = compile("trax_t6_s3.rbst", src).unwrap();
+    let ir = compile("sokuryu_t6_s3.rbst", src).unwrap();
     let mut files = emit_files(&ir);
     assert!(files.contains_key("Cargo.lock"), "S3 + memory cache + OTel app must pin Cargo.lock");
     assert!(files["Cargo.toml"].contains("sha2 = { version = \"0.11\", default-features = false }"));
@@ -281,7 +281,7 @@ mod t6_e2e {
 
     #[tokio::test]
     async fn storage_local_roundtrip_and_traversal_refusal() {
-        let tmp = std::env::temp_dir().join(format!("trax_t6_blob_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("sokuryu_t6_blob_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let svc = storage::StorageService::new(&tmp, 1024);
         assert!(storage::validate_storage_key("../secret").is_err());
@@ -300,7 +300,7 @@ mod t6_e2e {
 
     #[tokio::test]
     async fn sqlite_cache_and_mail_inbox_escaping() {
-        let c = cache::TraxCache::open(":memory:", 60).unwrap();
+        let c = cache::SokuryuCache::open(":memory:", 60).unwrap();
         let v: String = c.fetch("k1", Some(60), || async { Ok("hello".to_string()) }).await.unwrap();
         assert_eq!(v, "hello");
         assert_eq!(c.read::<String>("k1").as_deref(), Some("hello"));
@@ -316,13 +316,14 @@ mod t6_e2e {
             subject: "<script>alert(1)</script>".to_string(),
             text_body: "hi <b>alice</b>".to_string(),
             html_body: String::new(),
-            payload_json: "{\"to\":\"alice@trax.test\"}".to_string(),
+            attachments: Vec::new(),
+            payload_json: "{\"to\":\"alice@sokuryu.test\"}".to_string(),
             sent_at_unix: 1,
         });
         let html = mail_inbox::render_inbox_html(&inbox.list());
         assert!(!html.contains("<script>"), "XSS must be escaped: {html}");
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
-        assert!(inbox.to_json().contains("alice@trax.test"));
+        assert!(inbox.to_json().contains("alice@sokuryu.test"));
     }
 }
 "##;
@@ -348,7 +349,7 @@ mod t6_s3_mem {
         assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261208/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="));
         assert_eq!(auth.rsplit("Signature=").next().unwrap().len(), 64);
 
-        let c = cache::TraxCache::new(30, 2);
+        let c = cache::SokuryuCache::new(30, 2);
         c.write("a", &"1", Some(30)).unwrap();
         c.write("b", &"2", Some(30)).unwrap();
         c.write("c", &"3", Some(30)).unwrap();
@@ -359,7 +360,7 @@ mod t6_s3_mem {
 
 
 #[test]
-fn postgres_sql_cache_jobs_share_pool_async_and_omit_unvetted_lock() {
+fn postgres_sql_cache_jobs_share_pool_async_and_emit_vetted_lock() {
     let src = r##"
 application "pg_t6_app", version: "0.1.0" do
   set :rust, :none
@@ -393,13 +394,14 @@ end
     assert!(cargo.contains("sqlx = { version = \"0.9\""), "{cargo}");
     assert!(cargo.contains("\"postgres\""), "postgres feature missing: {cargo}");
     assert!(!cargo.contains("rusqlite"), "postgres app must not pull rusqlite: {cargo}");
-    assert!(!files.contains_key("Cargo.lock"), "Cargo.lock must be omitted until sqlx-postgres is vetted");
+    let lock = files.get("Cargo.lock").expect("Postgres Cargo.lock must be emitted");
+    assert!(lock.contains("name = \"sqlx-postgres\"\nversion = \"0.9.1\""), "missing sqlx-postgres 0.9.1: {lock}");
 
     let main_rs = &files["src/main.rs"];
     assert!(main_rs.contains("db::open_db().await"));
     assert!(main_rs.contains("db::run_migrations(&mut db_handle).await"));
     assert!(main_rs.contains("db::prepare_all_queries(&mut db_handle).await"));
-    assert!(main_rs.contains("let t6_cache = cache::TraxCache::new(db.pool().clone(), cache::CACHE_DEFAULT_TTL_SECS);"));
+    assert!(main_rs.contains("let t6_cache = cache::SokuryuCache::new(db.pool().clone(), cache::CACHE_DEFAULT_TTL_SECS);"));
     assert!(main_rs.contains("t6_cache.init_schema().await"));
     assert!(main_rs.contains("let job_store = jobs::DurableJobStore::new(db.pool().clone());"));
     assert!(main_rs.contains("job_store.init_schema().await"));
@@ -417,4 +419,24 @@ end
     assert!(routes_rs.contains("pub fn job_store() -> &'static crate::jobs::DurableJobStore"));
     assert!(routes_rs.contains("routes::init_job_store must be called at startup"));
     assert!(routes_rs.contains(".await"), "postgres handlers must await async cache/jobs calls");
+}
+
+#[test]
+fn storage_remains_axum_free_with_direct_uploads_analyzers_and_mirror() {
+    let dir = make_temp_dir("axum_free_mirror");
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::write(
+        dir.join("config/storage.yml"),
+        "pri:\n  service: Disk\n  root: storage/pri\nrep:\n  service: Disk\n  root: storage/rep\nmir:\n  service: Mirror\n  primary: pri\n  mirrors: [rep]\n",
+    ).unwrap();
+    let app_path = dir.join("app.rbst");
+    let src = "application \"mirror_mod_check\" do\n  set :rust, :none\n  storage :mir, direct_uploads: true, analyzers: true\n  get \"/ok\" do\n    text(\"ok\")\n  end\nend\n";
+    std::fs::write(&app_path, src).unwrap();
+    let ir = compile(&app_path.to_string_lossy(), src).unwrap();
+    let files = emit_files(&ir);
+    assert!(files.contains_key("src/storage.rs"));
+    assert!(files.contains_key("src/storage_routes.rs"));
+    assert!(!files["src/storage.rs"].contains("axum::"), "storage.rs must stay Axum-free");
+    assert!(!files["src/storage.rs"].contains("crate::routes"), "storage.rs must not depend on crate::routes");
+    let _ = std::fs::remove_dir_all(&dir);
 }

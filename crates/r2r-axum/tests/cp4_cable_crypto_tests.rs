@@ -2,7 +2,7 @@
 
 use r2r_axum::{compile, emit, lockfile};
 use std::path::PathBuf;
-mod common;
+use crate::common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);

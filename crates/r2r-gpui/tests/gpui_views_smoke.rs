@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::gpui_stub_crates;
 use r2r_core::{check_composed_module_with_stubs, check_crate_with_stubs};

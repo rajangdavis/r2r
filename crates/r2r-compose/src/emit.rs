@@ -171,12 +171,13 @@ fn check_asset_path(compose_path: &str, line: usize, rel: &str, allow_src: bool)
 }
 
 /// Emit all files for a composed Rust binary crate.
-pub fn emit_crate(
-    ir: &ComposeIr,
-    analyzed: &AnalyzedCompose,
-    provider: &dyn PartProvider,
-) -> Result<BTreeMap<String, String>, CompileError> {
+pub fn emit_crate(ir: &ComposeIr, analyzed: &AnalyzedCompose, provider: &dyn PartProvider) -> Result<BTreeMap<String, String>, CompileError> {
+    emit_crate_with_binaries(ir, analyzed, provider).map(|(f, _)| f)
+}
+/// Emit all text and binary files for a composed Rust binary crate.
+pub fn emit_crate_with_binaries(ir: &ComposeIr, analyzed: &AnalyzedCompose, provider: &dyn PartProvider) -> Result<(BTreeMap<String, String>, BTreeMap<String, Vec<u8>>), CompileError> {
     let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let mut binaries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut artifacts: BTreeMap<String, PartArtifact> = BTreeMap::new();
     let mut deps: BTreeMap<String, ParsedDep> = BTreeMap::new();
     let mut dev_deps: BTreeMap<String, ParsedDep> = BTreeMap::new();
@@ -271,12 +272,12 @@ pub fn emit_crate(
         }
         for (rel, body) in &art.assets {
             check_asset_path(&ir.path, part.line, rel, false)?;
-            if let Some(dir) = rel.strip_suffix("/Cargo.toml") {
-                workspace_members.insert(dir.to_string());
-            }
-            if files.insert(rel.clone(), body.clone()).is_some() {
-                return Err(diag_at_line(&ir.path, part.line, "E-COMPOSE-ASSET-CLASH", format!("duplicate asset path '{rel}' across composed parts")));
-            }
+            if let Some(dir) = rel.strip_suffix("/Cargo.toml") { workspace_members.insert(dir.to_string()); }
+            if files.insert(rel.clone(), body.clone()).is_some() { return Err(diag_at_line(&ir.path, part.line, "E-COMPOSE-ASSET-CLASH", format!("duplicate asset path '{rel}' across composed parts"))); }
+        }
+        for (rel, bytes) in &art.binary_assets {
+            check_asset_path(&ir.path, part.line, rel, false)?;
+            if binaries.insert(rel.clone(), bytes.clone()).is_some() { return Err(diag_at_line(&ir.path, part.line, "E-COMPOSE-ASSET-CLASH", format!("duplicate binary asset path '{rel}' across composed parts"))); }
         }
         let part_mod = format!("src/{}.rs", part.name);
         if files.insert(part_mod.clone(), art.module_rs.clone()).is_some() {
@@ -323,10 +324,10 @@ pub fn emit_crate(
     files.insert("rust-toolchain.toml".to_string(), "[toolchain]\nchannel = \"stable\"\n".to_string());
     files.insert("boundary.lock".to_string(), render_boundary_lock(&analyzed.boundary_lock));
 
-    for rel in files.keys() {
+    for rel in files.keys().chain(binaries.keys()) {
         validate_rel_path(rel).map_err(|msg| diag_at_line(&ir.path, ir.line, "E-COMPOSE-ASSET-CLASH", msg))?;
     }
-    Ok(files)
+    Ok((files, binaries))
 }
 
 fn build_stub_artifact(ir: &ComposeIr, part_name: &str, part_dsl: Option<&str>, analyzed: &AnalyzedCompose) -> PartArtifact {
@@ -472,6 +473,17 @@ fn emit_cargo_toml(
     let _ = writeln!(out);
     let _ = writeln!(out, "[lints.rust]");
     let _ = writeln!(out, "unexpected_cfgs = {{ level = \"warn\", check-cfg = ['cfg(kani)'] }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[profile.dev]");
+    let _ = writeln!(out, "debug = \"line-tables-only\"");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[profile.dev.package.\"*\"]");
+    let _ = writeln!(out, "debug = false");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[profile.release]");
+    let _ = writeln!(out, "lto = \"thin\"");
+    let _ = writeln!(out, "codegen-units = 1");
+    let _ = writeln!(out, "\n[profile.fast-release]\ninherits = \"release\"\nopt-level = 2\nlto = false\ncodegen-units = 256");
     out
 }
 

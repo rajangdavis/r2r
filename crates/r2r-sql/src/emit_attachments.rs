@@ -231,20 +231,19 @@ fn decode_storage_blob(row: &::rusqlite::Row<'_>) -> ::rusqlite::Result<StorageB
 
 #[allow(dead_code, clippy::too_many_arguments)]
 fn sqlite_attach_blob(handle: &DbHandle, record_type: &str, name: &str, replace_existing: bool, record_id: i64, storage_key: &str, filename: &str, content_type: &str, byte_size: i64, checksum_sha256: &str, service_name: &str) -> Result<StorageBlob, String> {
-    let mut conn = handle.lock_writer()?;
-    let tx = conn.transaction().map_err(|e| format!("attachment tx begin: {e}"))?;
-    tx.execute("INSERT INTO r2r_storage_blobs (storage_key, filename, content_type, byte_size, checksum_sha256, service_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", (storage_key, filename, content_type, byte_size, checksum_sha256, service_name))
-        .map_err(|e| format!("insert storage blob: {e}"))?;
-    let blob = tx.query_row("SELECT id, storage_key, filename, content_type, byte_size, checksum_sha256, service_name, created_at FROM r2r_storage_blobs WHERE storage_key = ?1", (storage_key,), decode_storage_blob)
-        .map_err(|e| format!("load storage blob: {e}"))?;
-    if replace_existing {
-        tx.execute("DELETE FROM r2r_storage_attachments WHERE record_type = ?1 AND record_id = ?2 AND name = ?3", (record_type, record_id, name))
-            .map_err(|e| format!("replace storage attachment: {e}"))?;
-    }
-    tx.execute("INSERT INTO r2r_storage_attachments (name, record_type, record_id, blob_id) VALUES (?1, ?2, ?3, ?4)", (name, record_type, record_id, blob.id))
-        .map_err(|e| format!("insert storage attachment: {e}"))?;
-    tx.commit().map_err(|e| format!("attachment tx commit: {e}"))?;
-    Ok(blob)
+    handle.with_tx(|tx| {
+        tx.execute("INSERT INTO r2r_storage_blobs (storage_key, filename, content_type, byte_size, checksum_sha256, service_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", (storage_key, filename, content_type, byte_size, checksum_sha256, service_name))
+            .map_err(|e| format!("insert storage blob: {e}"))?;
+        let blob = tx.query_row("SELECT id, storage_key, filename, content_type, byte_size, checksum_sha256, service_name, created_at FROM r2r_storage_blobs WHERE storage_key = ?1", (storage_key,), decode_storage_blob)
+            .map_err(|e| format!("load storage blob: {e}"))?;
+        if replace_existing {
+            tx.execute("DELETE FROM r2r_storage_attachments WHERE record_type = ?1 AND record_id = ?2 AND name = ?3", (record_type, record_id, name))
+                .map_err(|e| format!("replace storage attachment: {e}"))?;
+        }
+        tx.execute("INSERT INTO r2r_storage_attachments (name, record_type, record_id, blob_id) VALUES (?1, ?2, ?3, ?4)", (name, record_type, record_id, blob.id))
+            .map_err(|e| format!("insert storage attachment: {e}"))?;
+        Ok(blob)
+    })
 }
 
 #[allow(dead_code)]
@@ -272,32 +271,31 @@ fn sqlite_list_blobs(handle: &DbHandle, record_type: &str, name: &str, record_id
 
 #[allow(dead_code)]
 fn sqlite_purge_blobs(handle: &DbHandle, record_type: &str, name: &str, record_id: i64) -> Result<Vec<String>, String> {
-    let mut conn = handle.lock_writer()?;
-    let tx = conn.transaction().map_err(|e| format!("purge tx begin: {e}"))?;
-    let mut candidates: Vec<(i64, String)> = Vec::new();
-    {
-        let mut stmt = tx.prepare_cached("SELECT b.id, b.storage_key FROM r2r_storage_blobs b INNER JOIN r2r_storage_attachments a ON a.blob_id = b.id WHERE a.record_type = ?1 AND a.record_id = ?2 AND a.name = ?3")
-            .map_err(|e| format!("prepare purge lookup: {e}"))?;
-        let rows = stmt.query_map((record_type, record_id, name), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| format!("purge lookup: {e}"))?;
-        for item in rows { candidates.push(item.map_err(|e| format!("purge lookup row: {e}"))?); }
-    }
-    tx.execute("DELETE FROM r2r_storage_attachments WHERE record_type = ?1 AND record_id = ?2 AND name = ?3", (record_type, record_id, name))
-        .map_err(|e| format!("delete attachments: {e}"))?;
-    let mut seen_ids: Vec<i64> = Vec::new();
-    let mut orphaned: Vec<String> = Vec::new();
-    for (blob_id, storage_key) in candidates {
-        if seen_ids.contains(&blob_id) { continue; }
-        seen_ids.push(blob_id);
-        let refs: i64 = tx.query_row("SELECT COUNT(*) FROM r2r_storage_attachments WHERE blob_id = ?1", (blob_id,), |r| r.get(0))
-            .map_err(|e| format!("count blob refs: {e}"))?;
-        if refs == 0 {
-            tx.execute("DELETE FROM r2r_storage_blobs WHERE id = ?1", (blob_id,)).map_err(|e| format!("delete orphaned blob: {e}"))?;
-            orphaned.push(storage_key);
+    handle.with_tx(|tx| {
+        let mut candidates: Vec<(i64, String)> = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached("SELECT b.id, b.storage_key FROM r2r_storage_blobs b INNER JOIN r2r_storage_attachments a ON a.blob_id = b.id WHERE a.record_type = ?1 AND a.record_id = ?2 AND a.name = ?3")
+                .map_err(|e| format!("prepare purge lookup: {e}"))?;
+            let rows = stmt.query_map((record_type, record_id, name), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| format!("purge lookup: {e}"))?;
+            for item in rows { candidates.push(item.map_err(|e| format!("purge lookup row: {e}"))?); }
         }
-    }
-    tx.commit().map_err(|e| format!("purge tx commit: {e}"))?;
-    Ok(orphaned)
+        tx.execute("DELETE FROM r2r_storage_attachments WHERE record_type = ?1 AND record_id = ?2 AND name = ?3", (record_type, record_id, name))
+            .map_err(|e| format!("delete attachments: {e}"))?;
+        let mut seen_ids: Vec<i64> = Vec::new();
+        let mut orphaned: Vec<String> = Vec::new();
+        for (blob_id, storage_key) in candidates {
+            if seen_ids.contains(&blob_id) { continue; }
+            seen_ids.push(blob_id);
+            let refs: i64 = tx.query_row("SELECT COUNT(*) FROM r2r_storage_attachments WHERE blob_id = ?1", (blob_id,), |r| r.get(0))
+                .map_err(|e| format!("count blob refs: {e}"))?;
+            if refs == 0 {
+                tx.execute("DELETE FROM r2r_storage_blobs WHERE id = ?1", (blob_id,)).map_err(|e| format!("delete orphaned blob: {e}"))?;
+                orphaned.push(storage_key);
+            }
+        }
+        Ok(orphaned)
+    })
 }
 "##);
 }

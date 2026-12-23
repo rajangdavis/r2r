@@ -98,7 +98,7 @@ pub fn vetted_names() -> BTreeSet<String> {
 
 /// Returns `true` iff every crate declared by `ir` is covered by `VETTED_LOCK`.
 pub fn is_pinned(ir: &CliIr) -> bool {
-    if ir.uses_sqlite_runtime || ir.sql.is_some() {
+    if ir.uses_sqlite_runtime || ir.sql.is_some() || ir.uses_http_client {
         return false;
     }
     if ir.crates.is_empty() {
@@ -112,7 +112,7 @@ pub fn is_pinned(ir: &CliIr) -> bool {
 /// emitted root package, formatted in canonical Cargo v4 `Cargo.lock` order.
 /// Returns `None` if any `rust_crate` in `ir` is not in `VETTED_LOCK`.
 pub fn pin(ir: &CliIr) -> Option<String> {
-    if ir.uses_sqlite_runtime || ir.sql.is_some() {
+    if ir.uses_sqlite_runtime || ir.sql.is_some() || ir.uses_http_client {
         return None;
     }
     let all = parse_vetted_packages();
@@ -122,7 +122,13 @@ pub fn pin(ir: &CliIr) -> Option<String> {
     }
 
     // Collect root dependencies matching `emit::cargo_toml(ir)`.
-    let mut root_dep_names: Vec<(String, Option<String>)> = vec![("clap".to_string(), None)];
+    let mut root_dep_names: Vec<(String, Option<String>)> = Vec::new();
+    if !ir.direct_parser {
+        root_dep_names.push(("clap".to_string(), None));
+    }
+    if ir.uses_memchr() && !ir.crates.iter().any(|c| c.name == "memchr") {
+        root_dep_names.push(("memchr".to_string(), None));
+    }
     if !ir.regexes.is_empty() {
         root_dep_names.push(("regex".to_string(), None));
     }

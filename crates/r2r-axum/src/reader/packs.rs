@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 const PACK_DECLS: &[&str] = &[
     "owns_tables", "depends_on", "exports", "mount_prefix", "at",
     "service", "interactor", "organizer",
-    "table", "create_virtual_table", "virtual_table", "record", "model", "serializer", "query", "execute",
+    "table", "create_table", "create_virtual_table", "virtual_table", "record", "model", "serializer", "query", "execute",
     "controller", "resources", "resource", "scope", "namespace",
     "params", "get", "post", "put", "patch", "delete", "head", "options",
     "layout", "partial", "view", "job", "cron", "mailer",
@@ -183,7 +183,7 @@ pub fn parse_pack_call(
                 "service" => ir.packs_cfg.services.push(parse_service_call(path, source, ServiceKind::Service, &child, index, Some(name.clone()))?),
                 "interactor" => ir.packs_cfg.services.push(parse_service_call(path, source, ServiceKind::Interactor, &child, index, Some(name.clone()))?),
                 "organizer" => ir.packs_cfg.services.push(parse_service_call(path, source, ServiceKind::Organizer, &child, index, Some(name.clone()))?),
-                "table" => {
+                "table" | "create_table" => {
                     let tbl = parse_table_call(path, source, &child, index)?;
                     ir.sql.schema.get_or_insert_with(|| SchemaSpec::empty(path)).tables.push(tbl);
                 }

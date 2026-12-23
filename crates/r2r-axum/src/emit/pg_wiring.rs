@@ -63,11 +63,11 @@ pub(crate) fn postgres_active(ir: &AxumIr) -> bool {
 /// Emit cache startup: share the pool when `sql_adapter` is Postgres, else connect.
 pub(crate) fn emit_cache_startup(out: &mut String, shares_db: bool) {
     if shares_db {
-        out.push_str("    let t6_cache = cache::TraxCache::new(db.pool().clone(), cache::CACHE_DEFAULT_TTL_SECS);\n");
+        out.push_str("    let t6_cache = cache::SokuryuCache::new(db.pool().clone(), cache::CACHE_DEFAULT_TTL_SECS);\n");
     } else {
         out.push_str("    let cache_url = std::env::var(\"DATABASE_URL\").map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;\n");
         out.push_str("    let cache_pool = ::sqlx::PgPool::connect(&cache_url).await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;\n");
-        out.push_str("    let t6_cache = cache::TraxCache::new(cache_pool, cache::CACHE_DEFAULT_TTL_SECS);\n");
+        out.push_str("    let t6_cache = cache::SokuryuCache::new(cache_pool, cache::CACHE_DEFAULT_TTL_SECS);\n");
     }
     out.push_str("    t6_cache.init_schema().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;\n");
     out.push_str("    cache::init_cache(t6_cache);\n");

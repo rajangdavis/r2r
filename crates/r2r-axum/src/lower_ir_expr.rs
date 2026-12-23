@@ -276,6 +276,24 @@ fn lower_call_expr(ctx: &mut BodyLowerCtx<'_>, call: &ruby_prism::CallNode<'_>) 
     let args: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
 
     if let Some(recv) = call.receiver() {
+        if let Some(cnst) = recv.as_constant_read_node() {
+            match (cnst.name().as_slice(), name) {
+                (b"Crypto", "ct_eq") if args.len() == 2 => {
+                    return IrExpr::Binary { op: BinOp::Eq, lhs: Box::new(lower_val_expr(ctx, &args[0])), rhs: Box::new(lower_val_expr(ctx, &args[1])) };
+                }
+                (b"Crypto", "sha256_hex") if args.len() == 1 => {
+                    return IrExpr::MethodCall {
+                        receiver: Box::new(lower_val_expr(ctx, &args[0])),
+                        method: "sha256_hex".to_string(),
+                        args: Vec::new(),
+                    };
+                }
+                (b"SecretString" | b"SecretBytes", "new") if args.len() == 1 => {
+                    return lower_val_expr(ctx, &args[0]);
+                }
+                _ => {}
+            }
+        }
         if let Some(rcall) = recv.as_call_node().filter(|r| r.receiver().is_none() && r.arguments().is_none()) {
             if let Ok(rname) = std::str::from_utf8(rcall.name().as_slice()) {
                 if name == "[]" && args.len() == 1 {
@@ -291,6 +309,9 @@ fn lower_call_expr(ctx: &mut BodyLowerCtx<'_>, call: &ruby_prism::CallNode<'_>) 
                         "method" => return cap_call(CAP_HTTP_METHOD, Vec::new()),
                         "path" => return cap_call(CAP_HTTP_PATH, Vec::new()),
                         "body" => return cap_call(CAP_HTTP_BODY, Vec::new()),
+                        "remote_ip" => return cap_call(CAP_HTTP_HEADER, vec![str_lit("x-forwarded-for")]),
+                        "get?" => return IrExpr::Binary { op: BinOp::Eq, lhs: Box::new(cap_call(CAP_HTTP_METHOD, Vec::new())), rhs: Box::new(str_lit("GET")) },
+                        "head?" => return IrExpr::Binary { op: BinOp::Eq, lhs: Box::new(cap_call(CAP_HTTP_METHOD, Vec::new())), rhs: Box::new(str_lit("HEAD")) },
                         _ => {}
                     }
                 }
@@ -331,6 +352,7 @@ fn lower_call_expr(ctx: &mut BodyLowerCtx<'_>, call: &ruby_prism::CallNode<'_>) 
         "request_method" => cap_call(CAP_HTTP_METHOD, Vec::new()),
         "request_path" => cap_call(CAP_HTTP_PATH, Vec::new()),
         "request_body" => cap_call(CAP_HTTP_BODY, Vec::new()),
+        "request_query" => cap_call(CAP_HTTP_QUERY, vec![str_lit("")]),
         _ => str_lit(""),
     }
 }

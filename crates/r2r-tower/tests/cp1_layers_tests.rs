@@ -1,5 +1,6 @@
 use r2r_tower::{
-    axum_layers_has_format_extension, axum_layers_needs_bytes, compile,
+    axum_layers_has_format_extension, axum_layers_needs_bytes, axum_layers_needs_ring,
+    compile,
     emit_axum_format_extension_fn, emit_axum_layers_rs, emit_axum_rack_defaults_fn,
     rack_defaults_needs_full_middleware, validate_layers, LayerKind, TowerLayerSpec,
 };
@@ -137,9 +138,17 @@ fn emits_simple_vs_full_rack_defaults_and_executes_helpers() {
     .unwrap();
     assert!(!rack_defaults_needs_full_middleware(&simple_ir.layers));
     assert!(!axum_layers_needs_bytes(&simple_ir.layers));
+    assert!(!axum_layers_needs_ring(&simple_ir.layers));
     let simple_code = emit_axum_layers_rs(&simple_ir.layers, false);
     assert!(simple_code.contains("apply_security_headers"));
     assert!(!simple_code.contains("r2r_rack_defaults"));
+
+    let no_sess_ir = compile(
+        "no_sess.rbst",
+        r##"middleware "ns" do use_layer :rack_defaults, etag: true end"##,
+    )
+    .unwrap();
+    assert!(!axum_layers_needs_ring(&no_sess_ir.layers));
 
     let full_ir = compile(
         "full.rbst",
@@ -162,6 +171,7 @@ end
     .unwrap();
     assert!(rack_defaults_needs_full_middleware(&full_ir.layers));
     assert!(axum_layers_needs_bytes(&full_ir.layers));
+    assert!(axum_layers_needs_ring(&full_ir.layers));
     let full_code = emit_axum_layers_rs(&full_ir.layers, full_ir.force_ssl);
     assert_clean_public_rust(&full_code, "full_rack_defaults");
     assert!(full_code.contains(".layer(axum::middleware::from_fn(r2r_rack_defaults))"));
@@ -185,7 +195,7 @@ end
         &TowerLayerSpec { kind: LayerKind::RackDefaults, line: 1, options: opts },
     );
     let h_start = standalone.find("const R2R_RACK_EXCEPT").unwrap();
-    let h_end = standalone.find("async fn r2r_rack_defaults").unwrap();
+    let h_end = standalone.find("fn r2r_random_token(").unwrap();
     let harness = format!(
         "#![forbid(unsafe_code)]\n{}\nfn main() {{\n\
 assert!(r2r_rack_exempt(\"/assets\"));\n\
@@ -200,11 +210,119 @@ assert!(r2r_rack_accept_format(\"text/vnd.turbo-stream.html, text/html\", false)
 assert!(!r2r_rack_accept_format(\"text/html, */*;q=0.8\", false));\n\
 assert!(r2r_rack_accept_format(\"text/html, */*;q=0.8\", true));\n\
 assert!(!r2r_rack_accept_format(\"   \", false));\n\
-let tok = r2r_random_token();\n\
-assert_eq!(tok.len(), 32);\n\
-assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));\n\
 }}\n",
         &standalone[h_start..h_end]
     );
     compile_and_run_rustc("rack_defaults_helpers", &harness);
+}
+
+#[test]
+fn method_override_fast_scan_skips_plain_forms_and_rewrites_variants() {
+    let src = r##"middleware "mo" do use_layer :method_override end"##;
+    let ir = compile("mo.rbst", src).unwrap();
+    let code = emit_axum_layers_rs(&ir.layers, false);
+    assert_clean_public_rust(&code, "method_override_opt");
+    assert!(code.contains("mo_contains_bytes(&bytes, b\"_method\")"));
+    assert!(code.contains("mo_contains_ascii_ci(&bytes, b\"%5fmethod\")"));
+    assert!(code.contains("let ct_owned = if is_mp { ct.map(str::to_string) } else { None };"));
+
+    let f_start = code.find("fn is_form_urlencoded(").expect("form helpers");
+    let f_end = code.find("/// Outer pre-routing Tower service").expect("MethodOverrideService");
+    let helpers = &code[f_start..f_end];
+    let service = &code[f_end..];
+
+    let oracle = format!(r##"#![forbid(unsafe_code)]
+mod bytes {{
+    #[derive(Clone)] pub struct Bytes(Vec<u8>);
+    impl std::ops::Deref for Bytes {{ type Target = [u8]; fn deref(&self) -> &[u8] {{ &self.0 }} }}
+    impl From<Vec<u8>> for Bytes {{ fn from(v: Vec<u8>) -> Self {{ Self(v) }} }}
+}}
+mod tower {{
+    pub trait Service<R> {{
+        type Response; type Error; type Future: std::future::Future<Output = Result<Self::Response, Self::Error>>;
+        fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>>;
+        fn call(&mut self, req: R) -> Self::Future;
+    }}
+}}
+mod axum {{
+    pub struct Router;
+    pub mod http {{
+        #[derive(Clone, PartialEq, Eq, Debug)] pub enum Method {{ GET, POST, PUT, PATCH, DELETE }}
+        impl PartialEq<Method> for &Method {{ fn eq(&self, other: &Method) -> bool {{ **self == *other }} }}
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub struct StatusCode(pub u16);
+        impl StatusCode {{ pub const PAYLOAD_TOO_LARGE: Self = Self(413); pub const OK: Self = Self(200); }}
+        pub mod header {{ pub const CONTENT_TYPE: &str = "content-type"; }}
+        pub struct HeaderVal(String);
+        impl HeaderVal {{ pub fn to_str(&self) -> Result<&str, ()> {{ Ok(&self.0) }} }}
+        pub struct Headers(pub Vec<(String, HeaderVal)>);
+        impl Headers {{ pub fn get(&self, k: &str) -> Option<&HeaderVal> {{ self.0.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v) }} }}
+        pub struct Parts {{ pub method: Method, pub headers: Headers }}
+        pub struct Request<B> {{ pub parts: Parts, pub body: B }}
+        impl<B> Request<B> {{
+            pub fn new(method: Method, headers: Vec<(&str, &str)>, body: B) -> Self {{
+                Self {{ parts: Parts {{ method, headers: Headers(headers.into_iter().map(|(k, v)| (k.to_string(), HeaderVal(v.to_string()))).collect()) }}, body }}
+            }}
+            pub fn method(&self) -> &Method {{ &self.parts.method }}
+            pub fn method_mut(&mut self) -> &mut Method {{ &mut self.parts.method }}
+            pub fn headers(&self) -> &Headers {{ &self.parts.headers }}
+            pub fn into_parts(self) -> (Parts, B) {{ (self.parts, self.body) }}
+            pub fn from_parts(parts: Parts, body: B) -> Self {{ Self {{ parts, body }} }}
+        }}
+    }}
+    pub mod body {{
+        pub struct Body(pub Vec<u8>);
+        impl From<&str> for Body {{ fn from(s: &str) -> Self {{ Self(s.as_bytes().to_vec()) }} }}
+        impl From<crate::bytes::Bytes> for Body {{ fn from(b: crate::bytes::Bytes) -> Self {{ Self(b.to_vec()) }} }}
+        pub async fn to_bytes(b: Body, max: usize) -> Result<crate::bytes::Bytes, ()> {{
+            if b.0.len() > max {{ Err(()) }} else {{ Ok(crate::bytes::Bytes::from(b.0)) }}
+        }}
+    }}
+    pub mod response {{
+        pub struct Response {{ pub status: super::http::StatusCode, pub method_seen: Option<super::http::Method> }}
+        impl Response {{
+            pub fn new(_b: super::body::Body) -> Self {{ Self {{ status: super::http::StatusCode::OK, method_seen: None }} }}
+            pub fn status_mut(&mut self) -> &mut super::http::StatusCode {{ &mut self.status }}
+        }}
+    }}
+}}
+#[derive(Clone)] struct Echo;
+impl tower::Service<axum::http::Request<axum::body::Body>> for Echo {{
+    type Response = axum::response::Response; type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+    fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {{ std::task::Poll::Ready(Ok(())) }}
+    fn call(&mut self, req: axum::http::Request<axum::body::Body>) -> Self::Future {{
+        std::future::ready(Ok(axum::response::Response {{ status: axum::http::StatusCode::OK, method_seen: Some(req.method().clone()) }}))
+    }}
+}}
+struct NoopWake;
+impl std::task::Wake for NoopWake {{ fn wake(self: std::sync::Arc<Self>) {{}} }}
+fn poll_ready_fut<F: std::future::Future>(fut: F) -> F::Output {{
+    let waker = std::task::Waker::from(std::sync::Arc::new(NoopWake));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut pinned = std::pin::pin!(fut);
+    match pinned.as_mut().poll(&mut cx) {{
+        std::task::Poll::Ready(v) => v,
+        std::task::Poll::Pending => panic!("unexpected pending"),
+    }}
+}}
+{helpers}
+{service}
+fn main() {{
+    assert!(!mo_contains_bytes(b"message%5Bbody%5D=bench+write", b"_method"));
+    assert!(!mo_contains_ascii_ci(b"message%5Bbody%5D=bench+write", b"%5fmethod"));
+    let mut svc = MethodOverrideService {{ inner: Echo }};
+    let w = std::task::Waker::from(std::sync::Arc::new(NoopWake));
+    assert!(matches!(tower::Service::poll_ready(&mut svc, &mut std::task::Context::from_waker(&w)), std::task::Poll::Ready(Ok(()))));
+    let plain = axum::http::Request::new(axum::http::Method::POST, vec![("content-type", "application/x-www-form-urlencoded")], axum::body::Body(b"message%5Bbody%5D=bench+write".to_vec()));
+    assert_eq!(poll_ready_fut(tower::Service::call(&mut svc, plain)).unwrap().method_seen, Some(axum::http::Method::POST));
+    let del = axum::http::Request::new(axum::http::Method::POST, vec![("content-type", "application/x-www-form-urlencoded")], axum::body::Body(b"x=1&_method=DELETE".to_vec()));
+    assert_eq!(poll_ready_fut(tower::Service::call(&mut svc, del)).unwrap().method_seen, Some(axum::http::Method::DELETE));
+    let enc_patch = axum::http::Request::new(axum::http::Method::POST, vec![("content-type", "application/x-www-form-urlencoded")], axum::body::Body(b"%5Fmethod=PATCH&x=1".to_vec()));
+    assert_eq!(poll_ready_fut(tower::Service::call(&mut svc, enc_patch)).unwrap().method_seen, Some(axum::http::Method::PATCH));
+    let mp_body = b"--b1\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nPUT\r\n--b1--\r\n".to_vec();
+    let mp = axum::http::Request::new(axum::http::Method::POST, vec![("content-type", "multipart/form-data; boundary=b1")], axum::body::Body(mp_body));
+    assert_eq!(poll_ready_fut(tower::Service::call(&mut svc, mp)).unwrap().method_seen, Some(axum::http::Method::PUT));
+}}
+"##, helpers = helpers, service = service);
+    compile_and_run_rustc("method_override_fast_scan", &oracle);
 }

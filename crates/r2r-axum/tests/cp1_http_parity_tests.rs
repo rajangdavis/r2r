@@ -2,7 +2,7 @@
 
 use r2r_axum::{compile, emit_files};
 use std::path::PathBuf;
-mod common;
+use crate::common;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -44,9 +44,9 @@ application "cp1_parity_app", version: "0.1.0" do
   end
 
   get "/crypto" do
-    ok_b64 = urlsafe_decode64("aGVsbG8gdHJheA")
+    ok_b64 = urlsafe_decode64("aGVsbG8gc29rdXJ5dQ")
     bad_b64 = urlsafe_decode64("!!!invalid!!!")
-    svg = qr_code_svg("https://trax.example/join/1")
+    svg = qr_code_svg("https://sokuryu.example/join/1")
     render json: {
       crc: crc32("hello"),
       ok_b64: ok_b64,
@@ -197,7 +197,7 @@ mod cp1_e2e {
         assert_eq!(res.status(), StatusCode::OK);
         let val: serde_json::Value = serde_json::from_str(&body_text(res).await).unwrap();
         assert_eq!(val["crc"], serde_json::json!(907060870));
-        assert_eq!(val["ok_b64"], serde_json::json!("hello trax"));
+        assert_eq!(val["ok_b64"], serde_json::json!("hello sokuryu"));
         assert_eq!(val["bad_b64"], serde_json::json!(""));
         let svg = val["svg"].as_str().unwrap();
         assert!(svg.starts_with("<?xml version=\"1.0\" standalone=\"yes\"?><svg "));
@@ -291,8 +291,8 @@ mod cp1_e2e {
             .uri("/inspect")
             .header("x-forwarded-for", "203.0.113.7, 10.0.0.1")
             .header("x-forwarded-proto", "https")
-            .header(header::HOST, "chat.trax.test")
-            .header(header::USER_AGENT, "TraxAgent/1.0")
+            .header(header::HOST, "chat.sokuryu.test")
+            .header(header::USER_AGENT, "SokuryuAgent/1.0")
             .header("turbo-frame", "main")
             .body(axum::body::Body::empty())
             .unwrap();
@@ -302,8 +302,8 @@ mod cp1_e2e {
         assert_eq!(v["cleaned"], "hello-world-test");
         assert_eq!(v["gsubbed"], "a/b/c");
         assert_eq!(v["ip"], "203.0.113.7");
-        assert_eq!(v["ua"], "TraxAgent/1.0");
-        assert_eq!(v["base"], "https://chat.trax.test");
+        assert_eq!(v["ua"], "SokuryuAgent/1.0");
+        assert_eq!(v["base"], "https://chat.sokuryu.test");
         assert_eq!(v["frame"], serde_json::json!(true));
 
         let wild_res = build_app().oneshot(Request::builder().uri("/files/a/b/c.txt").body(axum::body::Body::empty()).unwrap()).await.unwrap();

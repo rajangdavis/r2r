@@ -1,3 +1,4 @@
+use crate::emit_model_encrypts::{attach_filter_encrypts, param_encrypt_for_col};
 use crate::emit_model_sql::{
     append_order, append_where_dialect, build_join_clause, dedup_filter_args, make_synth,
     make_synth_dialects, ModelParamSpec, ModelQueryPlan, SqlDialect, SynthesizedSql,
@@ -7,6 +8,7 @@ use crate::model::{
     model_primary_key, model_table, AggregateFn, DestroyStep, InsertFromExpr, ModelQueryKind,
     ModelQuerySpec, ModelSpec,
 };
+use crate::schema::TableSpec;
 use r2r_core::types::ScalarType;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,10 +33,14 @@ pub(crate) fn synthesize_extended_query(
                      scalar_field: Option<RecordFieldSpec>,
                      aggregate_ty: Option<ScalarType>| ModelQueryPlan {
         spec: mq.clone(),
+        model_table: model.table.clone(),
+        model_encrypts: model.encrypts.clone(), model_digests: model.digests.clone(),
+        eager_encrypts: Vec::new(),
         pk_col: pk_col.to_string(),
         fields: fields.clone(),
         eager_assoc: None,
         includes_assoc: None,
+        preload_nodes: Vec::new(),
         group_row_struct: None,
         params_struct: (!params.is_empty()).then_some((params_name.to_string(), params)),
         primary_sql,
@@ -45,6 +51,7 @@ pub(crate) fn synthesize_extended_query(
         aggregate_ty,
     };
 
+    let table = model_table(model, ir.schema.as_ref());
     match &mq.kind {
         ModelQueryKind::UpsertAll { columns, conflict_cols, update_cols } => {
             let canon_vals: Vec<String> = columns.iter().map(|c| format!(":{c}")).collect();
@@ -67,7 +74,7 @@ pub(crate) fn synthesize_extended_query(
                 let sets: Vec<String> = update_cols.iter().map(|c| format!("{c} = VALUES({c})")).collect();
                 format!("INSERT INTO {} ({}) VALUES ({}) ON DUPLICATE KEY UPDATE {}", model.table, columns.join(", "), mysql_vals.join(", "), sets.join(", "))
             };
-            let pg_vals: Vec<String> = (1..=columns.len()).map(|i| format!("${i}")).collect();
+            let pg_vals: Vec<String> = columns.iter().enumerate().map(|(i, c)| format!("${}{}", i + 1, pg_col_cast(table, c))).collect();
             let pg_sql = if update_cols.is_empty() {
                 if conflict_cols.is_empty() {
                     format!("INSERT INTO {} ({}) VALUES ({}) ON CONFLICT DO NOTHING", model.table, columns.join(", "), pg_vals.join(", "))
@@ -88,6 +95,7 @@ pub(crate) fn synthesize_extended_query(
                 sqlite_order: columns.clone(),
                 mysql_sql,
                 mysql_order: columns.clone(),
+                mysql_shallow_sql: None,
                 pg_sql,
                 pg_order: columns.clone(),
                 return_type: "u64".to_string(),
@@ -103,7 +111,8 @@ pub(crate) fn synthesize_extended_query(
                 append_where_dialect(&mut inner, qual, filters, &alias_map, d);
                 format!("SELECT EXISTS({inner})")
             }, "bool".to_string(), Vec::new());
-            let args = dedup_filter_args(filters, false, false, None);
+            let mut args = dedup_filter_args(filters, false, false, None);
+            attach_filter_encrypts(model, filters, &mut args);
             Some(make_plan(primary_sql, args, Vec::new(), Vec::new(), None, None))
         }
         ModelQueryKind::First { filters, joins, order, bang } => {
@@ -122,7 +131,8 @@ pub(crate) fn synthesize_extended_query(
                 sql.push_str(" LIMIT 1");
                 sql
             }, ret_ty, exp);
-            let args = dedup_filter_args(filters, false, false, None);
+            let mut args = dedup_filter_args(filters, false, false, None);
+            attach_filter_encrypts(model, filters, &mut args);
             Some(make_plan(primary_sql, args, Vec::new(), Vec::new(), None, None))
         }
         ModelQueryKind::Pick { column, filters, joins, order } => {
@@ -138,7 +148,8 @@ pub(crate) fn synthesize_extended_query(
                 sql.push_str(" LIMIT 1");
                 sql
             }, ret_ty, vec![column.clone()]);
-            let args = dedup_filter_args(filters, false, false, None);
+            let mut args = dedup_filter_args(filters, false, false, None);
+            attach_filter_encrypts(model, filters, &mut args);
             Some(make_plan(primary_sql, args, Vec::new(), Vec::new(), Some(col_field), None))
         }
         ModelQueryKind::Pluck { column, distinct, filters, joins, order, has_limit } => {
@@ -155,7 +166,8 @@ pub(crate) fn synthesize_extended_query(
                 if *has_limit { sql.push_str(" LIMIT :limit"); }
                 sql
             }, ret_ty, vec![column.clone()]);
-            let args = dedup_filter_args(filters, *has_limit, false, None);
+            let mut args = dedup_filter_args(filters, *has_limit, false, None);
+            attach_filter_encrypts(model, filters, &mut args);
             Some(make_plan(primary_sql, args, Vec::new(), Vec::new(), Some(col_field), None))
         }
         ModelQueryKind::Aggregate { func, column, filters, joins } => {
@@ -185,7 +197,8 @@ pub(crate) fn synthesize_extended_query(
                 append_where_dialect(&mut sql, qual, filters, &alias_map, d);
                 sql
             }, ret_ty, Vec::new());
-            let args = dedup_filter_args(filters, false, false, None);
+            let mut args = dedup_filter_args(filters, false, false, None);
+            attach_filter_encrypts(model, filters, &mut args);
             Some(make_plan(primary_sql, args, Vec::new(), Vec::new(), Some(col_field), Some(agg_ty)))
         }
         ModelQueryKind::Insert { columns, returning_col, on_duplicate_skip } => {
@@ -195,9 +208,17 @@ pub(crate) fn synthesize_extended_query(
                 (Some(rf), false) => rf.rust_type(),
                 (None, _) => "u64".to_string(),
             };
-            let vals: Vec<String> = columns.iter().map(|c| format!(":{c}")).collect();
-            let cols_str = columns.join(", ");
+            let mut cols_vec: Vec<String> = columns.clone();
+            let mut vals: Vec<String> = columns.iter().map(|c| format!(":{c}")).collect();
+            let mut pg_vals: Vec<String> = columns.iter().map(|c| format!(":{c}{}", pg_col_cast(table, c))).collect();
+            if let Some((col, lit)) = crate::model_ext::sti_insert_literal(model, columns) {
+                cols_vec.push(col);
+                vals.push(lit.clone());
+                pg_vals.push(lit);
+            }
+            let cols_str = cols_vec.join(", ");
             let vals_str = vals.join(", ");
+            let pg_vals_str = pg_vals.join(", ");
             let ret_clause = returning_col.as_ref().map(|rc| format!(" RETURNING {rc}")).unwrap_or_default();
             let primary_sql = make_synth_dialects(&format!("SQL_{upper}"), &mq.fn_name, returning_col.is_none(), |d| {
                 match d {
@@ -209,16 +230,20 @@ pub(crate) fn synthesize_extended_query(
                         let kw = if *on_duplicate_skip { "INSERT IGNORE" } else { "INSERT" };
                         format!("{kw} INTO {} ({cols_str}) VALUES ({vals_str})", model.table)
                     }
-                    SqlDialect::Canon | SqlDialect::Postgres => {
+                    SqlDialect::Canon => {
                         let conflict = if *on_duplicate_skip { " ON CONFLICT DO NOTHING" } else { "" };
                         format!("INSERT INTO {} ({cols_str}) VALUES ({vals_str}){conflict}{ret_clause}", model.table)
+                    }
+                    SqlDialect::Postgres => {
+                        let conflict = if *on_duplicate_skip { " ON CONFLICT DO NOTHING" } else { "" };
+                        format!("INSERT INTO {} ({cols_str}) VALUES ({pg_vals_str}){conflict}{ret_clause}", model.table)
                     }
                 }
             }, ret_ty, Vec::new());
             let mut args = Vec::with_capacity(columns.len());
             for c in columns {
                 if let Some(f) = fields.iter().find(|f| f.name == *c) {
-                    args.push(ModelParamSpec { name: c.clone(), ty: f.ty, optional: f.optional });
+                    args.push(ModelParamSpec { name: c.clone(), ty: f.ty, optional: f.optional, encrypt: param_encrypt_for_col(model, c) });
                 }
             }
             Some(make_plan(primary_sql, args, Vec::new(), Vec::new(), ret_field, None))
@@ -260,11 +285,13 @@ pub(crate) fn synthesize_extended_query(
             for expr in select_exprs {
                 if let InsertFromExpr::Param { name, ty } = expr {
                     if seen.insert(name.clone()) {
-                        args.push(ModelParamSpec { name: name.clone(), ty: *ty, optional: false });
+                        args.push(ModelParamSpec { name: name.clone(), ty: *ty, optional: false, encrypt: None });
                     }
                 }
             }
-            for fa in dedup_filter_args(source_filters, false, false, None) {
+            let mut fargs = dedup_filter_args(source_filters, false, false, None);
+            attach_filter_encrypts(src, source_filters, &mut fargs);
+            for fa in fargs {
                 if seen.insert(fa.name.clone()) {
                     args.push(fa);
                 }
@@ -272,14 +299,19 @@ pub(crate) fn synthesize_extended_query(
             Some(make_plan(primary_sql, args, Vec::new(), Vec::new(), None, None))
         }
         ModelQueryKind::UpdateAll { set_columns, touch_updated_at, filters } => {
+            let add_touch = *touch_updated_at && !set_columns.iter().any(|c| c == "updated_at");
             let mut sets: Vec<String> = set_columns.iter().map(|c| format!("{c} = :set_{c}")).collect();
-            if *touch_updated_at && !set_columns.iter().any(|c| c == "updated_at") {
+            let mut pg_sets: Vec<String> = set_columns.iter().map(|c| format!("{c} = :set_{c}{}", pg_col_cast(table, c))).collect();
+            if add_touch {
                 sets.push("updated_at = CURRENT_TIMESTAMP".to_string());
+                pg_sets.push("updated_at = CURRENT_TIMESTAMP".to_string());
             }
             let set_clause = sets.join(", ");
+            let pg_set_clause = pg_sets.join(", ");
             let empty_alias = BTreeMap::new();
             let primary_sql = make_synth_dialects(&format!("SQL_{upper}"), &mq.fn_name, true, |d| {
-                let mut sql = format!("UPDATE {} SET {set_clause}", model.table);
+                let sc = if d == SqlDialect::Postgres { pg_set_clause.as_str() } else { set_clause.as_str() };
+                let mut sql = format!("UPDATE {} SET {sc}", model.table);
                 append_where_dialect(&mut sql, None, filters, &empty_alias, d);
                 sql
             }, "u64".to_string(), Vec::new());
@@ -289,15 +321,29 @@ pub(crate) fn synthesize_extended_query(
                 if let Some(f) = fields.iter().find(|f| f.name == *c) {
                     let pname = format!("set_{c}");
                     if seen.insert(pname.clone()) {
-                        args.push(ModelParamSpec { name: pname, ty: f.ty, optional: f.optional });
+                        args.push(ModelParamSpec { name: pname, ty: f.ty, optional: f.optional, encrypt: param_encrypt_for_col(model, c) });
                     }
                 }
             }
-            for fa in dedup_filter_args(filters, false, false, None) {
+            let mut fargs = dedup_filter_args(filters, false, false, None);
+            attach_filter_encrypts(model, filters, &mut fargs);
+            for fa in fargs {
                 if seen.insert(fa.name.clone()) {
                     args.push(fa);
                 }
             }
+            Some(make_plan(primary_sql, args, Vec::new(), Vec::new(), None, None))
+        }
+        ModelQueryKind::Becomes { filters, target_type } => {
+            let escaped = target_type.replace('\'', "''");
+            let empty_alias = BTreeMap::new();
+            let primary_sql = make_synth_dialects(&format!("SQL_{upper}"), &mq.fn_name, true, |d| {
+                let mut sql = format!("UPDATE {} SET type = '{escaped}'", model.table);
+                append_where_dialect(&mut sql, None, filters, &empty_alias, d);
+                sql
+            }, "u64".to_string(), Vec::new());
+            let mut args = dedup_filter_args(filters, false, false, None);
+            attach_filter_encrypts(model, filters, &mut args);
             Some(make_plan(primary_sql, args, Vec::new(), Vec::new(), None, None))
         }
         ModelQueryKind::DeleteAll { filters } => {
@@ -307,7 +353,8 @@ pub(crate) fn synthesize_extended_query(
                 append_where_dialect(&mut sql, None, filters, &empty_alias, d);
                 sql
             }, "u64".to_string(), Vec::new());
-            let args = dedup_filter_args(filters, false, false, None);
+            let mut args = dedup_filter_args(filters, false, false, None);
+            attach_filter_encrypts(model, filters, &mut args);
             Some(make_plan(primary_sql, args, Vec::new(), Vec::new(), None, None))
         }
         ModelQueryKind::Destroy => {
@@ -321,11 +368,18 @@ pub(crate) fn synthesize_extended_query(
             }
             let owner_sql = format!("DELETE FROM {} WHERE {pk_col} = :id", model.table);
             let primary_sql = make_synth(&format!("SQL_{upper}"), &mq.fn_name, true, owner_sql, "u64".to_string(), Vec::new());
-            let args = vec![ModelParamSpec { name: "id".to_string(), ty: pk_ty, optional: false }];
+            let args = vec![ModelParamSpec { name: "id".to_string(), ty: pk_ty, optional: false, encrypt: None }];
             Some(make_plan(primary_sql, args, extra_sqls, steps, None, None))
         }
         _ => None,
     }
+}
+
+fn pg_col_cast(table: Option<&TableSpec>, col_name: &str) -> &'static str {
+    table
+        .and_then(|t| t.columns.iter().find(|c| c.name == col_name))
+        .map(|c| c.col_type.pg_bind_cast(c.array_of))
+        .unwrap_or("")
 }
 
 fn poly_prefix(poly: &Option<(String, String)>) -> String {

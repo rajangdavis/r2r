@@ -65,37 +65,3 @@ pub fn rewrite_placeholders_to_pg_dollar(sql: &str) -> (String, Vec<String>) {
     }
     (out, order)
 }
-
-/// Skip a PostgreSQL dollar-quoted string literal (`$$...$$` or `$tag$...$tag$`)
-/// starting at `i`, returning the byte offset immediately after the closing tag
-/// (or `bytes.len()` if unterminated). Positional parameters like `$1` return `None`.
-pub(crate) fn skip_pg_dollar_quote(bytes: &[u8], i: usize) -> Option<usize> {
-    let len = bytes.len();
-    if i + 1 >= len || bytes[i] != b'$' {
-        return None;
-    }
-    let tag_end = if bytes[i + 1] == b'$' {
-        i + 1
-    } else if bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_' {
-        let mut j = i + 2;
-        while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-            j += 1;
-        }
-        if j < len && bytes[j] == b'$' {
-            j
-        } else {
-            return None;
-        }
-    } else {
-        return None;
-    };
-    let tag = &bytes[i..=tag_end];
-    let mut k = tag_end + 1;
-    while k + tag.len() <= len {
-        if &bytes[k..k + tag.len()] == tag {
-            return Some(k + tag.len());
-        }
-        k += 1;
-    }
-    Some(len)
-}

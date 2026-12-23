@@ -159,17 +159,17 @@ mod t7c_crypto_tests {
         assert!(guard.check_and_record("k", ts, 300).is_err());
         std::env::set_var("T7C_UNIT_WH_SECRET", "s3cret");
         let mut h1 = HeaderMap::new();
-        h1.insert("x-trax-timestamp", ts.to_string().parse().unwrap());
-        h1.insert("x-trax-signature", format!("sha256={sig}").parse().unwrap());
+        h1.insert("x-sokuryu-timestamp", ts.to_string().parse().unwrap());
+        h1.insert("x-sokuryu-signature", format!("sha256={sig}").parse().unwrap());
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let live_sig = compute_signature_hex("s3cret", now, body);
-        h1.insert("x-trax-timestamp", now.to_string().parse().unwrap());
-        h1.insert("x-trax-signature", format!("sha256={live_sig}").parse().unwrap());
-        assert!(verify_inbound_request("w", "T7C_UNIT_WH_SECRET", "x-trax-signature", "x-trax-timestamp", 300, &h1, body, &guard).is_ok());
+        h1.insert("x-sokuryu-timestamp", now.to_string().parse().unwrap());
+        h1.insert("x-sokuryu-signature", format!("sha256={live_sig}").parse().unwrap());
+        assert!(verify_inbound_request("w", "T7C_UNIT_WH_SECRET", "x-sokuryu-signature", "x-sokuryu-timestamp", 300, &h1, body, &guard).is_ok());
         let mut h2 = HeaderMap::new();
-        h2.insert("x-trax-timestamp", now.to_string().parse().unwrap());
-        h2.insert("x-trax-signature", live_sig.to_ascii_uppercase().parse().unwrap());
-        assert!(verify_inbound_request("w", "T7C_UNIT_WH_SECRET", "x-trax-signature", "x-trax-timestamp", 300, &h2, body, &guard).is_err());
+        h2.insert("x-sokuryu-timestamp", now.to_string().parse().unwrap());
+        h2.insert("x-sokuryu-signature", live_sig.to_ascii_uppercase().parse().unwrap());
+        assert!(verify_inbound_request("w", "T7C_UNIT_WH_SECRET", "x-sokuryu-signature", "x-sokuryu-timestamp", 300, &h2, body, &guard).is_err());
     }
 }
 "#;

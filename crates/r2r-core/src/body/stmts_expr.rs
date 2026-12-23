@@ -97,7 +97,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 if let Some(ty) = env.get(&name) {
                     if !ty.is_copy_value() && self.config.params.iter().any(|(p, _)| p == &name) {
                         self.read_vars.insert(name.clone());
-                        return Ok(LoweredExpr::new(format!("{}.clone()", crate::types::rust_local_ident(&name)), ty.clone(), true));
+                        return Ok(LoweredExpr::new(format!("{}.clone()", crate::types::rust_local_ident(&name)), ty.clone(), true).with_source_var(name));
                     }
                 }
             }
@@ -235,6 +235,9 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         if let Some(unless_node) = node.as_unless_node() {
             return self.lower_unless_stmt(&unless_node, env);
         }
+        if let Some(while_node) = node.as_while_node() {
+            return self.lower_while_stmt(&while_node, env);
+        }
         if let Some(until_node) = node.as_until_node() {
             return self.lower_until_stmt(&until_node, env);
         }
@@ -248,6 +251,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 if let Some(reason) = self.config.extension.refused_builtin(&name) {
                     return Err(self.bad(&call.location(), reason));
                 }
+                self.check_bare_log_secret_leak(&call, &name, env)?;
                 if call.block().is_none() {
                     if let Some(ext_stmt) = self.try_ext_stmt(&call, &name, env)? {
                         return Ok(ext_stmt);
@@ -257,7 +261,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         }
 
         let expr = self.lower_expr(node, env, None)?;
-        if expr.ty == Type::Unit && (expr.code.starts_with("for ") || expr.code.starts_with("if let ")) {
+        if expr.ty == Type::Unit && (expr.code.starts_with("for ") || expr.code.starts_with("if let ") || (expr.code.starts_with('{') && expr.code.ends_with('}'))) {
             Ok(expr.code)
         } else {
             Ok(format!("{};", expr.code))
@@ -273,14 +277,17 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         let raw = String::from_utf8_lossy(assign.name().as_slice()).into_owned();
         let ident = crate::types::rust_local_ident(&raw);
         let is_local = env.contains_key(&raw);
-        let pollution = !is_local && self.declared_locals.contains(&raw);
         let existing = env.get(&raw).cloned();
         let want = existing.clone().or_else(|| expected.cloned());
-        let mut val = self.lower_expr(&assign.value(), env, want.as_ref())?;
+        let rhs_node = assign.value();
+        let mut val = self.lower_expr(&rhs_node, env, want.as_ref())?;
         val.ty = default_int_lit(val.ty);
+        let rhs_ty = val.ty.clone();
+        let rhs_src = val.source_var.clone();
         if let Some(ref ty) = existing {
-            val = self.coerce_expr(&assign.value().location(), val, ty)?;
+            val = self.coerce_expr(&rhs_node.location(), val, ty)?;
         }
+        self.track_write_nil_origin(&raw, &assign.location(), &rhs_node, &rhs_ty, rhs_src.as_deref());
         let code = self.own_value(&val);
         let ty = val.ty.clone();
         self.declared_locals.insert(raw.clone());
@@ -288,14 +295,12 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         env.insert(raw.clone(), ty.clone());
         let stmt = if is_local {
             format!("{ident} = {code};")
-        } else if pollution {
-            format!("let {ident} = {code};")
         } else if self.mut_locals.contains(&raw) {
             format!("let mut {ident} = {code};")
         } else {
             format!("let {ident} = {code};")
         };
-        Ok((stmt, LoweredExpr::new(ident, ty, true)))
+        Ok((stmt, LoweredExpr::new(ident, ty, true).with_source_var(raw)))
     }
 
 
@@ -419,6 +424,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 str_lit: inner.str_lit,
                 int_lit: inner.int_lit,
                 is_never: inner.is_never,
+                source_var: inner.source_var,
             });
         }
         if let Some(and_node) = node.as_and_node() {
@@ -458,6 +464,41 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         Err(self.bad(&node.location(), "unsupported expression in body"))
     }
 
+    fn track_write_nil_origin(
+        &mut self,
+        name: &str,
+        write_loc: &ruby_prism::Location<'_>,
+        rhs_node: &ruby_prism::Node<'a>,
+        rhs_ty: &Type,
+        rhs_source_var: Option<&str>,
+    ) {
+        if *rhs_ty == Type::Nil {
+            self.record_nil_origin(name, write_loc, format!("`{name}` assigned `nil` here"));
+        } else if matches!(rhs_ty, Type::Opt(_)) {
+            if let Some(origin) = rhs_source_var.and_then(|v| self.nil_origins.get(v).cloned()) {
+                self.nil_origins.insert(name.to_string(), origin);
+                return;
+            }
+            let unwrapped = crate::body::narrow::unwrap_parens(rhs_node);
+            let node = unwrapped.as_ref().unwrap_or(rhs_node);
+            let reason = if node.as_if_node().is_some()
+                || node.as_unless_node().is_some()
+                || node.as_case_node().is_some()
+                || node.as_case_match_node().is_some()
+            {
+                "branch can evaluate to `nil` here".to_string()
+            } else if let Some(call) = node.as_call_node() {
+                let call_name = String::from_utf8_lossy(call.name().as_slice());
+                format!("nullable result from `{call_name}` assigned to `{name}` here")
+            } else {
+                format!("nullable value assigned to `{name}` here")
+            };
+            self.record_nil_origin(name, write_loc, reason);
+        } else {
+            self.clear_nil_origin(name);
+        }
+    }
+
     pub(crate) fn lower_var_read(
         &mut self,
         loc: &ruby_prism::Location<'_>,
@@ -466,7 +507,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
     ) -> Result<LoweredExpr, CompileError> {
         if let Some(ty) = env.get(name) {
             self.read_vars.insert(name.to_string());
-            Ok(LoweredExpr::new(crate::types::rust_local_ident(name), ty.clone(), true))
+            Ok(LoweredExpr::new(crate::types::rust_local_ident(name), ty.clone(), true).with_source_var(name))
         } else if let Some(expr) = self.try_lower_bare_self_field(name) {
             Ok(expr)
         } else {
@@ -558,6 +599,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                     ));
                 }
                 let val = self.lower_expr(&body[0], env, None)?;
+                self.check_secret_interp(&part.location(), &val.ty)?;
                 match &val.ty {
                     Type::Scalar(_) | Type::IntLit | Type::Enum { .. } | Type::Newtype { .. } => {
                         fmt.push_str("{}");

@@ -70,6 +70,19 @@ impl fmt::Display for ScalarType {
     }
 }
 
+/// Kind of zeroizing secret value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SecretKind { String, Bytes }
+
+impl SecretKind {
+    pub fn as_dsl(self) -> &'static str {
+        match self { SecretKind::String => "secret_string", SecretKind::Bytes => "secret_bytes" }
+    }
+    pub fn rust_type(self) -> &'static str {
+        match self { SecretKind::String => "R2rSecretString", SecretKind::Bytes => "R2rSecretBytes" }
+    }
+}
+
 /// Full type algebra used by r2r domains and the shared body lowerer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Type {
@@ -90,6 +103,7 @@ pub enum Type {
         inner: ScalarType,
     },
     Opaque(String),
+    Secret(SecretKind),
     Nil,
     Unit,
     /// Untyped integer literal before coercion to `i32`/`i64`/`f64` (mirrors Ruby `:int`).
@@ -116,6 +130,9 @@ impl Type {
     pub fn string() -> Self {
         Type::Scalar(ScalarType::String)
     }
+    pub fn secret_string() -> Self { Type::Secret(SecretKind::String) }
+    pub fn secret_bytes() -> Self { Type::Secret(SecretKind::Bytes) }
+    pub fn is_secret(&self) -> bool { matches!(self, Type::Secret(_)) }
 
     pub fn list(elem: Type) -> Self {
         Type::List(Box::new(elem))
@@ -256,6 +273,7 @@ impl Type {
             Type::Map(val) => format!("std::collections::BTreeMap<String, {}>", val.rust_type()),
             Type::Result(ok, err) => format!("Result<{}, {}>", ok.rust_type(), err.rust_type()),
             Type::Struct(name) | Type::Opaque(name) | Type::TaggedEnum(name) | Type::Newtype { name, .. } => name.clone(),
+            Type::Secret(k) => k.rust_type().to_string(),
             Type::Enum { scalar, .. } => scalar.as_rust().to_string(),
             Type::Nil | Type::Unit => "()".to_string(),
             Type::IntLit => "i64".to_string(),
@@ -274,12 +292,14 @@ impl Type {
                 Type::Result(ok, err) => format!("Option<&Result<{}, {}>>", ok.rust_type(), err.rust_type()),
                 Type::Struct(name) | Type::Opaque(name) | Type::TaggedEnum(name) => format!("Option<&{name}>"),
                 Type::Newtype { name, inner: ScalarType::String } => format!("Option<&{name}>"),
+                Type::Secret(k) => format!("Option<&{}>", k.rust_type()),
                 other => format!("Option<{}>", other.rust_type()),
             },
             Type::Map(val) => format!("&std::collections::BTreeMap<String, {}>", val.rust_type()),
             Type::Result(ok, err) => format!("&Result<{}, {}>", ok.rust_type(), err.rust_type()),
             Type::Struct(name) | Type::Opaque(name) | Type::TaggedEnum(name) => format!("&{name}"),
             Type::Newtype { name, inner } => if *inner == ScalarType::String { format!("&{name}") } else { name.clone() },
+            Type::Secret(k) => format!("&{}", k.rust_type()),
             Type::Enum { scalar, .. } => scalar.rust_param_type().to_string(),
             Type::Nil | Type::Unit => "()".to_string(),
             Type::IntLit => "i64".to_string(),
@@ -307,6 +327,10 @@ impl HelperType {
             "string_list" => Some(Type::list(Type::string())),
             "i64_list" => Some(Type::list(Type::i64())),
             "f64_list" => Some(Type::list(Type::f64())),
+            "json" => Some(Type::Opaque("R2rJson".to_string())),
+            "json_list" => Some(Type::list(Type::Opaque("R2rJson".to_string()))),
+            "secret_string" | "SecretString" => Some(Type::secret_string()),
+            "secret_bytes" | "SecretBytes" => Some(Type::secret_bytes()),
             _ => None,
         }
     }
@@ -503,6 +527,9 @@ mod tests {
         assert_eq!(HelperType::from_dsl("f64_list"), Some(Type::list(Type::f64())));
         assert_eq!(HelperType::from_dsl("string?"), Some(Type::opt(Type::string())));
         assert_eq!(HelperType::from_dsl("i64_list?"), Some(Type::opt(Type::list(Type::i64()))));
+        assert_eq!(HelperType::from_dsl("json"), Some(Type::Opaque("R2rJson".to_string())));
+        assert_eq!(HelperType::from_dsl("json_list"), Some(Type::list(Type::Opaque("R2rJson".to_string()))));
+        assert_eq!(HelperType::from_dsl("json?"), Some(Type::opt(Type::Opaque("R2rJson".to_string()))));
         assert_eq!(HelperType::from_dsl("string??"), None);
         assert_eq!(HelperType::from_dsl("map<i64>"), None);
     }
@@ -547,45 +574,17 @@ mod tests {
 
     #[test]
     fn validators_and_case_converters() {
-        assert!(is_snake("foo_bar2"));
-        assert!(is_snake("a"));
-        assert!(!is_snake("Foo"));
-        assert!(!is_snake("2foo"));
-        assert!(!is_snake("_foo"));
-        assert!(!is_snake("foo-bar"));
-
-        assert!(is_camel("Address"));
-        assert!(is_camel("HTTP2Server"));
-        assert!(!is_camel("address"));
-        assert!(!is_camel("Foo_Bar"));
-
-        assert!(is_semver("0.1.0"));
-        assert!(is_semver("1.2.3-rc.1"));
-        assert!(is_semver("2.0.0+build.42"));
-        assert!(!is_semver("1.2"));
-        assert!(!is_semver("1.2.3-"));
-        assert!(!is_semver("v1.2.3"));
-
-        assert!(is_rust_kw("match"));
-        assert!(is_rust_kw("Self"));
-        assert!(is_rust_kw("yield"));
-        assert!(!is_rust_kw("matches"));
-
-        assert_eq!(snake_to_camel("foo_bar"), "FooBar");
-        assert_eq!(snake_to_camel("my_cli_2"), "MyCli2");
-        assert_eq!(camel_to_snake("FooBar"), "foo_bar");
-        assert_eq!(camel_to_snake("HTTPServer"), "http_server");
-        assert_eq!(camel_to_snake("Address"), "address");
-        assert_eq!(helper_rust_ident("skip_dir?"), "skip_dir_q");
-        assert_eq!(helper_rust_ident("plain"), "plain");
-        assert!(is_helper_name("skip_dir?"));
-        assert!(is_helper_name("plain"));
-        assert!(!is_helper_name("two??"));
-        assert!(!is_helper_name("Bad?"));
-        assert_eq!(rust_local_ident("type"), "r#type");
-        assert_eq!(rust_local_ident("match"), "r#match");
-        assert_eq!(rust_local_ident("self"), "_rb_self");
-        assert_eq!(rust_local_ident("plain"), "plain");
-
+        assert!(is_snake("foo_bar2") && is_snake("a"));
+        assert!(!is_snake("Foo") && !is_snake("2foo") && !is_snake("_foo") && !is_snake("foo-bar"));
+        assert!(is_camel("Address") && is_camel("HTTP2Server"));
+        assert!(!is_camel("address") && !is_camel("Foo_Bar"));
+        assert!(is_semver("0.1.0") && is_semver("1.2.3-rc.1") && is_semver("2.0.0+build.42"));
+        assert!(!is_semver("1.2") && !is_semver("1.2.3-") && !is_semver("v1.2.3"));
+        assert!(is_rust_kw("match") && is_rust_kw("Self") && is_rust_kw("yield") && !is_rust_kw("matches"));
+        assert_eq!((snake_to_camel("foo_bar"), snake_to_camel("my_cli_2")), ("FooBar".into(), "MyCli2".into()));
+        assert_eq!((camel_to_snake("FooBar"), camel_to_snake("HTTPServer"), camel_to_snake("Address")), ("foo_bar".into(), "http_server".into(), "address".into()));
+        assert_eq!((helper_rust_ident("skip_dir?"), helper_rust_ident("plain")), ("skip_dir_q".into(), "plain".into()));
+        assert!(is_helper_name("skip_dir?") && is_helper_name("plain") && !is_helper_name("two??") && !is_helper_name("Bad?"));
+        assert_eq!((rust_local_ident("type"), rust_local_ident("match"), rust_local_ident("self"), rust_local_ident("plain")), ("r#type".into(), "r#match".into(), "_rb_self".into(), "plain".into()));
     }
 }

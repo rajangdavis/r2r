@@ -1,25 +1,22 @@
 use crate::ir::{
-    DatabaseSpec, ExecuteSpec, QueryArgSpec, QueryReturn, QuerySpec, RecordFieldSpec, RecordSpec,
-    SqlAdapter, SqlIr,
+    DatabaseSpec, QueryArgSpec, SqlAdapter, SqlIr,
 };
 use crate::model_reader::{
     parse_model_call, parse_serializer_call, validate_models_and_serializers,
 };
 use crate::schema::{hydrate_sql_ir, parse_table_call, parse_virtual_table_call, validate_schema, SchemaSpec};
 use r2r_core::diagnostic::{CompileError, Diagnostic, LineIndex, Span};
-use r2r_core::effects::normalize_effects;
 use r2r_core::prism_util::{self, DslCall, ParsedFile};
-use r2r_core::reflect::Effect;
 use r2r_core::type_def_reader::{
-    parse_effects_value, parse_newtype_call, parse_resource_budget_call, parse_tagged_enum_call,
+    parse_newtype_call, parse_resource_budget_call, parse_tagged_enum_call,
 };
-use r2r_core::types::{ScalarType, RUST_KW};
 use std::collections::BTreeSet;
 use std::path::Path;
 
 const KNOWN_SQL_DECLS: &[&str] = &[
-    "set", "database", "migrations", "schema", "table", "create_virtual_table", "virtual_table",
+    "set", "database", "migrations", "schema", "table", "create_table", "create_virtual_table", "virtual_table",
     "record", "model", "serializer", "query", "execute", "enum", "newtype", "budget", "resource_budget",
+    "concern", "expr"
 ];
 
 fn diag_loc(path: &str, src: &str, idx: &LineIndex, loc: &ruby_prism::Location<'_>, code: &str, msg: impl Into<String>) -> CompileError {
@@ -31,145 +28,11 @@ fn diag_line(path: &str, line: usize, code: &str, msg: impl Into<String>) -> Dia
     Diagnostic::at(path, Span { line: l, col: 1, end_line: l, end_col: 1 }, code, msg)
 }
 
-fn is_camel_ident(s: &str) -> bool {
-    let mut cs = s.chars();
-    cs.next().is_some_and(|c| c.is_ascii_uppercase()) && cs.all(|c| c.is_ascii_alphanumeric())
-}
 
-fn is_snake_ident(s: &str) -> bool {
-    let mut cs = s.chars();
-    cs.next().is_some_and(|c| c.is_ascii_lowercase())
-        && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
+pub(crate) use r2r_record::util::skip_sql_trivia;
+pub use r2r_record::util::{extract_sql_placeholders, infer_query_effects, rewrite_placeholders_to_qmark};
+pub use r2r_record::query_reader::{parse_execute_call, parse_query_call, parse_record_call};
 
-fn skip_sql_quoted(bytes: &[u8], mut i: usize, quote: u8) -> usize {
-    i += 1;
-    while i < bytes.len() {
-        if bytes[i] == quote {
-            if i + 1 < bytes.len() && bytes[i + 1] == quote {
-                i += 2;
-            } else {
-                return i + 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    i
-}
-
-pub(crate) fn skip_sql_trivia(bytes: &[u8], i: usize) -> Option<usize> {
-    let len = bytes.len();
-    let b = bytes[i];
-    if b == b'$' {
-        if let Some(next) = crate::pg_placeholders::skip_pg_dollar_quote(bytes, i) {
-            return Some(next);
-        }
-    }
-    if b == b'\'' || b == b'"' {
-        return Some(skip_sql_quoted(bytes, i, b));
-    }
-    if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-        let mut j = i + 2;
-        while j < len && bytes[j] != b'\n' {
-            j += 1;
-        }
-        return Some(j);
-    }
-    if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-        let mut j = i + 2;
-        while j + 1 < len && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
-            j += 1;
-        }
-        return Some((j + 2).min(len));
-    }
-    None
-}
-
-/// Rewrite every `:ident` placeholder outside quotes/comments/`::` to `?`
-/// and return the ordered list of bound argument names (preserving repeats).
-pub fn rewrite_placeholders_to_qmark(sql: &str) -> (String, Vec<String>) {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut out = String::with_capacity(len);
-    let mut args = Vec::new();
-
-    while i < len {
-        if let Some(next) = skip_sql_trivia(bytes, i) {
-            out.push_str(&sql[i..next]);
-            i = next;
-            continue;
-        }
-        if bytes[i] == b':' {
-            if i + 1 < len && bytes[i + 1] == b':' {
-                out.push_str("::");
-                i += 2;
-                continue;
-            }
-            let prev_ident = i > 0
-                && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b':');
-            if !prev_ident && i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
-                let start = i + 1;
-                let mut end = start + 1;
-                while end < len && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
-                    end += 1;
-                }
-                args.push(sql[start..end].to_string());
-                out.push('?');
-                i = end;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    (out, args)
-}
-
-/// Extract unique `:ident` SQL placeholders in order of first appearance.
-///
-/// Skips single-quoted literals, double-quoted identifiers, `--`/`/* */` comments, and `::` casts.
-pub fn extract_sql_placeholders(sql: &str) -> Vec<String> {
-    let (_, all) = rewrite_placeholders_to_qmark(sql);
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for name in all {
-        if seen.insert(name.clone()) {
-            out.push(name);
-        }
-    }
-    out
-}
-
-/// Infer `[Effect::DbWrite]` vs `[Effect::DbRead]` from SQL keywords outside literals/comments.
-pub fn infer_query_effects(sql: &str) -> Vec<Effect> {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        if let Some(next) = skip_sql_trivia(bytes, i) {
-            i = next;
-            continue;
-        }
-        if bytes[i].is_ascii_alphabetic() {
-            let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = sql[start..i].to_ascii_uppercase();
-            if matches!(word.as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "CREATE" | "DROP" | "ALTER") {
-                return vec![Effect::DbWrite];
-            }
-            continue;
-        }
-        i += 1;
-    }
-    vec![Effect::DbRead]
-}
-
-/// Parse a `database :sqlite, ...` or `database :mysql, ...` call.
 pub fn parse_database_call(
     path: &str,
     source: &str,
@@ -184,9 +47,13 @@ pub fn parse_database_call(
             format!("unsupported database adapter `{adapter_name}` (expected `:sqlite`, `:mysql`, or `:postgres`)"))
     })?;
     for (k, kloc, _) in &call.kw {
-        if !matches!(k.as_str(), "path" | "url" | "env" | "pool" | "existing_db") {
+        if !matches!(
+            k.as_str(),
+            "path" | "url" | "env" | "pool" | "existing_db"
+                | "reading_path" | "reading_url" | "reading_env" | "reading_pool"
+        ) {
             return Err(diag_loc(path, source, index, kloc, "E-SYNTAX",
-                format!("unknown keyword `{k}` on `database` (expected `path`, `url`, `env`, `pool`, or `existing_db`)")));
+                format!("unknown keyword `{k}` on `database` (expected `path`, `url`, `env`, `pool`, `existing_db`, `reading_path`, `reading_url`, `reading_env`, or `reading_pool`)")));
         }
     }
     let db_path = match call.kw_get("path") {
@@ -227,6 +94,37 @@ pub fn parse_database_call(
                 "`database existing_db:` must be `true` or `false`")
         })?,
     };
+    let reading_path = match call.kw_get("reading_path") {
+        None => None,
+        Some(n) => Some(prism_util::as_string(n).ok_or_else(|| {
+            diag_loc(path, source, index, &n.location(), "E-SYNTAX", "`database reading_path:` must be a string")
+        })?),
+    };
+    let reading_url = match call.kw_get("reading_url") {
+        None => None,
+        Some(n) => Some(prism_util::as_string(n).ok_or_else(|| {
+            diag_loc(path, source, index, &n.location(), "E-SYNTAX", "`database reading_url:` must be a string")
+        })?),
+    };
+    let reading_env = match call.kw_get("reading_env") {
+        None => None,
+        Some(n) => Some(prism_util::as_string(n).ok_or_else(|| {
+            diag_loc(path, source, index, &n.location(), "E-SYNTAX", "`database reading_env:` must be a string")
+        })?),
+    };
+    let reading_pool = match call.kw_get("reading_pool") {
+        None => None,
+        Some(n) => {
+            let v = prism_util::as_i64(n).ok_or_else(|| {
+                diag_loc(path, source, index, &n.location(), "E-SQL-ADAPTER", "`database reading_pool:` must be an integer in 1..=256")
+            })?;
+            if !(1..=256).contains(&v) {
+                return Err(diag_loc(path, source, index, &n.location(), "E-SQL-ADAPTER",
+                    format!("`database reading_pool:` {v} out of range (expected 1..=256)")));
+            }
+            Some(v as u32)
+        }
+    };
     if matches!(adapter, SqlAdapter::Mysql | SqlAdapter::Postgres) && db_path.is_some() {
         return Err(diag_loc(path, source, index, &call.loc, "E-SQL-ADAPTER",
             format!("`database :{}` does not accept `path:`; use `env: \"DATABASE_URL\"` or `url:`", adapter.as_str())));
@@ -235,185 +133,32 @@ pub fn parse_database_call(
         return Err(diag_loc(path, source, index, &call.loc, "E-SQL-ADAPTER",
             "`database :sqlite` does not accept `url:`; use `path:` and/or `env:`"));
     }
+    if matches!(adapter, SqlAdapter::Mysql | SqlAdapter::Postgres) && reading_path.is_some() {
+        return Err(diag_loc(path, source, index, &call.loc, "E-SQL-ADAPTER",
+            format!("`database :{}` does not accept `reading_path:`; use `reading_env:` or `reading_url:`", adapter.as_str())));
+    }
+    if adapter == SqlAdapter::Sqlite && reading_url.is_some() {
+        return Err(diag_loc(path, source, index, &call.loc, "E-SQL-ADAPTER",
+            "`database :sqlite` does not accept `reading_url:`; use `reading_path:` and/or `reading_env:`"));
+    }
     let line = prism_util::node_token_span(index, source, &call.loc).line;
-    Ok(DatabaseSpec { adapter, path: db_path, url, env, pool, existing_db, line })
+    Ok(DatabaseSpec {
+        adapter,
+        path: db_path,
+        url,
+        env,
+        pool,
+        existing_db,
+        reading_path,
+        reading_url,
+        reading_env,
+        reading_pool,
+        line,
+    })
 }
 
 /// Parse a `record :Note do field :id, :i64; ... end` call.
-pub fn parse_record_call(
-    path: &str,
-    source: &str,
-    call: &DslCall<'_>,
-    index: &LineIndex,
-) -> Result<RecordSpec, CompileError> {
-    let name = call.pos.first().and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
-        diag_loc(path, source, index, &call.loc, "E-SYNTAX", "`record` requires a CamelCase name")
-    })?;
-    if !is_camel_ident(&name) || RUST_KW.contains(&name.as_str()) {
-        return Err(diag_loc(path, source, index, &call.loc, "E-SQL-RECORD",
-            format!("invalid record name `{name}`: expected CamelCase non-keyword identifier")));
-    }
-    let Some(ref blk) = call.block else {
-        return Err(diag_loc(path, source, index, &call.loc, "E-SYNTAX",
-            format!("`record :{name}` requires a `do ... end` block")));
-    };
-    let children = prism_util::block_children(blk, index, path, source)?;
-    let mut fields = Vec::with_capacity(children.len());
-    let mut seen_fields = BTreeSet::new();
-    for child in &children {
-        if child.name != "field" {
-            return Err(diag_loc(path, source, index, &child.loc, "E-SYNTAX",
-                format!("unexpected `{}` inside `record :{name}` (expected `field`)", child.name)));
-        }
-        let fname = child.pos.first().and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
-            diag_loc(path, source, index, &child.loc, "E-SYNTAX", "`field` requires a field name")
-        })?;
-        if !is_snake_ident(&fname) || RUST_KW.contains(&fname.as_str()) {
-            return Err(diag_loc(path, source, index, &child.loc, "E-SQL-FIELD",
-                format!("invalid field name `{fname}` in record `{name}`")));
-        }
-        if !seen_fields.insert(fname.clone()) {
-            return Err(diag_loc(path, source, index, &child.loc, "E-SQL-FIELD",
-                format!("duplicate field `{fname}` in record `{name}`")));
-        }
-        let ty_name = child.pos.get(1).and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
-            diag_loc(path, source, index, &child.loc, "E-SYNTAX", "`field` requires a scalar type symbol")
-        })?;
-        let ty = ScalarType::from_dsl(&ty_name).ok_or_else(|| {
-            diag_loc(path, source, index, &child.loc, "E-SQL-TYPE",
-                format!("unsupported record field type `{ty_name}` (expected :string, :i64, :i32, :f64, or :bool)"))
-        })?;
-        let optional = match child.kw_get("optional") {
-            None => false,
-            Some(v) => prism_util::as_bool(v).ok_or_else(|| {
-                diag_loc(path, source, index, &v.location(), "E-SYNTAX", "`optional:` must be true or false")
-            })?,
-        };
-        let fline = prism_util::node_token_span(index, source, &child.loc).line;
-        fields.push(RecordFieldSpec { name: fname, ty, optional, line: fline });
-    }
-    let line = prism_util::node_token_span(index, source, &call.loc).line;
-    Ok(RecordSpec { name, fields, line })
-}
 
-fn parse_args_hash(path: &str, source: &str, node: &ruby_prism::Node<'_>, index: &LineIndex) -> Result<Vec<QueryArgSpec>, CompileError> {
-    let Some(hash) = node.as_hash_node() else {
-        return Err(diag_loc(path, source, index, &node.location(), "E-SYNTAX", "`args:` must be a hash literal like `{ id: :i64 }`"));
-    };
-    let mut args = Vec::new();
-    let mut seen = BTreeSet::new();
-    for elem in hash.elements().iter() {
-        let Some(assoc) = elem.as_assoc_node() else {
-            return Err(diag_loc(path, source, index, &elem.location(), "E-SYNTAX", "splat not allowed in `args:`"));
-        };
-        let kname = prism_util::as_symbol_or_string(&assoc.key()).ok_or_else(|| {
-            diag_loc(path, source, index, &assoc.key().location(), "E-SYNTAX", "`args:` key must be a symbol")
-        })?;
-        if !is_snake_ident(&kname) || RUST_KW.contains(&kname.as_str()) {
-            return Err(diag_loc(path, source, index, &assoc.key().location(), "E-SQL-ARG", format!("invalid SQL arg name `{kname}`")));
-        }
-        if !seen.insert(kname.clone()) {
-            return Err(diag_loc(path, source, index, &assoc.key().location(), "E-SQL-ARG", format!("duplicate SQL arg `{kname}`")));
-        }
-        let ty_name = prism_util::as_symbol_or_string(&assoc.value()).ok_or_else(|| {
-            diag_loc(path, source, index, &assoc.value().location(), "E-SYNTAX", "`args:` type must be a scalar symbol")
-        })?;
-        let ty = ScalarType::from_dsl(&ty_name).ok_or_else(|| {
-            diag_loc(path, source, index, &assoc.value().location(), "E-SQL-TYPE", format!("unsupported SQL arg type `{ty_name}`"))
-        })?;
-        args.push(QueryArgSpec { name: kname, ty });
-    }
-    Ok(args)
-}
-
-fn parse_query_return(path: &str, source: &str, node: &ruby_prism::Node<'_>, index: &LineIndex) -> Result<QueryReturn, CompileError> {
-    if let Some(call) = node.as_call_node() {
-        if String::from_utf8_lossy(call.name().as_slice()) == "list" && call.receiver().is_none() {
-            let inner = call.arguments().and_then(|a| a.arguments().iter().next())
-                .and_then(|n| prism_util::as_symbol_or_string(&n))
-                .ok_or_else(|| diag_loc(path, source, index, &node.location(), "E-SQL-RETURN", "`list(...)` requires a record symbol like `list(:Note)`"))?;
-            if !is_camel_ident(&inner) {
-                return Err(diag_loc(path, source, index, &node.location(), "E-SQL-RETURN", format!("`list(:{inner})` expects a CamelCase record name")));
-            }
-            return Ok(QueryReturn::ListRecord(inner));
-        }
-    }
-    if let Some(sym) = prism_util::as_symbol_or_string(node) {
-        if let Some(scalar) = ScalarType::from_dsl(&sym) {
-            return Ok(QueryReturn::Scalar(scalar));
-        }
-        if let Some(base) = sym.strip_suffix('?') {
-            if is_camel_ident(base) {
-                return Ok(QueryReturn::OptionalRecord(base.to_string()));
-            }
-        } else if is_camel_ident(&sym) {
-            return Ok(QueryReturn::Record(sym));
-        }
-    }
-    Err(diag_loc(path, source, index, &node.location(), "E-SQL-RETURN",
-        "invalid `returns:` type (expected :i64, :i32, :string, :bool, :f64, :Record, :Record?, or list(:Record))"))
-}
-
-/// Parse a `query :name, args: {...}, returns: ..., sql: ...` call.
-pub fn parse_query_call(path: &str, source: &str, call: &DslCall<'_>, index: &LineIndex) -> Result<QuerySpec, CompileError> {
-    let name = call.pos.first().and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
-        diag_loc(path, source, index, &call.loc, "E-SYNTAX", "`query` requires a snake_case name")
-    })?;
-    if !is_snake_ident(&name) || RUST_KW.contains(&name.as_str()) {
-        return Err(diag_loc(path, source, index, &call.loc, "E-SQL-NAME", format!("invalid query name `{name}`")));
-    }
-    let args = match call.kw_get("args") {
-        None => Vec::new(),
-        Some(n) => parse_args_hash(path, source, n, index)?,
-    };
-    let returns_node = call.kw_get("returns").ok_or_else(|| {
-        diag_loc(path, source, index, &call.loc, "E-SQL-RETURN", format!("query `{name}` requires `returns:`"))
-    })?;
-    let returns = parse_query_return(path, source, returns_node, index)?;
-    let sql_node = call.kw_get("sql").ok_or_else(|| {
-        diag_loc(path, source, index, &call.loc, "E-SYNTAX", format!("query `{name}` requires `sql:`"))
-    })?;
-    let sql = prism_util::as_string(sql_node).ok_or_else(|| {
-        diag_loc(path, source, index, &sql_node.location(), "E-SYNTAX", "`sql:` must be a static string or heredoc")
-    })?;
-    let declared_effects = match call.kw_get("effects") {
-        None => None,
-        Some(n) => Some(parse_effects_value(path, source, n)?),
-    };
-    let placeholders = extract_sql_placeholders(&sql);
-    let effects = normalize_effects(infer_query_effects(&sql));
-    let line = prism_util::node_token_span(index, source, &call.loc).line;
-    Ok(QuerySpec { name, args, returns, sql, placeholders, effects, declared_effects, line })
-}
-
-/// Parse an `execute :name, args: {...}, sql: ...` call.
-pub fn parse_execute_call(path: &str, source: &str, call: &DslCall<'_>, index: &LineIndex) -> Result<ExecuteSpec, CompileError> {
-    let name = call.pos.first().and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
-        diag_loc(path, source, index, &call.loc, "E-SYNTAX", "`execute` requires a snake_case name")
-    })?;
-    if !is_snake_ident(&name) || RUST_KW.contains(&name.as_str()) {
-        return Err(diag_loc(path, source, index, &call.loc, "E-SQL-NAME", format!("invalid execute name `{name}`")));
-    }
-    let args = match call.kw_get("args") {
-        None => Vec::new(),
-        Some(n) => parse_args_hash(path, source, n, index)?,
-    };
-    let sql_node = call.kw_get("sql").ok_or_else(|| {
-        diag_loc(path, source, index, &call.loc, "E-SYNTAX", format!("execute `{name}` requires `sql:`"))
-    })?;
-    let sql = prism_util::as_string(sql_node).ok_or_else(|| {
-        diag_loc(path, source, index, &sql_node.location(), "E-SYNTAX", "`sql:` must be a static string or heredoc")
-    })?;
-    let declared_effects = match call.kw_get("effects") {
-        None => None,
-        Some(n) => Some(parse_effects_value(path, source, n)?),
-    };
-    let placeholders = extract_sql_placeholders(&sql);
-    let line = prism_util::node_token_span(index, source, &call.loc).line;
-    Ok(ExecuteSpec { name, args, sql, placeholders, effects: vec![Effect::DbWrite], declared_effects, line })
-}
-
-/// Validate SQL IR semantics: schema, duplicate names, 1:1 placeholder/arg match, and record references.
 pub fn validate_sql_ir(path: &str, _source: &str, ir: &SqlIr) -> Result<(), CompileError> {
     let mut diags = Vec::new();
     if let Some(ref schema) = ir.schema {
@@ -455,6 +200,7 @@ pub fn validate_sql_ir(path: &str, _source: &str, ir: &SqlIr) -> Result<(), Comp
         }
         check_placeholders(path, "execute", &ex.name, ex.line, &ex.sql, &ex.args, &mut diags);
     }
+    crate::record_ext::validate_record_hydrations(path, ir, &mut diags);
     if !diags.is_empty() { return Err(CompileError::from_diagnostics(diags)); }
     validate_models_and_serializers(path, ir)
 }
@@ -552,7 +298,7 @@ pub fn read(path: &str, source: &str) -> Result<SqlIr, CompileError> {
                 }
                 ir.schema_path = Some(sp);
             }
-            "table" => {
+            "table" | "create_table" => {
                 let tbl = parse_table_call(path, source, &dsl, &parsed.index)?;
                 ir.schema.get_or_insert_with(|| SchemaSpec::empty(path)).tables.push(tbl);
             }
@@ -567,11 +313,13 @@ pub fn read(path: &str, source: &str) -> Result<SqlIr, CompileError> {
             "execute" => ir.executes.push(parse_execute_call(path, source, &dsl, &parsed.index)?),
             "enum" => ir.tagged_enums.push(parse_tagged_enum_call(path, source, raw)?),
             "newtype" => ir.newtypes.push(parse_newtype_call(path, source, raw)?),
+            "concern" | "expr" => crate::model_reader_ext::apply_top_level_decl(path, source, &dsl, &parsed.index, &mut ir)?,
             "budget" | "resource_budget" => ir.resource_budget = Some(parse_resource_budget_call(path, source, raw)?),
             _ => unreachable!(),
         }
     }
     hydrate_sql_ir(path, &mut ir)?;
+    crate::model_validate_ext::hydrate_sti_tables(&mut ir);
     validate_sql_ir(path, source, &ir)?;
     Ok(ir)
 }
@@ -592,3 +340,60 @@ fn apply_set(path: &str, source: &str, dsl: &DslCall<'_>, index: &LineIndex, ir:
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use r2r_record::model_r2b::sql_has_read_replica;
+
+    fn parse_db_unit(src: &str) -> Result<SqlIr, CompileError> {
+        read("test.rbst", src)
+    }
+
+    #[test]
+    fn database_replica_kwargs_sqlite_and_postgres_succeed() {
+        let sqlite_src = r##"
+sql "app" do
+  database :sqlite, path: "primary.db", reading_path: "replica.db", reading_env: "READ_DB", reading_pool: 8
+end
+"##;
+        let ir = parse_db_unit(sqlite_src).expect("valid sqlite replica");
+        let db = ir.database.as_ref().unwrap();
+        assert_eq!(db.reading_path.as_deref(), Some("replica.db"));
+        assert_eq!(db.reading_env.as_deref(), Some("READ_DB"));
+        assert_eq!(db.reading_pool, Some(8));
+        assert!(db.has_reading_replica());
+        assert!(sql_has_read_replica(&ir));
+
+        let pg_src = r##"
+sql "app" do
+  database :postgres, env: "DATABASE_URL", reading_url: "postgres://ro@localhost/app", reading_env: "READ_URL", reading_pool: 16
+end
+"##;
+        let pg_ir = parse_db_unit(pg_src).expect("valid postgres replica");
+        let pg_db = pg_ir.database.as_ref().unwrap();
+        assert_eq!(pg_db.reading_url.as_deref(), Some("postgres://ro@localhost/app"));
+        assert_eq!(pg_db.reading_env.as_deref(), Some("READ_URL"));
+        assert_eq!(pg_db.reading_pool, Some(16));
+        assert!(pg_db.has_reading_replica());
+    }
+
+    #[test]
+    fn database_replica_kwargs_reject_invalid_combinations() {
+        let cases = [
+            ("sql \"a\" do database :postgres, env: \"DB\", reading_path: \"r.db\" end", "E-SQL-ADAPTER"),
+            ("sql \"a\" do database :mysql, env: \"DB\", reading_path: \"r.db\" end", "E-SQL-ADAPTER"),
+            ("sql \"a\" do database :sqlite, path: \"p.db\", reading_url: \"postgres://x\" end", "E-SQL-ADAPTER"),
+            ("sql \"a\" do database :sqlite, path: \"p.db\", reading_pool: 0 end", "E-SQL-ADAPTER"),
+            ("sql \"a\" do database :sqlite, path: \"p.db\", reading_pool: 257 end", "E-SQL-ADAPTER"),
+            ("sql \"a\" do database :sqlite, path: \"p.db\", reading_path: 123 end", "E-SYNTAX"),
+            ("sql \"a\" do database :postgres, env: \"DB\", reading_url: 123 end", "E-SYNTAX"),
+            ("sql \"a\" do database :postgres, env: \"DB\", reading_env: 123 end", "E-SYNTAX"),
+        ];
+        for (src, code) in cases {
+            let msg = format!("{:?}", parse_db_unit(src).expect_err(src));
+            assert!(msg.contains(code), "expected {code} for {src}, got {msg}");
+        }
+    }
+}
+

@@ -4,18 +4,18 @@ use crate::reader::html;
 use r2r_core::diagnostic::{CompileError, Diagnostic, LineIndex, Span};
 use r2r_core::prism_util::{self, DslCall, ParsedFile};
 use r2r_core::type_def_reader::{parse_newtype_call, parse_tagged_enum_call};
-use r2r_sql::{parse_execute_call, parse_model_call, parse_query_call, parse_record_call, parse_serializer_call, parse_table_call, parse_virtual_table_call, SchemaSpec};
+use r2r_sql::{parse_execute_call, parse_query_call, parse_record_call, parse_table_call, parse_virtual_table_call, SchemaSpec};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 const FRAGMENT_DECLS: &[&str] = &[
     "setting", "env", "secret", "auth", "credentials", "cookies", "session", "legacy_session", "flash", "default_locale",
-    "controller", "resources", "resource", "scope", "namespace",
+    "controller", "resources", "resource", "scope", "namespace", "constraints", "concerns", "shallow", "root",
     "params", "get", "post", "put", "patch", "delete", "head", "options",
-    "not_found", "cable", "static", "serve_file", "file", "use_dsl", "proxy_fallback",
+    "not_found", "cable", "channel", "static", "serve_file", "file", "use_dsl", "proxy_fallback",
     "pack", "mount", "service", "interactor", "organizer",
-    "schema", "table", "create_virtual_table", "virtual_table", "record", "model", "serializer", "query", "execute",
-    "layout", "partial", "view", "sanitizer", "importmap", "enum", "newtype",
+    "schema", "table", "create_table", "create_virtual_table", "virtual_table", "record", "model", "serializer", "query", "execute",
+    "layout", "partial", "view", "sanitizer", "importmap", "enum", "newtype", "concern", "expr", "helper",
 ];
 
 fn diag_at_start(path: &str, code: &str, msg: impl Into<String>) -> Diagnostic {
@@ -86,36 +86,26 @@ fn extract_render_view(body: &str) -> Option<String> {
 }
 
 /// Parse a `not_found do ... end` fallback route declaration.
-pub fn parse_not_found_call(
-    path: &str,
-    source: &str,
-    call: &DslCall<'_>,
-    index: &LineIndex,
-) -> Result<RouteSpec, CompileError> {
+pub fn parse_not_found_call(path: &str, source: &str, call: &DslCall<'_>, index: &LineIndex) -> Result<RouteSpec, CompileError> {
     let Some(ref block) = call.block else {
-        return Err(bad_loc(
-            path,
-            source,
-            &call.loc,
-            "E-AXUM-ROUTE",
-            "`not_found` requires a `do ... end` block",
-        ));
+        return Err(bad_loc(path, source, &call.loc, "E-AXUM-ROUTE", "`not_found` requires a `do ... end` block"));
     };
+    let mut skip_actions = Vec::new();
+    for (k, kloc, v) in &call.kw {
+        match k.as_str() {
+            "skip" => skip_actions = crate::reader::controllers::parse_sym_list(path, source, v, "skip")?,
+            other => return Err(bad_loc(path, source, kloc, "E-AXUM-ROUTE", format!("unknown `not_found` option `{other}:`"))),
+        }
+    }
     let (s, e) = prism_util::loc_byte_range(source, &block.location());
     let body_source = source.get(s..e).unwrap_or("").trim().to_string();
     let renders_view = extract_render_view(&body_source);
     let line = prism_util::node_span(index, source, &call.loc).line;
     Ok(RouteSpec {
-        method: HttpMethod::Get,
-        path: "/__not_found__".to_string(),
-        params: None,
-        description: Some("404 fallback".to_string()),
-        body_source,
-        declared_effects: None,
-        inferred_effects: Vec::new(),
-        renders_view,
-        auth_guard: Default::default(),
-        line,
+        method: HttpMethod::Get, path: "/__not_found__".to_string(), params: None,
+        description: Some("404 fallback".to_string()), body_source, declared_effects: None,
+        inferred_effects: Vec::new(), renders_view, auth_guard: Default::default(),
+        cache: Default::default(), skip_actions, controller: None, line,
     })
 }
 
@@ -243,73 +233,84 @@ fn load_one_fragment(
         &frag_path,
         &frag_src,
     )?;
-    if top_raw.len() != 1 {
-        return Err(CompileError::from_diagnostic(diag_at_start(
-            &frag_path,
-            "E-AXUM-DSL",
-            "fragment file must contain a single top-level `fragment` block",
-        )));
-    }
     let inferred_pack = r2r_core::packs::infer_pack_from_path(&frag_path)
         .or_else(|| r2r_core::packs::infer_pack_from_path(rel))
         .or_else(|| ir.packs_cfg.use_dsl_packs.get(rel).cloned());
-    let root = DslCall::from_call(&top_raw[0], &parsed.index, &frag_path, &frag_src)?;
-    if root.name == "pack" {
-        return crate::reader::packs::parse_pack_call(&frag_path, &frag_src, &root, &parsed.index, ir, seen_types);
-    }
-    if root.name == "controller" {
-        let pack_snap = crate::reader::packs::PackDeltaSnap::capture(ir);
-        crate::reader::controllers::parse_controller_call(&frag_path, &frag_src, &root, &parsed.index, ir)?;
-        if let Some(ref pname) = inferred_pack {
-            pack_snap.attribute(ir, pname);
-        }
+    if crate::reader::helpers::try_load_bare_model_file(&frag_path, &frag_src, &top_raw, &parsed.index, ir)? {
         return Ok(());
     }
-    if root.name != "fragment" {
-        return Err(bad_loc(
-            &frag_path,
-            &frag_src,
-            &root.loc,
-            "E-AXUM-DSL",
-            format!("expected top-level `fragment` declaration, found `{}`", root.name),
-        ));
-    }
-    if crate::reader::controllers::is_rails_controller_path(&frag_path) {
-        return Err(bad_loc(&frag_path, &frag_src, &root.loc, "E-AXUM-CTRL-FRAGMENT",
-            "controller files under `app/controllers/` are already fragments; remove the `fragment` wrapper and start directly with `controller do`"));
-    }
-    if let Some(dsl_node) = root.kw_get("dsl") {
-        let dsl_val = prism_util::as_symbol_or_string(dsl_node).ok_or_else(|| {
-            bad_loc(
+    let norm_frag = frag_path.replace('\\', "/");
+    let bare_config_dir = norm_frag.contains("/config/initializers/") || norm_frag.starts_with("config/initializers/")
+        || norm_frag.contains("/app/channels/") || norm_frag.starts_with("app/channels/");
+    let is_bare_config = bare_config_dir && !top_raw.is_empty() && top_raw[0].name().as_slice() != b"fragment";
+    let child_raw = if is_bare_config {
+        top_raw
+    } else {
+        if top_raw.len() != 1 {
+            return Err(CompileError::from_diagnostic(diag_at_start(
                 &frag_path,
-                &frag_src,
-                &dsl_node.location(),
                 "E-AXUM-DSL",
-                "`fragment dsl:` expects a symbol or string",
-            )
-        })?;
-        if dsl_val != "web" && dsl_val != "axum" && dsl_val != "auth" {
+                "fragment file must contain a single top-level `fragment` block",
+            )));
+        }
+        let root = DslCall::from_call(&top_raw[0], &parsed.index, &frag_path, &frag_src)?;
+        if root.name == "pack" {
+            return crate::reader::packs::parse_pack_call(&frag_path, &frag_src, &root, &parsed.index, ir, seen_types);
+        }
+        if root.name == "controller" {
+            let pack_snap = crate::reader::packs::PackDeltaSnap::capture(ir);
+            crate::reader::controllers::parse_controller_call(&frag_path, &frag_src, &root, &parsed.index, ir)?;
+            if let Some(ref pname) = inferred_pack {
+                pack_snap.attribute(ir, pname);
+            }
+            return Ok(());
+        }
+        if root.name != "fragment" {
             return Err(bad_loc(
                 &frag_path,
                 &frag_src,
-                &dsl_node.location(),
+                &root.loc,
                 "E-AXUM-DSL",
-                format!("unsupported fragment `dsl: :{dsl_val}` (expected `:web`)"),
+                format!("expected top-level `fragment` declaration, found `{}`", root.name),
             ));
         }
-    }
-    let Some(ref block) = root.block else {
-        return Err(bad_loc(
-            &frag_path,
-            &frag_src,
-            &root.loc,
-            "E-AXUM-DSL",
-            "`fragment` requires a `do ... end` block",
-        ));
-    };
-    let child_raw = match block.body().and_then(|b| b.as_statements_node()) {
-        Some(stmts) => collect_calls(stmts.body().iter(), &parsed.index, &frag_path, &frag_src)?,
-        None => Vec::new(),
+        if crate::reader::controllers::is_rails_controller_path(&frag_path) {
+            return Err(bad_loc(&frag_path, &frag_src, &root.loc, "E-AXUM-CTRL-FRAGMENT",
+                "controller files under `app/controllers/` are already fragments; remove the `fragment` wrapper and start directly with `controller do`"));
+        }
+        if let Some(dsl_node) = root.kw_get("dsl") {
+            let dsl_val = prism_util::as_symbol_or_string(dsl_node).ok_or_else(|| {
+                bad_loc(
+                    &frag_path,
+                    &frag_src,
+                    &dsl_node.location(),
+                    "E-AXUM-DSL",
+                    "`fragment dsl:` expects a symbol or string",
+                )
+            })?;
+            if dsl_val != "web" && dsl_val != "axum" && dsl_val != "auth" {
+                return Err(bad_loc(
+                    &frag_path,
+                    &frag_src,
+                    &dsl_node.location(),
+                    "E-AXUM-DSL",
+                    format!("unsupported fragment `dsl: :{dsl_val}` (expected `:web`)"),
+                ));
+            }
+        }
+        let Some(ref block) = root.block else {
+            return Err(bad_loc(
+                &frag_path,
+                &frag_src,
+                &root.loc,
+                "E-AXUM-DSL",
+                "`fragment` requires a `do ... end` block",
+            ));
+        };
+        match block.body().and_then(|b| b.as_statements_node()) {
+            Some(stmts) => collect_calls(stmts.body().iter(), &parsed.index, &frag_path, &frag_src)?,
+            None => Vec::new(),
+        }
     };
 
     let pack_snap = crate::reader::packs::PackDeltaSnap::capture(ir);
@@ -335,13 +336,17 @@ fn load_one_fragment(
             "cookies" => ir.cookies = Some(crate::reader::controllers::parse_cookies_call(&frag_path, &frag_src, &child, &parsed.index)?),
             "session" => ir.session = Some(crate::reader::controllers::parse_session_call(&frag_path, &frag_src, &child, &parsed.index)?),
             "legacy_session" => crate::reader::port::apply_legacy_session(&frag_path, &frag_src, &child, &parsed.index, ir)?,
-            "flash" => ir.flash = Some(crate::reader::controllers::parse_flash_call(&frag_path, &frag_src, &child, &parsed.index)?),
+            "flash" => { let spec = crate::reader::controllers::parse_flash_call(&frag_path, &frag_src, &child, &parsed.index, ir)?; ir.flash = Some(spec); }
             "default_locale" => ir.html.options.default_locale = Some(crate::reader::controllers::parse_default_locale_call(&frag_path, &frag_src, &child)?),
             "controller" => crate::reader::controllers::parse_controller_call(&frag_path, &frag_src, &child, &parsed.index, ir)?,
             "resources" => crate::reader::controllers::parse_resources_call(&frag_path, &frag_src, &child, &parsed.index, ir, true, &crate::reader::controllers::ScopeCtx::default())?,
             "resource" => crate::reader::controllers::parse_resources_call(&frag_path, &frag_src, &child, &parsed.index, ir, false, &crate::reader::controllers::ScopeCtx::default())?,
             "scope" => crate::reader::controllers::parse_scope_call(&frag_path, &frag_src, &child, &parsed.index, ir, &crate::reader::controllers::ScopeCtx::default())?,
             "namespace" => crate::reader::controllers::parse_namespace_call(&frag_path, &frag_src, &child, &parsed.index, ir, &crate::reader::controllers::ScopeCtx::default())?,
+            "constraints" => crate::reader::routes_rails::parse_constraints_call(&frag_path, &frag_src, &child, &parsed.index, ir, &crate::reader::controllers::ScopeCtx::default())?,
+            "concerns" => crate::reader::routes_rails::parse_concerns_call(&frag_path, &frag_src, &child, ir, &crate::reader::controllers::ScopeCtx::default(), None)?,
+            "shallow" => crate::reader::routes_rails::parse_shallow_call(&frag_path, &frag_src, &child, &parsed.index, ir, &crate::reader::controllers::ScopeCtx::default())?,
+            "root" => crate::reader::routes_rails::parse_root_call(&frag_path, &frag_src, &child, &parsed.index, ir, &crate::reader::controllers::ScopeCtx::default())?,
             "params" => {
                 let p = decl::parse_params_call(&frag_path, &frag_src, &child, &parsed.index)?;
                 if !seen_types.insert(p.name.clone()) {
@@ -361,46 +366,15 @@ fn load_one_fragment(
             }
             "proxy_fallback" => crate::reader::port::apply_proxy_fallback(&frag_path, &frag_src, &child, &parsed.index, ir)?,
             "not_found" => {
-                if ir.not_found.is_some() {
-                    return Err(bad_loc(
-                        &frag_path,
-                        &frag_src,
-                        &child.loc,
-                        "E-AXUM-DUP-ROUTE",
-                        "duplicate `not_found` fallback declaration",
-                    ));
-                }
-                ir.not_found = Some(parse_not_found_call(
-                    &frag_path,
-                    &frag_src,
-                    &child,
-                    &parsed.index,
-                )?);
+                if ir.not_found.is_some() { return Err(bad_loc(&frag_path, &frag_src, &child.loc, "E-AXUM-DUP-ROUTE", "duplicate `not_found` fallback declaration")); }
+                ir.not_found = Some(parse_not_found_call(&frag_path, &frag_src, &child, &parsed.index)?);
             }
-            "static" => {
-                ir.statics.push(decl::parse_static_call(
-                    &frag_path,
-                    &frag_src,
-                    &child,
-                    &parsed.index,
-                )?);
-            }
-            "serve_file" => {
-                ir.serve_files.push(decl::parse_serve_file_call(
-                    &frag_path,
-                    &frag_src,
-                    &child,
-                    &parsed.index,
-                )?);
-            }
-            "file" => {
-                ir.embedded_files.push(decl::parse_embedded_file_call(
-                    &frag_path,
-                    &frag_src,
-                    &child,
-                    &parsed.index,
-                )?);
-            }
+            "static" => ir.statics.push(decl::parse_static_call(&frag_path, &frag_src, &child, &parsed.index)?),
+            "serve_file" => ir.serve_files.push(decl::parse_serve_file_call(&frag_path, &frag_src, &child, &parsed.index)?),
+            "file" => ir.embedded_files.push(decl::parse_embedded_file_call(&frag_path, &frag_src, &child, &parsed.index)?),
+            "law" => crate::reader::cp5c::parse_law_call(&frag_path, &frag_src, &child, &parsed.index, ir)?,
+            "helper" => crate::reader::helpers::parse_helper_call(&frag_path, &frag_src, &child, &parsed.index, ir)?,
+            "application_controller" => crate::reader::cp5c::parse_application_controller_call(&frag_path, &frag_src, &child, &parsed.index, ir)?,
             "use_dsl" => {
                 let raw = decl::parse_use_dsl_call(&frag_path, &frag_src, &child)?;
                 let nested = rebase_pack_relative(&frag_path, &raw);
@@ -417,7 +391,7 @@ fn load_one_fragment(
                 })?;
                 ir.sql.schema_path = Some(sp);
             }
-            "table" => {
+            "table" | "create_table" => {
                 let tbl = parse_table_call(&frag_path, &frag_src, &child, &parsed.index)?;
                 ir.sql.schema.get_or_insert_with(|| SchemaSpec::empty(&frag_path)).tables.push(tbl);
             }
@@ -426,12 +400,10 @@ fn load_one_fragment(
                 ir.sql.schema.get_or_insert_with(|| SchemaSpec::empty(&frag_path)).virtual_tables.push(vt);
             }
             "record" => ir.sql.records.push(parse_record_call(&frag_path, &frag_src, &child, &parsed.index)?),
-            "model" => ir.sql.models.push(parse_model_call(&frag_path, &frag_src, &child, &parsed.index)?),
+            "concern" if crate::reader::routes_rails::is_routing_concern_call(&frag_path, &child) => crate::reader::routes_rails::parse_routing_concern_call(&frag_path, &frag_src, &child, &parsed.index, ir)?,
+            "model" | "serializer" | "concern" | "expr" => crate::reader::model_ext::parse_top_decl(&frag_path, &frag_src, &child, &parsed.index, &mut ir.sql)?,
             "query" => ir.sql.queries.push(parse_query_call(&frag_path, &frag_src, &child, &parsed.index)?),
             "execute" => ir.sql.executes.push(parse_execute_call(&frag_path, &frag_src, &child, &parsed.index)?),
-            "serializer" => {
-                ir.sql.serializers.push(parse_serializer_call(&frag_path, &frag_src, &child, &parsed.index)?);
-            }
             "layout" => {
                 ir.html.layouts.push(html::parse_html_layout_call(
                     &frag_path,
@@ -456,9 +428,11 @@ fn load_one_fragment(
                     &parsed.index,
                 )?);
             }
+            "use_layer" => ir.layers.push(r2r_tower::parse_layer_call(&frag_path, &frag_src, raw)?),
             "sanitizer" => crate::reader::sanitizer::parse_sanitizer_call(&frag_path, &frag_src, &child, &parsed.index, ir)?,
             "importmap" => crate::reader::sanitizer::parse_importmap_call(&frag_path, &frag_src, &child, &parsed.index, ir)?,
             "cable" => crate::reader::cable::parse_cable_call(&frag_path, &frag_src, &child, &parsed.index, ir)?,
+            "channel" => crate::reader::cable::parse_standalone_channel_call(&frag_path, &frag_src, &child, &parsed.index, ir)?,
             "enum" => {
                 let spec = parse_tagged_enum_call(&frag_path, &frag_src, raw)?;
                 if !seen_types.insert(spec.name.clone()) {
@@ -529,7 +503,7 @@ pub fn hydrate_disk_resources(app_root: &Path, ir: &mut AxumIr) -> Result<(), Co
     let views_rel = ir.html.options.views_dir.as_deref().unwrap_or("app/views");
     let views_rel_buf = validate_rel_path(&ir.source, views_rel, "E-AXUM-STATIC", "views directory")?;
     let views_dir = app_root.join(views_rel_buf);
-    if views_dir.is_dir() {
+    if !ir.cp5c.routing.api_only && views_dir.is_dir() {
         let canon_views = std::fs::canonicalize(&views_dir).map_err(|e| {
             CompileError::from_diagnostic(diag_at_start(
                 &ir.source,
@@ -555,9 +529,9 @@ pub fn hydrate_disk_resources(app_root: &Path, ir: &mut AxumIr) -> Result<(), Co
     }
     if let Some(ref loc_rel) = ir.html.options.locales_dir {
         let _ = validate_rel_path(&ir.source, loc_rel, "E-HTML-LOCALE-DIR", "locales directory")?;
-        ir.html.locales = r2r_html::load_locales_from_dir(app_root, loc_rel, ir.html.options.default_locale.as_deref())?;
-    } else if ir.has_views() && app_root.join("config/locales").is_dir() {
-        ir.html.locales = r2r_html::load_locales_from_dir(app_root, "config/locales", ir.html.options.default_locale.as_deref())?;
+        ir.html.locales = r2r_i18n::load_locales_from_dir_with_prefix(app_root, loc_rel, ir.html.options.default_locale.as_deref(), "E-HTML-LOCALE")?;
+    } else if app_root.join("config/locales").is_dir() {
+        ir.html.locales = r2r_i18n::load_locales_from_dir_with_prefix(app_root, "config/locales", ir.html.options.default_locale.as_deref(), "E-HTML-LOCALE")?;
     }
     for ef in &mut ir.embedded_files {
         let ef_rel = validate_rel_path(&ir.source, &ef.path, "E-AXUM-STATIC", "embedded file")?;

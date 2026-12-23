@@ -34,23 +34,23 @@ const OPENGRAPH_TPL: &str = r##"//! SSRF-hardened OpenGraph URL unfurler (`openg
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
-const TRAX_OG_MAX_BODY: usize = 5 * 1024 * 1024;
-const TRAX_OG_MAX_REQUESTS: usize = 10;
-const TRAX_OG_TWITTER_HOSTS: [&str; 4] = ["twitter.com", "www.twitter.com", "x.com", "www.x.com"];
-const TRAX_OG_IMAGE_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
-const TRAX_OG_MEDIA: [&str; 37] = [
+const SOKURYU_OG_MAX_BODY: usize = 5 * 1024 * 1024;
+const SOKURYU_OG_MAX_REQUESTS: usize = 10;
+const SOKURYU_OG_TWITTER_HOSTS: [&str; 4] = ["twitter.com", "www.twitter.com", "x.com", "www.x.com"];
+const SOKURYU_OG_IMAGE_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+const SOKURYU_OG_MEDIA: [&str; 37] = [
     "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "gz", "bz2", "rar", "7z", "dmg", "exe", "msi", "pkg", "deb", "iso",
     "jpg", "jpeg", "png", "gif", "bmp", "mp4", "mov", "avi", "mkv", "wmv", "flv", "heic", "heif", "mp3", "wav", "ogg",
     "aac", "wma", "webm", "ogv", "mpg", "mpeg",
 ];
 
-struct TraxOgLocation {
+struct SokuryuOgLocation {
     url: reqwest::Url,
     host: String,
     port: u16,
 }
 
-fn og_parse_location(raw: &str) -> Option<TraxOgLocation> {
+fn og_parse_location(raw: &str) -> Option<SokuryuOgLocation> {
     if raw.is_empty() || raw.chars().any(|c| !c.is_ascii_graphic()) {
         return None;
     }
@@ -63,7 +63,7 @@ fn og_parse_location(raw: &str) -> Option<TraxOgLocation> {
         return None;
     }
     let port = url.port_or_known_default()?;
-    Some(TraxOgLocation { url, host, port })
+    Some(SokuryuOgLocation { url, host, port })
 }
 
 /// Return `true` when `ip` falls in a loopback, private, link-local, CGNAT, documentation, benchmarking, multicast, reserved, unspecified, unique-local, mapped, or translated range.
@@ -115,13 +115,13 @@ async fn og_resolve_public(host: &str, port: u16) -> Option<std::net::SocketAddr
     found.into_iter().find(|a| !is_blocked_ip(a.ip()))
 }
 
-async fn og_valid_location(raw: &str) -> Option<(TraxOgLocation, std::net::SocketAddr)> {
+async fn og_valid_location(raw: &str) -> Option<(SokuryuOgLocation, std::net::SocketAddr)> {
     let loc = og_parse_location(raw)?;
     let addr = og_resolve_public(&loc.host, loc.port).await?;
     Some((loc, addr))
 }
 
-fn og_client(loc: &TraxOgLocation, addr: std::net::SocketAddr) -> Option<reqwest::Client> {
+fn og_client(loc: &SokuryuOgLocation, addr: std::net::SocketAddr) -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -132,8 +132,8 @@ fn og_client(loc: &TraxOgLocation, addr: std::net::SocketAddr) -> Option<reqwest
         .ok()
 }
 
-async fn og_request(mut loc: TraxOgLocation, mut addr: std::net::SocketAddr, head: bool) -> Option<reqwest::Response> {
-    for _ in 0..TRAX_OG_MAX_REQUESTS {
+async fn og_request(mut loc: SokuryuOgLocation, mut addr: std::net::SocketAddr, head: bool) -> Option<reqwest::Response> {
+    for _ in 0..SOKURYU_OG_MAX_REQUESTS {
         let http = og_client(&loc, addr)?;
         let req = if head { http.head(loc.url.clone()) } else { http.get(loc.url.clone()) };
         let res = req.header("Accept", "*/*").header("User-Agent", "Ruby").send().await.ok()?;
@@ -154,7 +154,7 @@ fn og_media_type(res: &reqwest::Response) -> Option<String> {
     Some(v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
 }
 
-async fn og_fetch_document(loc: TraxOgLocation, addr: std::net::SocketAddr) -> Option<String> {
+async fn og_fetch_document(loc: SokuryuOgLocation, addr: std::net::SocketAddr) -> Option<String> {
     let mut res = og_request(loc, addr, false).await?;
     if res.status() != reqwest::StatusCode::OK || og_media_type(&res).as_deref() != Some("text/html") {
         return None;
@@ -165,12 +165,12 @@ async fn og_fetch_document(loc: TraxOgLocation, addr: std::net::SocketAddr) -> O
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(0);
-    if declared > TRAX_OG_MAX_BODY as u64 {
+    if declared > SOKURYU_OG_MAX_BODY as u64 {
         return None;
     }
     let mut body: Vec<u8> = Vec::new();
     while let Some(chunk) = res.chunk().await.ok()? {
-        if body.len() + chunk.len() > TRAX_OG_MAX_BODY {
+        if body.len() + chunk.len() > SOKURYU_OG_MAX_BODY {
             return None;
         }
         body.extend_from_slice(&chunk);
@@ -187,7 +187,7 @@ fn og_media_url(raw: &str) -> bool {
             continue;
         }
         let tail = &after_scheme[i + 1..];
-        for ext in &TRAX_OG_MEDIA {
+        for ext in &SOKURYU_OG_MEDIA {
             if tail.len() >= ext.len() && &tail[..ext.len()] == *ext {
                 let next = tail[ext.len()..].chars().next();
                 if next.map_or(true, |c| !(c.is_alphanumeric() || c == '_')) {
@@ -202,7 +202,7 @@ fn og_media_url(raw: &str) -> bool {
 fn og_fetch_url_for(raw: &str) -> String {
     if let Some(mut loc) = og_parse_location(raw) {
         let path = loc.url.path().to_string();
-        if TRAX_OG_TWITTER_HOSTS.contains(&loc.host.as_str()) && !path.is_empty() && path != "/" && loc.url.set_host(Some("fxtwitter.com")).is_ok() {
+        if SOKURYU_OG_TWITTER_HOSTS.contains(&loc.host.as_str()) && !path.is_empty() && path != "/" && loc.url.set_host(Some("fxtwitter.com")).is_ok() {
             return loc.url.to_string();
         }
     }
@@ -292,7 +292,7 @@ pub async fn opengraph_unfurl(url: &str) -> Option<String> {
         Some(img) if !og_blank(&img) => match og_valid_location(&img).await {
             Some((loc, addr)) => match og_request(loc, addr, true).await {
                 Some(res) => og_media_type(&res)
-                    .filter(|t| TRAX_OG_IMAGE_TYPES.contains(&t.as_str()))
+                    .filter(|t| SOKURYU_OG_IMAGE_TYPES.contains(&t.as_str()))
                     .map(|_| img),
                 None => None,
             },

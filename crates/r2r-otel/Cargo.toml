@@ -2,7 +2,7 @@
 name = "r2r-otel"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [features]
 default = []

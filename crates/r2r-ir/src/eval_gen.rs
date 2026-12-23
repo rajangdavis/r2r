@@ -255,6 +255,84 @@ pub struct ModuleLawReport {
     pub elapsed_us: u64,
 }
 
+/// Evaluates initial state constructor and invariant checks for every state in `module`.
+pub fn eval_module_states(module: &IrModule, config: &EvalConfig) -> Vec<StateCheckResult> {
+    module.states.iter().map(|st| {
+        let res = eval_state_new(module, &st.name, config)
+            .and_then(|val| eval_state_invariants(module, &st.name, &val, config));
+        match res {
+            Ok(true) => StateCheckResult { state_name: st.name.clone(), passed: true, error: None },
+            Ok(false) => StateCheckResult {
+                state_name: st.name.clone(), passed: false,
+                error: Some(format!("initial invariants failed for `{}`", st.name)),
+            },
+            Err(e) => StateCheckResult {
+                state_name: st.name.clone(), passed: false, error: Some(e.to_string()),
+            },
+        }
+    }).collect()
+}
+
+/// Evaluates a single `IrLaw` deterministically with `law_seed` and bounded shrinking.
+pub fn eval_single_law(
+    module: &IrModule,
+    law: &IrLaw,
+    law_seed: u64,
+    cases_override: Option<u32>,
+    config: &EvalConfig,
+) -> LawResult {
+    let law_t0 = Instant::now();
+    let target_cases = cases_override.unwrap_or(law.cases);
+    if target_cases == 0 {
+        return LawResult {
+            name: law.name.clone(), seed: law_seed, cases_tested: 0, passed: false,
+            failure: Some(LawFailure {
+                case_index: 0, original_args: Vec::new(), shrunk_args: Vec::new(), shrink_steps: 0,
+                error: Some(format!("vacuous truth guard: law `{}` has cases == 0", law.name)),
+            }),
+            elapsed_us: law_t0.elapsed().as_micros() as u64,
+        };
+    }
+    let mut rng = SplitMix64::new(law_seed);
+    let mut tested = 0u32;
+    let mut failure = None;
+    for case_idx in 0..target_cases {
+        let mut args = Vec::with_capacity(law.params.len());
+        let mut gen_err = None;
+        for p in &law.params {
+            match gen_value(&mut rng, module, &p.ty, p.min, p.max, config) {
+                Ok(v) => args.push(v),
+                Err(e) => { gen_err = Some(e); break; }
+            }
+        }
+        tested += 1;
+        if let Some(e) = gen_err {
+            failure = Some(LawFailure {
+                case_index: case_idx, original_args: format_args(&law.params, &args),
+                shrunk_args: format_args(&law.params, &args), shrink_steps: 0, error: Some(e.to_string()),
+            });
+            break;
+        }
+        match eval_law_once(module, law, &args, config) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
+                let (shrunk, steps, final_err) =
+                    shrink_counterexample(module, law, &args, config, DEFAULT_SHRINK_BUDGET);
+                failure = Some(LawFailure {
+                    case_index: case_idx, original_args: format_args(&law.params, &args),
+                    shrunk_args: format_args(&law.params, &shrunk), shrink_steps: steps,
+                    error: final_err.map(|e| e.to_string()),
+                });
+                break;
+            }
+        }
+    }
+    LawResult {
+        name: law.name.clone(), seed: law_seed, cases_tested: tested,
+        passed: failure.is_none(), failure, elapsed_us: law_t0.elapsed().as_micros() as u64,
+    }
+}
+
 /// Runs initial state invariant checks and all module laws deterministically with shrinking.
 pub fn eval_module_laws(
     module: &IrModule,
@@ -263,129 +341,37 @@ pub fn eval_module_laws(
     config: &EvalConfig,
 ) -> ModuleLawReport {
     let t0 = Instant::now();
-    let mut states_checked = Vec::with_capacity(module.states.len());
-    let mut all_passed = true;
-
-    for st in &module.states {
-        let res = eval_state_new(module, &st.name, config)
-            .and_then(|val| eval_state_invariants(module, &st.name, &val, config));
-        match res {
-            Ok(true) => states_checked.push(StateCheckResult {
-                state_name: st.name.clone(),
-                passed: true,
-                error: None,
-            }),
-            Ok(false) => {
-                all_passed = false;
-                states_checked.push(StateCheckResult {
-                    state_name: st.name.clone(),
-                    passed: false,
-                    error: Some(format!("initial invariants failed for `{}`", st.name)),
+    let states_checked = eval_module_states(module, config);
+    let n = module.laws.len();
+    let workers = if n <= 1 {
+        1
+    } else {
+        std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1).min(n)
+    };
+    let laws: Vec<LawResult> = if workers <= 1 {
+        module.laws.iter().enumerate()
+            .map(|(i, law)| eval_single_law(module, law, seed.wrapping_add(i as u64), cases_override, config))
+            .collect()
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<LawResult>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n { break; }
+                    let res = eval_single_law(module, &module.laws[i], seed.wrapping_add(i as u64), cases_override, config);
+                    *slots[i].lock().unwrap() = Some(res);
                 });
             }
-            Err(e) => {
-                all_passed = false;
-                states_checked.push(StateCheckResult {
-                    state_name: st.name.clone(),
-                    passed: false,
-                    error: Some(e.to_string()),
-                });
-            }
-        }
-    }
-
-    let mut laws = Vec::with_capacity(module.laws.len());
-    let mut total_cases = 0u64;
-
-    for (law_idx, law) in module.laws.iter().enumerate() {
-        let law_t0 = Instant::now();
-        let law_seed = seed.wrapping_add(law_idx as u64);
-        let target_cases = cases_override.unwrap_or(law.cases);
-
-        if target_cases == 0 {
-            all_passed = false;
-            laws.push(LawResult {
-                name: law.name.clone(),
-                seed: law_seed,
-                cases_tested: 0,
-                passed: false,
-                failure: Some(LawFailure {
-                    case_index: 0,
-                    original_args: Vec::new(),
-                    shrunk_args: Vec::new(),
-                    shrink_steps: 0,
-                    error: Some(format!("vacuous truth guard: law `{}` has cases == 0", law.name)),
-                }),
-                elapsed_us: law_t0.elapsed().as_micros() as u64,
-            });
-            continue;
-        }
-
-        let mut rng = SplitMix64::new(law_seed);
-        let mut tested = 0u32;
-        let mut failure = None;
-
-        for case_idx in 0..target_cases {
-            let mut args = Vec::with_capacity(law.params.len());
-            let mut gen_err = None;
-            for p in &law.params {
-                match gen_value(&mut rng, module, &p.ty, p.min, p.max, config) {
-                    Ok(v) => args.push(v),
-                    Err(e) => {
-                        gen_err = Some(e);
-                        break;
-                    }
-                }
-            }
-            tested += 1;
-            if let Some(e) = gen_err {
-                all_passed = false;
-                failure = Some(LawFailure {
-                    case_index: case_idx,
-                    original_args: format_args(&law.params, &args),
-                    shrunk_args: format_args(&law.params, &args),
-                    shrink_steps: 0,
-                    error: Some(e.to_string()),
-                });
-                break;
-            }
-            match eval_law_once(module, law, &args, config) {
-                Ok(true) => {}
-                Ok(false) | Err(_) => {
-                    all_passed = false;
-                    let (shrunk, steps, final_err) =
-                        shrink_counterexample(module, law, &args, config, DEFAULT_SHRINK_BUDGET);
-                    failure = Some(LawFailure {
-                        case_index: case_idx,
-                        original_args: format_args(&law.params, &args),
-                        shrunk_args: format_args(&law.params, &shrunk),
-                        shrink_steps: steps,
-                        error: final_err.map(|e| e.to_string()),
-                    });
-                    break;
-                }
-            }
-        }
-
-        total_cases += u64::from(tested);
-        laws.push(LawResult {
-            name: law.name.clone(),
-            seed: law_seed,
-            cases_tested: tested,
-            passed: failure.is_none(),
-            failure,
-            elapsed_us: law_t0.elapsed().as_micros() as u64,
         });
-    }
-
+        slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+    };
+    let total_cases: u64 = laws.iter().map(|l| u64::from(l.cases_tested)).sum();
+    let all_passed = states_checked.iter().all(|s| s.passed) && laws.iter().all(|l| l.passed);
     ModuleLawReport {
-        module_name: module.name.clone(),
-        seed,
-        total_cases,
-        passed: all_passed,
-        states_checked,
-        laws,
-        elapsed_us: t0.elapsed().as_micros() as u64,
+        module_name: module.name.clone(), seed, total_cases, passed: all_passed,
+        states_checked, laws, elapsed_us: t0.elapsed().as_micros() as u64,
     }
 }
 

@@ -1,6 +1,7 @@
 use crate::ir::LoweredSnippet;
 use crate::reader::body_ext::{block_param_names, unwrap_parens, LowerCtx};
 use crate::reader::decl::{bad_loc, bad_suggest};
+use crate::reader::secret_check::contains_secret_type;
 use r2r_core::body::rust_string_literal;
 use r2r_core::diagnostic::CompileError;
 use r2r_core::effects::normalize_effects;
@@ -84,6 +85,9 @@ pub fn compile_mcp_body(
         used_bindings: BTreeSet::new(),
     };
     let (lets, tail) = lowerer.lower_stmts(&stmts, &mut env, expected_return.as_ref())?;
+    if ctx.db_access && contains_secret_type(&tail.ty) {
+        return Err(lowerer.secret_leak_err(&stmts.location(), "cannot return secret value to MCP client"));
+    }
     let tail = crate::reader::body_sql::coerce_serialized_tail(tail);
     let raw_code = if lets.is_empty() {
         tail.code
@@ -212,6 +216,7 @@ impl<'a> McpBodyLowerer<'a> {
             let lhs_ty = env.get(&name).cloned().unwrap_or_else(Type::i64);
             let op = String::from_utf8_lossy(op_write.binary_operator().as_slice()).into_owned();
             let rhs = self.lower_expr(&op_write.value(), env, Some(&lhs_ty))?;
+            self.check_secret_binary_op(&op_write.location(), &op, &lhs_ty, &rhs.ty)?;
             let res = self.lower_binary_op(&op, LExpr::new(name.clone(), lhs_ty, true), rhs);
             env.insert(name.clone(), res.ty);
             return Ok(format!("let {name} = {};", res.code));
@@ -223,6 +228,7 @@ impl<'a> McpBodyLowerer<'a> {
         if let Some(if_node) = node.as_if_node() {
             if if_node.subsequent().is_none() {
                 let pred = self.lower_expr(&if_node.predicate(), env, Some(&Type::bool()))?;
+                self.reject_secret_cond(&if_node.predicate().location(), &pred.ty, "if")?;
                 let Some(stmts) = if_node.statements() else {
                     return Ok(String::new());
                 };
@@ -234,6 +240,7 @@ impl<'a> McpBodyLowerer<'a> {
         if let Some(unless_node) = node.as_unless_node() {
             if unless_node.else_clause().is_none() {
                 let pred = self.lower_expr(&unless_node.predicate(), env, Some(&Type::bool()))?;
+                self.reject_secret_cond(&unless_node.predicate().location(), &pred.ty, "unless")?;
                 let Some(stmts) = unless_node.statements() else {
                     return Ok(String::new());
                 };
@@ -241,6 +248,10 @@ impl<'a> McpBodyLowerer<'a> {
                 let body = self.lower_void_stmts(&stmts, &mut inner)?;
                 return Ok(format!("if !({}) {{ {body} }}", pred.code));
             }
+        }
+        if let Some(wh) = node.as_while_node() {
+            let pred = self.lower_expr(&wh.predicate(), env, Some(&Type::bool()))?;
+            self.reject_secret_cond(&wh.predicate().location(), &pred.ty, "while")?;
         }
         if let Some(call) = node.as_call_node() {
             let cname = String::from_utf8_lossy(call.name().as_slice());
@@ -319,6 +330,9 @@ impl<'a> McpBodyLowerer<'a> {
         }
         let exp = self.expected_return.clone();
         let val = self.lower_expr(&args[0], env, exp.as_ref())?;
+        if self.ctx.db_access && contains_secret_type(&val.ty) {
+            return Err(self.secret_leak_err(&args[0].location(), "cannot return secret value to MCP client"));
+        }
         Ok(LExpr::never(format!("{RET_MARKER}{}{RET_END}", val.code)))
     }
 
@@ -373,7 +387,9 @@ impl<'a> McpBodyLowerer<'a> {
         }
         if let Some(and_node) = node.as_and_node() {
             let l = self.lower_expr(&and_node.left(), env, Some(&Type::bool()))?;
+            self.reject_secret_cond(&and_node.left().location(), &l.ty, "&&")?;
             let r = self.lower_expr(&and_node.right(), env, Some(&Type::bool()))?;
+            self.reject_secret_cond(&and_node.right().location(), &r.ty, "&&")?;
             return Ok(LExpr::new(
                 format!("({} && {})", l.wrap(), r.wrap()),
                 Type::bool(),

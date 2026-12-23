@@ -1,18 +1,8 @@
-pub mod auth;
-pub mod cable;
-pub mod controllers;
-pub mod decl;
-pub mod fragments;
-pub mod html;
-pub mod model;
-pub mod model_collect;
-pub mod model_parse;
-pub mod port;
-pub mod packs;
-mod packs_validate;
-pub mod sanitizer;
-pub mod t6;
-pub mod t7c;
+pub mod auth; pub mod bindings; pub mod cable; pub mod controllers; pub(crate) mod controllers_filters;
+pub mod cp5c; pub mod cp5c_flash; pub mod cp5c_law; pub mod decl; pub(crate) mod routes_rails;
+pub mod fragments; pub mod helpers; pub mod html; mod jobs_validate;
+pub mod model; pub mod model_collect; pub mod model_ext; pub mod model_parse; pub(crate) mod model_r2; pub(crate) mod model_role;
+pub mod port; pub mod packs; mod packs_validate; pub mod sanitizer; mod secret_check; mod secret_check_sinks; pub mod storage_yaml; pub mod t6; pub mod t7c;
 
 use crate::ir::{AxumIr, HttpMethod};
 use decl::{bad_loc, bad_suggest};
@@ -27,26 +17,25 @@ use r2r_html::{collect_referenced_vars, verify_render_locals, HtmlIr, HtmlOption
 use r2r_hyper::HyperConfig;
 use r2r_jobs::{parse_cron_call, parse_job_call, parse_mailer_call, validate_jobs_ir, JobsIr};
 use r2r_sql::{
-    hydrate_sql_ir, parse_database_call, parse_execute_call, parse_model_call, parse_query_call,
-    parse_record_call, parse_serializer_call, parse_table_call, parse_virtual_table_call,
-    validate_sql_ir, SchemaSpec, SqlIr,
+    hydrate_sql_ir, hydrate_sti_tables, parse_database_call, parse_execute_call, parse_query_call,
+    parse_record_call, parse_table_call, parse_virtual_table_call, validate_sql_ir, SchemaSpec, SqlIr,
 };
 use r2r_tower::{parse_layer_call, validate_layers};
 use std::collections::{BTreeMap, BTreeSet};
 
 const KNOWN_DECLS: &[&str] = &[
     "set", "tls", "use_layer",
-    "database", "migrations", "schema", "table", "create_virtual_table", "virtual_table", "record", "model", "serializer", "query", "execute",
+    "database", "migrations", "schema", "table", "create_table", "create_virtual_table", "virtual_table", "record", "model", "serializer", "concern", "expr", "query", "execute",
     "layout", "partial", "view", "sanitizer", "importmap",
     "job", "cron", "mailer", "mail_inbox", "storage", "cache", "telemetry",
     "channel", "cable", "web_push", "webhook",
     "setting", "env", "secret", "auth", "credentials", "cookies", "session", "flash", "default_locale",
-    "controller", "resources", "resource", "scope", "namespace",
+    "controller", "resources", "resource", "scope", "namespace", "constraints", "concerns", "shallow", "root",
     "params", "get", "post", "put", "patch", "delete", "head", "options", "not_found", "proxy_fallback",
     "static", "serve_file", "file", "use_dsl", "legacy_session",
-    "cmd_fn", "rust_crate", "rust_file",
+    "cmd_fn", "rust_crate", "rust_file", "use_bindings",
     "pack", "mount", "service", "interactor", "organizer",
-    "enum", "newtype", "budget", "resource_budget",
+    "enum", "newtype", "budget", "resource_budget", "law", "application_controller", "helper",
 ];
 
 fn collect_program_call_nodes<'a>(
@@ -98,12 +87,7 @@ fn collect_block_call_nodes<'a>(
 
 fn sql_hydrate_anchor(path: &str) -> String {
     let p = std::path::Path::new(path);
-    match p.parent() {
-        Some(parent) if parent.file_name().and_then(|s| s.to_str()) == Some("config") => {
-            parent.to_string_lossy().into_owned()
-        }
-        _ => path.to_string(),
-    }
+    match p.parent() { Some(parent) if parent.file_name().and_then(|s| s.to_str()) == Some("config") => parent.to_string_lossy().into_owned(), _ => path.to_string() }
 }
 
 fn line_diag(path: &str, line: usize, code: &str, msg: impl Into<String>) -> Diagnostic {
@@ -178,8 +162,7 @@ pub fn read(path: &str, source: &str) -> Result<AxumIr, CompileError> {
         routes: Vec::new(),
         proxy_fallback: None,
         not_found: None,
-        statics: Vec::new(),
-        static_assets: Vec::new(),
+        statics: Vec::new(), static_assets: Vec::new(),
         emitted_binaries: BTreeMap::new(),
         serve_files: Vec::new(),
         embedded_files: Vec::new(),
@@ -204,10 +187,11 @@ pub fn read(path: &str, source: &str) -> Result<AxumIr, CompileError> {
         t7c: crate::ir_t7c::T7cConfig::default(),
         packs_cfg: crate::ir_packs::PacksConfig::default(),
         sanitizers: Vec::new(),
-        cable: None,
+        cable: None, pending_cable_channels: Vec::new(),
         turbo_frame_layout: None,
         pending_routes: Vec::new(),
         legacy_session: None,
+        cp5c: Default::default(),
     };
 
     let mut seen_types = BTreeSet::new();
@@ -231,13 +215,17 @@ pub fn read(path: &str, source: &str) -> Result<AxumIr, CompileError> {
                 port::apply_legacy_session(path, source, &child, &parsed.index, &mut ir)?;
             }
             "session" => ir.session = Some(controllers::parse_session_call(path, source, &child, &parsed.index)?),
-            "flash" => ir.flash = Some(controllers::parse_flash_call(path, source, &child, &parsed.index)?),
+            "flash" => { let spec = controllers::parse_flash_call(path, source, &child, &parsed.index, &mut ir)?; ir.flash = Some(spec); }
             "default_locale" => ir.html.options.default_locale = Some(controllers::parse_default_locale_call(path, source, &child)?),
             "controller" => controllers::parse_controller_call(path, source, &child, &parsed.index, &mut ir)?,
             "resources" => controllers::parse_resources_call(path, source, &child, &parsed.index, &mut ir, true, &controllers::ScopeCtx::default())?,
             "resource" => controllers::parse_resources_call(path, source, &child, &parsed.index, &mut ir, false, &controllers::ScopeCtx::default())?,
             "scope" => controllers::parse_scope_call(path, source, &child, &parsed.index, &mut ir, &controllers::ScopeCtx::default())?,
             "namespace" => controllers::parse_namespace_call(path, source, &child, &parsed.index, &mut ir, &controllers::ScopeCtx::default())?,
+            "constraints" => routes_rails::parse_constraints_call(path, source, &child, &parsed.index, &mut ir, &controllers::ScopeCtx::default())?,
+            "concerns" => routes_rails::parse_concerns_call(path, source, &child, &mut ir, &controllers::ScopeCtx::default(), None)?,
+            "shallow" => routes_rails::parse_shallow_call(path, source, &child, &parsed.index, &mut ir, &controllers::ScopeCtx::default())?,
+            "root" => routes_rails::parse_root_call(path, source, &child, &parsed.index, &mut ir, &controllers::ScopeCtx::default())?,
             "tls" => ir.hyper.tls = decl::parse_tls_call(path, source, &child)?,
             "use_layer" => ir.layers.push(parse_layer_call(path, source, raw)?),
             "database" => {
@@ -255,7 +243,7 @@ pub fn read(path: &str, source: &str) -> Result<AxumIr, CompileError> {
                 })?;
                 ir.sql.schema_path = Some(sp);
             }
-            "table" => {
+            "table" | "create_table" => {
                 let tbl = parse_table_call(path, source, &child, &parsed.index)?;
                 ir.sql.schema.get_or_insert_with(|| SchemaSpec::empty(path)).tables.push(tbl);
             }
@@ -264,8 +252,8 @@ pub fn read(path: &str, source: &str) -> Result<AxumIr, CompileError> {
                 ir.sql.schema.get_or_insert_with(|| SchemaSpec::empty(path)).virtual_tables.push(vt);
             }
             "record" => ir.sql.records.push(parse_record_call(path, source, &child, &parsed.index)?),
-            "model" => ir.sql.models.push(parse_model_call(path, source, &child, &parsed.index)?),
-            "serializer" => ir.sql.serializers.push(parse_serializer_call(path, source, &child, &parsed.index)?),
+            "concern" if routes_rails::is_routing_concern_call(path, &child) => routes_rails::parse_routing_concern_call(path, source, &child, &parsed.index, &mut ir)?,
+            "model" | "serializer" | "concern" | "expr" => model_ext::parse_top_decl(path, source, &child, &parsed.index, &mut ir.sql)?,
             "query" => ir.sql.queries.push(parse_query_call(path, source, &child, &parsed.index)?),
             "execute" => ir.sql.executes.push(parse_execute_call(path, source, &child, &parsed.index)?),
             "layout" => ir.html.layouts.push(html::parse_html_layout_call(path, source, &child, &parsed.index)?),
@@ -296,6 +284,9 @@ pub fn read(path: &str, source: &str) -> Result<AxumIr, CompileError> {
                 }
                 ir.params.push(p);
             }
+            "law" => cp5c::parse_law_call(path, source, &child, &parsed.index, &mut ir)?,
+            "helper" => helpers::parse_helper_call(path, source, &child, &parsed.index, &mut ir)?,
+            "application_controller" => cp5c::parse_application_controller_call(path, source, &child, &parsed.index, &mut ir)?,
             "get" | "post" | "put" | "patch" | "delete" | "head" | "options" => {
                 let method = HttpMethod::from_dsl(&child.name).expect("matched method");
                 controllers::parse_route_decl(path, source, method, &child, &parsed.index, &mut ir, &controllers::ScopeCtx::default())?;
@@ -319,6 +310,7 @@ pub fn read(path: &str, source: &str) -> Result<AxumIr, CompileError> {
             "cmd_fn" => ir.cmd_fns.push(decl::parse_cmd_fn_call(path, source, &child, &parsed.index)?),
             "rust_crate" => ir.rust_crates.push(decl::parse_rust_crate_call(path, source, &child, &parsed.index)?),
             "rust_file" => ir.rust_files.push(decl::parse_rust_file_call(path, source, &child, &parsed.index)?),
+            "use_bindings" => bindings::parse_use_bindings_decl(path, source, &child, &parsed, &parsed.index, &mut ir)?,
             "enum" => {
                 let spec = parse_tagged_enum_call(path, source, raw)?;
                 if !seen_types.insert(spec.name.clone()) {
@@ -347,16 +339,21 @@ pub fn read(path: &str, source: &str) -> Result<AxumIr, CompileError> {
     }
 
     let inline_view_count = if let Some(app_root) = fragments::resolve_app_root(path) {
+        cp5c::autoload_convention_tree(&app_root, &mut ir)?;
+        let pre_schema = ir.sql.schema_path.clone();
+        if pre_schema.is_some() { let anchor = sql_hydrate_anchor(path); hydrate_sql_ir(&anchor, &mut ir.sql)?; }
         fragments::load_use_dsl_fragments(&app_root, &mut ir, &mut seen_types)?;
-        if ir.has_sql() {
+        if ir.has_sql() && (pre_schema.is_none() || ir.sql.schema_path != pre_schema) {
             let anchor = sql_hydrate_anchor(path);
             hydrate_sql_ir(&anchor, &mut ir.sql)?;
         }
         let inline_count = ir.html.views.len();
         fragments::hydrate_disk_resources(&app_root, &mut ir)?;
+        storage_yaml::hydrate_storage_config(path, Some(&app_root), &mut ir)?;
         crate::propshaft::hydrate_assets(path, Some(&app_root), &mut ir)?;
         inline_count
     } else {
+        storage_yaml::hydrate_storage_config(path, None, &mut ir)?;
         ir.html.views.len()
     };
 
@@ -377,9 +374,11 @@ fn validate_and_analyze(
     }
 
     port::validate_proxy_fallback(path, ir)?;
+    routes_rails::validate_api_only(path, ir)?;
     controllers::validate_web_config(path, ir)?;
     packs::propagate_pending_route_packs(ir);
     controllers::lower_controllers_and_resources(path, ir)?;
+    cp5c::decorate_routes(path, ir)?;
     packs::apply_pack_mounts(path, ir)?;
     t7c::apply_pack_mounts_t7c(path, ir)?;
     auth::validate_auth_ir(path, source, ir)?;
@@ -389,6 +388,8 @@ fn validate_and_analyze(
         validate_layers(path, source, &ir.layers)?;
     }
     let model_effects = if ir.has_sql() {
+        model_ext::expand_model_concerns(&mut ir.sql);
+        hydrate_sti_tables(&mut ir.sql);
         let me = model::collect_route_model_queries(path, ir)?;
         validate_sql_ir(path, source, &ir.sql)?;
         me
@@ -406,17 +407,15 @@ fn validate_and_analyze(
     }
     sanitizer::validate_sanitizers(path, ir)?;
     cable::validate_cable(path, ir)?;
+    secret_check::check_secrets(path, source, ir)?;
+    helpers::validate_helpers(path, ir)?;
     if let Some(sym) = crate::ir_cable::binary_file_text_ref(ir) {
         return Err(CompileError::from_diagnostic(line_diag(path, 1, "E-AXUM-STATIC", format!("`file_text(:{sym})` cannot read binary file `{sym}`; use `file_path(:{sym})`").as_str())));
     }
 
     if ir.pure_dsl {
-        if let Some(cr) = ir.rust_crates.first() {
-            return Err(CompileError::from_diagnostic(line_diag(
-                path, cr.line, "E-PURE",
-                format!("`set :rust, :none` forbids `rust_crate \"{}\"` escape", cr.name),
-            )));
-        }
+        bindings::validate_pure_dsl_bindings(path, &ir)?;
+        if let Some(cr) = ir.rust_crates.first() { return Err(CompileError::from_diagnostic(line_diag(path, cr.line, "E-PURE", format!("`set :rust, :none` forbids `rust_crate \"{}\"` escape", cr.name)))); }
         if let Some(rf) = ir.rust_files.first() {
             return Err(CompileError::from_diagnostic(line_diag(
                 path, rf.line, "E-PURE",
@@ -497,6 +496,7 @@ fn validate_and_analyze(
     let queries = ir.sql.queries.clone();
     let executes = ir.sql.executes.clone();
     let cmd_names: Vec<String> = ir.cmd_fns.iter().map(|c| c.name.clone()).collect();
+    let secret_effects: Vec<Vec<Effect>> = ir.routes.iter().map(|r| crate::emit::secret_rt::route_secret_effects(ir, r)).collect();
     for (r_idx, route) in ir.routes.iter_mut().enumerate() {
         let mut effs = vec![Effect::Async, Effect::Net];
         if tls_active {
@@ -524,9 +524,11 @@ fn validate_and_analyze(
             effs.push(Effect::Io);
             effs.push(Effect::Extern);
         }
+        if let Some(se) = secret_effects.get(r_idx) { effs.extend(se.iter().copied()); }
         route.inferred_effects = normalize_effects(effs);
     }
 
+    jobs_validate::validate_jobs_and_later(path, ir)?;
     Ok(())
 }
 

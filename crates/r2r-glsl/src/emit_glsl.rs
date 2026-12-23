@@ -1,5 +1,9 @@
+use crate::glsl_keywords::{
+    decl_abi_type_and_name, decl_type_and_name, glsl_ident, glsl_type_name,
+};
 use crate::ir::{BinOp, CallKind, Expr, ExprKind, FnSpec, LiteralVal, ShaderIr, Stmt, VarKind};
 use crate::types::GlslType;
+use std::borrow::Cow;
 
 /// Format a floating-point literal so it is always valid in GLSL ES 3.00 and WGSL.
 pub fn format_float(val: f64) -> String {
@@ -127,7 +131,7 @@ impl<'a> GlslEmitter<'a> {
             };
             lines.push(format!(
                 "{flat}{qualifier} {};",
-                decl_type_and_name(&v.ty, &v.name)
+                decl_abi_type_and_name(&v.ty, &v.name)
             ));
         }
     }
@@ -135,7 +139,7 @@ impl<'a> GlslEmitter<'a> {
     fn emit_shared_decls(&self, lines: &mut Vec<String>) {
         if !self.shader.uniforms.is_empty() {
             for u in &self.shader.uniforms {
-                lines.push(format!("uniform {};", decl_type_and_name(&u.ty, &u.name)));
+                lines.push(format!("uniform {};", decl_abi_type_and_name(&u.ty, &u.name)));
             }
             lines.push(String::new());
         }
@@ -153,7 +157,7 @@ impl<'a> GlslEmitter<'a> {
 
         if !self.shader.structs.is_empty() {
             for s in &self.shader.structs {
-                lines.push(format!("struct {} {{", s.name));
+                lines.push(format!("struct {} {{", glsl_ident(&s.name)));
                 for f in &s.fields {
                     lines.push(format!("  {};", decl_type_and_name(&f.ty, &f.name)));
                 }
@@ -233,8 +237,8 @@ impl<'a> GlslEmitter<'a> {
             .collect();
         lines.push(format!(
             "{} {}({}) {{",
-            f.return_type.glsl_name(),
-            f.name,
+            glsl_type_name(&f.return_type),
+            glsl_ident(&f.name),
             params.join(", ")
         ));
         self.emit_stmts(&f.body, lines, 1, EmitStage::Fn, true);
@@ -297,8 +301,9 @@ impl<'a> GlslEmitter<'a> {
                 body,
             } => {
                 let op = if *inclusive { "<=" } else { "<" };
+                let v = glsl_ident(var);
                 lines.push(format!(
-                    "{pad}for (int {var} = {start_int}; {var} {op} {stop_int}; {var} += {step}) {{"
+                    "{pad}for (int {v} = {start_int}; {v} {op} {stop_int}; {v} += {step}) {{"
                 ));
                 self.emit_stmts(body, lines, indent + 1, stage, false);
                 lines.push(format!("{pad}}}"));
@@ -380,15 +385,17 @@ impl<'a> GlslEmitter<'a> {
                 LiteralVal::Int(v) => v.to_string(),
                 LiteralVal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
             },
-            ExprKind::Var { name, kind } => {
-                if *kind == VarKind::Builtin {
-                    match name.as_str() {
-                        "frag_coord" => "gl_FragCoord".to_string(),
-                        "front_facing" => "gl_FrontFacing".to_string(),
-                        "vertex_id" => "gl_VertexID".to_string(),
-                        other => other.to_string(),
-                    }
-                } else {
+            ExprKind::Var { name, kind } => match kind {
+                VarKind::Builtin => match name.as_str() {
+                    "frag_coord" => "gl_FragCoord".to_string(),
+                    "front_facing" => "gl_FrontFacing".to_string(),
+                    "vertex_id" => "gl_VertexID".to_string(),
+                    other => other.to_string(),
+                },
+                VarKind::Local | VarKind::Param | VarKind::InoutParam | VarKind::Const => {
+                    glsl_ident(name).into_owned()
+                }
+                VarKind::Uniform | VarKind::Varying | VarKind::Storage | VarKind::Workgroup => {
                     name.clone()
                 }
             }
@@ -433,14 +440,16 @@ impl<'a> GlslEmitter<'a> {
                 let rendered_args: Vec<String> =
                     args.iter().map(|a| self.emit_expr(a, 0)).collect();
                 let callee = match kind {
-                    CallKind::SafePow => "glsl_dsl_safe_pow",
-                    CallKind::SafeAtan => "glsl_dsl_safe_atan",
-                    CallKind::Builtin => match name.as_str() {
+                    CallKind::SafePow => Cow::Borrowed("glsl_dsl_safe_pow"),
+                    CallKind::SafeAtan => Cow::Borrowed("glsl_dsl_safe_atan"),
+                    CallKind::Builtin => Cow::Borrowed(match name.as_str() {
                         "dfdx" => "dFdx",
                         "dfdy" => "dFdy",
+                        "sample" => "texture",
                         other => other,
-                    },
-                    _ => name.as_str(),
+                    }),
+                    CallKind::UserFn | CallKind::StructCtor => glsl_ident(name),
+                    CallKind::Ctor => Cow::Borrowed(name.as_str()),
                 };
                 format!("{callee}({})", rendered_args.join(", "))
             }
@@ -449,7 +458,7 @@ impl<'a> GlslEmitter<'a> {
                 components,
             } => format!("{}.{components}", self.wrap_postfix(receiver)),
             ExprKind::FieldAccess { receiver, field } => {
-                format!("{}.{field}", self.wrap_postfix(receiver))
+                format!("{}.{}", self.wrap_postfix(receiver), glsl_ident(field))
             }
             ExprKind::Index { receiver, index } => {
                 format!(
@@ -461,9 +470,9 @@ impl<'a> GlslEmitter<'a> {
             ExprKind::ArrayLiteral { elements } => {
                 let elems: Vec<String> = elements.iter().map(|e| self.emit_expr(e, 0)).collect();
                 if let GlslType::Array(ref elem_ty, size) = expr.ty {
-                    format!("{}[{size}]({})", elem_ty.glsl_name(), elems.join(", "))
+                    format!("{}[{size}]({})", glsl_type_name(elem_ty), elems.join(", "))
                 } else {
-                    format!("{}({})", expr.ty.glsl_name(), elems.join(", "))
+                    format!("{}({})", glsl_type_name(&expr.ty), elems.join(", "))
                 }
             }
         }
@@ -561,14 +570,6 @@ impl<'a> GlslEmitter<'a> {
             }
             ExprKind::Literal(_) | ExprKind::Var { .. } => {}
         }
-    }
-}
-
-fn decl_type_and_name(ty: &GlslType, name: &str) -> String {
-    if let GlslType::Array(elem, size) = ty {
-        format!("{} {name}[{size}]", elem.glsl_name())
-    } else {
-        format!("{} {name}", ty.glsl_name())
     }
 }
 

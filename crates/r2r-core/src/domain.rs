@@ -155,6 +155,11 @@ pub trait Domain: Send + Sync {
     fn check(&self, path: &str, source: &str) -> Result<(), CompileError>;
     fn emit(&self, path: &str, source: &str) -> Result<BTreeMap<String, String>, CompileError>;
 
+    /// Optional non-blocking style/idiom linter returning `Severity::Warning` diagnostics.
+    fn lint(&self, _path: &str, _source: &str) -> Vec<Diagnostic> {
+        Vec::new()
+    }
+
     /// Runs semantic checking with profiling and produces a domain reflection table.
     fn compile_check(
         &self,
@@ -216,6 +221,35 @@ pub trait Domain: Send + Sync {
     > {
         let (reflection, files) = self.compile_emit(path, source, profiler)?;
         Ok((reflection, files, BTreeMap::new()))
+    }
+
+    /// Runs policy-aware semantic checking with profiling and produces a domain reflection table.
+    fn compile_check_with_policy(
+        &self,
+        path: &str,
+        source: &str,
+        _policy: &CompilePolicy,
+        profiler: &mut Profiler,
+    ) -> Result<ReflectionTable, CompileError> {
+        self.compile_check(path, source, profiler)
+    }
+
+    /// Runs policy-aware semantic checking and code emission with profiling.
+    fn compile_emit_with_binaries_and_policy(
+        &self,
+        path: &str,
+        source: &str,
+        _policy: &CompilePolicy,
+        profiler: &mut Profiler,
+    ) -> Result<
+        (
+            ReflectionTable,
+            BTreeMap<String, String>,
+            BTreeMap<String, Vec<u8>>,
+        ),
+        CompileError,
+    > {
+        self.compile_emit_with_binaries(path, source, profiler)
     }
 }
 
@@ -352,6 +386,15 @@ impl DomainRegistry {
         })
     }
 
+    /// Runs non-blocking domain lint rules, returning `Severity::Warning` diagnostics.
+    pub fn lint_unit(&self, path: &str, source: &str) -> Vec<Diagnostic> {
+        let mut profiler = Profiler::new(path, source.len());
+        match self.resolve_domain(path, source, &mut profiler) {
+            Ok(domain) => domain.lint(path, source),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Runs the full check pipeline (root detection, domain check, reflection, invariants, profiling).
     pub fn check_unit(
         &self,
@@ -362,7 +405,7 @@ impl DomainRegistry {
     ) -> Result<CompiledUnit, CompileError> {
         let mut profiler = Profiler::new(path, source.len());
         let domain = self.resolve_domain(path, source, &mut profiler)?;
-        let reflection = domain.compile_check(path, source, &mut profiler)?;
+        let reflection = domain.compile_check_with_policy(path, source, policy, &mut profiler)?;
         let files = BTreeMap::new();
         profiler.time("invariants", || suite.run(&reflection, &files, policy))?;
         let profile = profiler.finish(domain.name(), 0, 0);
@@ -380,7 +423,7 @@ impl DomainRegistry {
         let mut profiler = Profiler::new(path, source.len());
         let domain = self.resolve_domain(path, source, &mut profiler)?;
         let (reflection, files, binary_files) =
-            domain.compile_emit_with_binaries(path, source, &mut profiler)?;
+            domain.compile_emit_with_binaries_and_policy(path, source, policy, &mut profiler)?;
         profiler.time("invariants", || suite.run(&reflection, &files, policy))?;
         let emitted_lines: usize = files.values().map(|c| c.lines().count()).sum();
         let profile = profiler.finish(
@@ -586,5 +629,59 @@ mod tests {
             .emit_unit("calc.rbst", src, &policy, &suite)
             .unwrap_err();
         assert_eq!(inv_err.diagnostics[0].code.as_deref(), Some("E-INV-ARTIFACT"));
+    }
+
+    struct PolicyObservingDomain;
+
+    impl Domain for PolicyObservingDomain {
+        fn root_keyword(&self) -> &'static str { "cli" }
+        fn domain(&self) -> &'static str { "terminal" }
+        fn name(&self) -> &'static str { "r2r-policy-obs" }
+        fn check(&self, _path: &str, _source: &str) -> Result<(), CompileError> { Ok(()) }
+        fn emit(&self, _path: &str, _source: &str) -> Result<BTreeMap<String, String>, CompileError> {
+            Ok(BTreeMap::new())
+        }
+        fn compile_check_with_policy(
+            &self,
+            path: &str,
+            source: &str,
+            policy: &CompilePolicy,
+            profiler: &mut Profiler,
+        ) -> Result<ReflectionTable, CompileError> {
+            let mut table = self.compile_check(path, source, profiler)?;
+            table.unit_name = format!("release={}:fips={}", policy.release, policy.fips_strict);
+            table.fips_strict = policy.fips_strict;
+            Ok(table.with_computed_fp())
+        }
+        fn compile_emit_with_binaries_and_policy(
+            &self,
+            path: &str,
+            source: &str,
+            policy: &CompilePolicy,
+            profiler: &mut Profiler,
+        ) -> Result<(ReflectionTable, BTreeMap<String, String>, BTreeMap<String, Vec<u8>>), CompileError> {
+            let table = self.compile_check_with_policy(path, source, policy, profiler)?;
+            let mut files = BTreeMap::new();
+            files.insert("policy.txt".to_string(), format!("release={},fips={}\n", policy.release, policy.fips_strict));
+            Ok((table, files, BTreeMap::new()))
+        }
+    }
+
+    #[test]
+    fn domain_registry_forwards_compile_policy_to_check_and_emit_hooks() {
+        let mut reg = DomainRegistry::new();
+        reg.register(Box::new(PolicyObservingDomain)).unwrap();
+        let src = "cli \"obs\", version: \"0.1.0\" do\nend\n";
+        let suite = InvariantSuite::default_universal();
+        let strict_release = CompilePolicy {
+            release: true,
+            fips_strict: true,
+            ..CompilePolicy::default()
+        };
+        let checked = reg.check_unit("obs.rbst", src, &strict_release, &suite).unwrap();
+        assert_eq!(checked.reflection.unit_name, "release=true:fips=true");
+        let emitted = reg.emit_unit("obs.rbst", src, &strict_release, &suite).unwrap();
+        assert_eq!(emitted.reflection.unit_name, "release=true:fips=true");
+        assert_eq!(emitted.files["policy.txt"], "release=true,fips=true\n");
     }
 }

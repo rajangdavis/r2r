@@ -157,7 +157,7 @@ fn type_schema_map(ty: &Type, ir: &McpIr) -> Value {
         Type::Opaque(name) if name == "Json::Value" || name == "serde_json::Value" => {
             // Unrestricted JSON value: empty schema accepts any valid JSON.
         }
-        Type::Opaque(_) | Type::Result(_, _) => {
+        Type::Opaque(_) | Type::Secret(_) | Type::Result(_, _) => {
             obj.insert("type".to_string(), Value::String("object".to_string()));
         }
         Type::Nil | Type::Unit => {

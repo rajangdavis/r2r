@@ -66,6 +66,7 @@ pub fn read(path: &str, source: &str) -> Result<ZeroCoreIr, CompileError> {
         allow_float: false,
         uses_math: false,
         uses_crypto: false,
+        uses_secret: false,
         consts: Vec::new(),
         enums: Vec::new(),
         bitflags: Vec::new(),
@@ -154,6 +155,10 @@ pub fn read(path: &str, source: &str) -> Result<ZeroCoreIr, CompileError> {
         }
     }
 
+    if crate::secret_check::ir_contains_secret(&ir) {
+        ir.uses_secret = true;
+        ir.uses_crypto = true;
+    }
     lower_all_bodies(&parsed, &mut ir, inv_blocks, step_blocks, fn_blocks, law_blocks)?;
     Ok(ir)
 }
@@ -245,11 +250,12 @@ fn lower_all_bodies(
             is_invariant: true,
             return_label: None,
         };
-        let (code, used_math, used_crypto) = lower_block_ex(&ctx, &blk)?;
-        ir.uses_math |= used_math;
-        ir.uses_crypto |= used_crypto;
+        let lb = lower_block_ex(&ctx, &blk)?;
+        ir.uses_math |= lb.uses_math;
+        ir.uses_crypto |= lb.uses_crypto || lb.uses_secret;
+        ir.uses_secret |= lb.uses_secret;
         ir.states[st_idx].invariants[inv_idx].param_name = self_param;
-        ir.states[st_idx].invariants[inv_idx].body_rust = code;
+        ir.states[st_idx].invariants[inv_idx].body_rust = lb.code;
     }
 
     for (step_idx, blk) in step_blocks {
@@ -288,11 +294,14 @@ fn lower_all_bodies(
             is_invariant: false,
             return_label: Some("'__zero_body"),
         };
-        let (code, used_math, used_crypto) = lower_block_ex(&ctx, &blk)?;
-        ir.uses_math |= used_math;
-        ir.uses_crypto |= used_crypto;
+        let lb = lower_block_ex(&ctx, &blk)?;
+        ir.uses_math |= lb.uses_math;
+        ir.uses_crypto |= lb.uses_crypto || lb.uses_secret;
+        ir.uses_secret |= lb.uses_secret;
         ir.steps[step_idx].state_param_name = self_name;
-        ir.steps[step_idx].body_rust = code;
+        ir.steps[step_idx].body_rust = lb.code;
+        ir.steps[step_idx].effect_mask = lb.effect_mask | crate::secret_check::sig_effect_mask(&snapshot.steps[step_idx].params, snapshot.steps[step_idx].returns.as_ref());
+        ir.steps[step_idx].callees = lb.callees;
     }
 
     for (fn_idx, blk) in fn_blocks {
@@ -325,10 +334,13 @@ fn lower_all_bodies(
             is_invariant: false,
             return_label: None,
         };
-        let (code, used_math, used_crypto) = lower_block_ex(&ctx, &blk)?;
-        ir.uses_math |= used_math;
-        ir.uses_crypto |= used_crypto;
-        ir.fns[fn_idx].body_rust = code;
+        let lb = lower_block_ex(&ctx, &blk)?;
+        ir.uses_math |= lb.uses_math;
+        ir.uses_crypto |= lb.uses_crypto || lb.uses_secret;
+        ir.uses_secret |= lb.uses_secret;
+        ir.fns[fn_idx].body_rust = lb.code;
+        ir.fns[fn_idx].effect_mask = lb.effect_mask | crate::secret_check::sig_effect_mask(&snapshot.fns[fn_idx].params, snapshot.fns[fn_idx].returns.as_ref());
+        ir.fns[fn_idx].callees = lb.callees;
     }
 
     for (law_idx, blk) in law_blocks {
@@ -361,10 +373,13 @@ fn lower_all_bodies(
             is_invariant: false,
             return_label: Some("'__zero_body"),
         };
-        let (code, used_math, used_crypto) = lower_block_ex(&ctx, &blk)?;
-        ir.uses_math |= used_math;
-        ir.uses_crypto |= used_crypto;
-        ir.laws[law_idx].body_rust = code;
+        let lb = lower_block_ex(&ctx, &blk)?;
+        ir.uses_math |= lb.uses_math;
+        ir.uses_crypto |= lb.uses_crypto || lb.uses_secret;
+        ir.uses_secret |= lb.uses_secret;
+        ir.laws[law_idx].body_rust = lb.code;
+        ir.laws[law_idx].effect_mask = lb.effect_mask;
+        ir.laws[law_idx].callees = lb.callees;
     }
 
     Ok(())

@@ -118,7 +118,8 @@ fn lower_tx_stmt(
         if already_bound {
             return Some((format!("{pad}{ident} = {rhs};\n"), false));
         }
-        let (rl, wl) = (has_read_in(rest, &name), has_write_in(rest, &name));
+        let rl = has_read_in(rest, &name);
+        let wl = has_write_in(rest, &name) || crate::emit::body_model_dirty::has_mutating_method_call(rest, &name);
         let binding = if !rl && !wl { format!("_{ident}") } else if wl { format!("mut {ident}") } else { ident };
         return Some((format!("{pad}let {binding} = {rhs};\n"), false));
     }
@@ -144,6 +145,9 @@ fn lower_tx_stmt(
     if let Some(call) = stmt.as_call_node() {
         if let Some(raised) = try_lower_raise_stmt(ctx, &call, env, &pad) {
             return Some((raised, true));
+        }
+        if let Some(dirty) = crate::emit::body_model_dirty::try_lower_dirty_stmt(ctx, &call, env, &pad) {
+            return Some((dirty, false));
         }
         if let Some(expr) = try_lower_db_call(ctx, &call, env).or_else(|| try_lower_model_expr(ctx, &call, env)) {
             return Some((format!("{pad}let _ = {};\n", expr.code), false));
@@ -195,9 +199,61 @@ fn lower_tx_if(
     Some((out, false))
 }
 
-fn wrap_tx_body(adapter: SqlAdapter, body: &str, is_unit: bool, indent: usize) -> String {
+fn wrap_tx_body(adapter: SqlAdapter, body: &str, is_unit: bool, indent: usize, callbacks: bool) -> String {
     let pad = " ".repeat(indent);
     let ret_ty = if is_unit { "Result<(), String>" } else { "Result<_, String>" };
+    if callbacks {
+        let flush = format!("{pad}            for __cb in __post_commit.drain(..) {{ if let Err(e) = crate::model_methods::run_post_commit(&db, __cb).await {{ return {ERR_500}; }} }}");
+        let flush_rb = format!("{pad}            for __cb in __post_rollback.drain(..) {{ let _ = crate::model_methods::run_post_rollback(&db, __cb).await; }}");
+        let mut out = String::new();
+        let _ = writeln!(out, "{{");
+        let _ = writeln!(out, "{pad}    let mut __post_commit: Vec<crate::model_methods::PostCommit> = Vec::new();");
+        let _ = writeln!(out, "{pad}    let mut __post_rollback: Vec<crate::model_methods::PostRollback> = Vec::new();");
+        match adapter {
+            SqlAdapter::Sqlite => {
+                let _ = writeln!(out, "{pad}    let __tx_out = match db.with_tx(|__tx| -> {ret_ty} {{");
+                out.push_str(body);
+                let _ = writeln!(out, "{pad}    }}) {{");
+                let _ = writeln!(out, "{pad}        Ok(__v) => {{");
+                let _ = writeln!(out, "{flush}");
+                let _ = writeln!(out, "{pad}            __v");
+                let _ = writeln!(out, "{pad}        }}");
+                let _ = writeln!(out, "{pad}        Err(e) => {{");
+                let _ = writeln!(out, "{flush_rb}");
+                let _ = writeln!(out, "{pad}            return {ERR_500};");
+                let _ = writeln!(out, "{pad}        }}");
+                let _ = writeln!(out, "{pad}    }};");
+                let _ = writeln!(out, "{pad}    __tx_out");
+            }
+            SqlAdapter::Mysql | SqlAdapter::Postgres => {
+                let _ = writeln!(out, "{pad}    let __tx_out = match {{");
+                let _ = writeln!(out, "{pad}        let mut __tx = match db.begin_tx().await {{ Ok(t) => t, Err(e) => return {ERR_500} }};");
+                let _ = writeln!(out, "{pad}        let __tx_res: {ret_ty} = async {{");
+                out.push_str(body);
+                let _ = writeln!(out, "{pad}        }}.await;");
+                let _ = writeln!(out, "{pad}        match __tx_res {{");
+                let _ = writeln!(out, "{pad}            Ok(__v) => match __tx.commit().await {{");
+                let _ = writeln!(out, "{pad}                Ok(()) => {{");
+                let _ = writeln!(out, "{flush}");
+                let _ = writeln!(out, "{pad}                    Ok(__v)");
+                let _ = writeln!(out, "{pad}                }}");
+                let _ = writeln!(out, "{pad}                Err(e) => Err(format!(\"tx commit: {{e}}\")),");
+                let _ = writeln!(out, "{pad}            }},");
+                let _ = writeln!(out, "{pad}            Err(__e) => {{ let _ = __tx.rollback().await; Err(__e) }}");
+                let _ = writeln!(out, "{pad}        }}");
+                let _ = writeln!(out, "{pad}    }} {{");
+                let _ = writeln!(out, "{pad}        Ok(__v) => __v,");
+                let _ = writeln!(out, "{pad}        Err(e) => {{");
+                let _ = writeln!(out, "{flush_rb}");
+                let _ = writeln!(out, "{pad}            return {ERR_500};");
+                let _ = writeln!(out, "{pad}        }}");
+                let _ = writeln!(out, "{pad}    }};");
+                let _ = writeln!(out, "{pad}    __tx_out");
+            }
+        }
+        let _ = writeln!(out, "{pad}}}");
+        return out;
+    }
     match adapter {
         SqlAdapter::Sqlite => {
             let ok_arm = if is_unit { "Ok(()) => {}" } else { "Ok(v) => v," };
@@ -256,7 +312,8 @@ fn lower_tx_core(
     if !ended_with_ok_or_diverge {
         let _ = writeln!(body, "{}Ok(())", " ".repeat(inner_indent));
     }
-    let code = wrap_tx_body(adapter, &body, is_unit, indent);
+    let callbacks = crate::emit::model_behavior::ir_has_model_behavior(ctx.ir);
+    let code = wrap_tx_body(adapter, &body, is_unit, indent, callbacks);
     Some((code, if is_unit { VarType::Unit } else { ty }))
 }
 
@@ -266,6 +323,9 @@ pub(crate) fn try_lower_tx_expr(
     call: &ruby_prism::CallNode<'_>,
     env: &BTreeMap<String, VarType>,
 ) -> Option<Expr> {
+    if let Some(ex) = crate::emit::cp5c_body::try_lower_sql_call(ctx, call, env) {
+        return Some(ex);
+    }
     let (code, ty) = lower_tx_core(ctx, call, env, 4, true)?;
     Some(Expr { code, ty, is_str_lit: false })
 }

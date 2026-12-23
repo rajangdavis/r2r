@@ -1,4 +1,8 @@
-use crate::boundary::{build_boundary_lock, verify_against_lock, BoundaryLock};
+use crate::boundary::{
+    build_boundary_lock_with_context, check_sibling_boundary_lock, discover_lock_context,
+    BoundaryLock, BoundaryLockContext,
+};
+use crate::boundary_verify::lock_dir_for_path;
 use crate::ir::{
     normalize_dsl, ComposeIr, ContractType, PartKind, PartSpec, ResolveAction, ShapeField,
     TakesCheck, Transport,
@@ -9,9 +13,8 @@ use crate::reader_shapes::{
 };
 use r2r_core::prism_util::{as_symbol_or_string, looks_like_nsh_source, normalize_nsh_when, parse_source, top_level_calls};
 use r2r_core::r2r_zero::EffectMask;
-use r2r_core::{CompileError, Effect};
+use r2r_core::{CompileError, CompilePolicy, Effect};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
 
 /// One operation exposed by a part (from its DSL file or external contract).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -132,6 +135,11 @@ fn effects_to_mask(effects: &[Effect]) -> EffectMask {
 
 /// Analyze and validate all structural, transport, K14 capability, and boundary.lock invariants.
 pub fn analyze(ir: &ComposeIr) -> Result<AnalyzedCompose, CompileError> {
+    analyze_with_policy(ir, &CompilePolicy::default())
+}
+
+/// Analyze and validate all structural, transport, K14 capability, and policy-gated boundary.lock invariants.
+pub fn analyze_with_policy(ir: &ComposeIr, policy: &CompilePolicy) -> Result<AnalyzedCompose, CompileError> {
     let mut parts = BTreeMap::new();
     for part in &ir.parts {
         parts.insert(part.name.clone(), analyze_part(ir, part)?);
@@ -193,25 +201,13 @@ pub fn analyze(ir: &ComposeIr) -> Result<AnalyzedCompose, CompileError> {
     check_direct_cycles(ir, &links)?;
     crate::laws::check(ir, &links, entry_part.as_deref())?;
 
-    let boundary_lock = build_boundary_lock(ir, &links);
-    if !ir.path.is_empty() {
-        let lock_dir = Path::new(&ir.path)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let lock_path = lock_dir.join("boundary.lock");
-        if lock_path.exists() {
-            let existing = std::fs::read_to_string(&lock_path).map_err(|e| {
-                diag_at_line(
-                    &ir.path,
-                    ir.line,
-                    "E-COMPOSE-BOUNDARY-LOCK",
-                    format!("failed to read '{}': {e}", lock_path.display()),
-                )
-            })?;
-            verify_against_lock(&boundary_lock, &existing)?;
-        }
-    }
+    let ctx = if ir.path.is_empty() {
+        BoundaryLockContext::default()
+    } else {
+        discover_lock_context(lock_dir_for_path(&ir.path))?
+    };
+    let boundary_lock = build_boundary_lock_with_context(ir, &links, &ctx);
+    check_sibling_boundary_lock(ir, &boundary_lock, policy)?;
 
     Ok(AnalyzedCompose {
         parts,

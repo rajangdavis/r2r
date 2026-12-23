@@ -1,5 +1,5 @@
 use crate::body::strip_outer_parens;
-use crate::emit_crypto::emit_crypto_module;
+use crate::emit_crypto::{emit_crypto_module, emit_secret_bytes_type};
 use crate::emit_math::emit_math_module;
 use crate::emit_verify::{emit_kani_module, emit_laws_test};
 use crate::ir::{
@@ -26,7 +26,7 @@ pub fn files(ir: &ZeroCoreIr) -> BTreeMap<String, String> {
 /// Returns `true` when `ir` uses only pure narrow-waist `r2r-ir` constructs
 /// (no specialized `Math` / `Crypto` intrinsics or `bitflags` helpers).
 pub fn is_pure_ir_compatible(ir: &ZeroCoreIr) -> bool {
-    !ir.uses_math && !ir.uses_crypto && ir.bitflags.is_empty() && ir.frames.is_empty()
+    !ir.uses_math && !ir.uses_crypto && !ir.uses_secret && ir.bitflags.is_empty() && ir.frames.is_empty()
 }
 
 /// Converged Tier-1 IR-backed emission path for Zero-Core specs.
@@ -204,18 +204,35 @@ fn trim_unused_mut_in_stmts(stmts: &mut [IrStmt]) {
 
 fn emit_cargo_toml(ir: &ZeroCoreIr) -> String {
     let pkg_name = crate_ident(&ir.name);
+    let crypto_section = if ir.uses_crypto || ir.uses_secret {
+        concat!(
+            "[features]\n",
+            "default = [\"ct-barriers\"]\n",
+            "ct-barriers = [\"dep:subtle\", \"dep:zeroize\"]\n\n",
+            "[dependencies]\n",
+            "subtle = { version = \"2\", default-features = false, optional = true }\n",
+            "zeroize = { version = \"1\", default-features = false, optional = true }\n\n",
+        )
+    } else {
+        "[dependencies]\n\n"
+    };
+    let check_cfg = if ir.uses_crypto || ir.uses_secret {
+        r#"['cfg(kani)', 'cfg(feature, values("ct-barriers"))']"#
+    } else {
+        "['cfg(kani)']"
+    };
     format!(
         "[package]\n\
          name = \"{pkg_name}\"\n\
          version = \"{}\"\n\
          edition = \"2021\"\n\n\
-         [dependencies]\n\n\
+         {crypto_section}\
          [profile.release]\n\
          overflow-checks = true\n\
          lto = true\n\
          panic = \"abort\"\n\n\
          [lints.rust]\n\
-         unexpected_cfgs = {{ level = \"warn\", check-cfg = ['cfg(kani)'] }}\n",
+         unexpected_cfgs = {{ level = \"warn\", check-cfg = {check_cfg} }}\n",
         ir.version
     )
 }
@@ -230,8 +247,11 @@ fn emit_lib_rs(ir: &ZeroCoreIr) -> String {
     if ir.uses_math {
         out.push_str(emit_math_module());
     }
-    if ir.uses_crypto {
+    if ir.uses_crypto || ir.uses_secret {
         out.push_str(emit_crypto_module());
+    }
+    if ir.uses_secret {
+        out.push_str(emit_secret_bytes_type());
     }
 
     for c in &ir.consts {
@@ -298,6 +318,25 @@ fn emit_lib_rs(ir: &ZeroCoreIr) -> String {
     out
 }
 
+fn state_contains_secret<'a>(ir: &'a ZeroCoreIr, st: &'a ZeroState, seen: &mut BTreeSet<&'a str>) -> bool {
+    if !seen.insert(st.name.as_str()) {
+        return false;
+    }
+    for f in &st.fields {
+        if f.ty.contains_secret() {
+            return true;
+        }
+        if let ZeroType::Named(ref n) = f.ty {
+            if let Some(sub) = ir.states.iter().find(|s| s.name == *n) {
+                if state_contains_secret(ir, sub, seen) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn state_contains_float<'a>(ir: &'a ZeroCoreIr, st: &'a ZeroState, seen: &mut BTreeSet<&'a str>) -> bool {
     if !seen.insert(st.name.as_str()) {
         return false;
@@ -318,8 +357,11 @@ fn state_contains_float<'a>(ir: &'a ZeroCoreIr, st: &'a ZeroState, seen: &mut BT
 }
 
 fn emit_state(out: &mut String, ir: &ZeroCoreIr, st: &ZeroState) {
+    let mut seen_sec = BTreeSet::new();
     let mut seen = BTreeSet::new();
-    let derive = if state_contains_float(ir, st, &mut seen) {
+    let derive = if state_contains_secret(ir, st, &mut seen_sec) {
+        "#[derive(Debug, Clone)]"
+    } else if state_contains_float(ir, st, &mut seen) {
         "#[derive(Debug, Clone, Copy, PartialEq)]"
     } else {
         "#[derive(Debug, Clone, Copy, PartialEq, Eq)]"

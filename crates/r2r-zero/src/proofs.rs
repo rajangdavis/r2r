@@ -27,30 +27,33 @@ mod kani_proofs {
             assert_eq!(re_len, used);
             assert_eq!(&re[..re_len], &raw[..used]);
         }
+        kani::cover!(true, "non-vacuous kani harness proof_uleb128_roundtrip_and_canonical");
     }
 
     #[kani::proof]
     fn proof_r2r1_frame_roundtrip_and_panic_free() {
         let flags: u8 = kani::any();
-        let payload: [u8; 16] = kani::any();
+        let payload: [u8; 136] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 16);
+        kani::assume(len <= 136);
 
-        let mut frame = [0u8; 32];
+        let mut frame = [0u8; 152];
         let written = encode_r2r1_frame(flags, &payload[..len], &mut frame).expect("frame fits");
         let (dec_flags, dec_payload, consumed) =
             decode_r2r1_frame(&frame[..written]).expect("valid frame decodes");
         assert_eq!(dec_flags, flags);
         assert_eq!(dec_payload, &payload[..len]);
         assert_eq!(consumed, written);
+        kani::cover!(len >= 128, "r2r1 frame exercises multi-byte varint payload >= 128B");
 
-        let arbitrary: [u8; 24] = kani::any();
+        let arbitrary: [u8; 144] = kani::any();
         let alen: usize = kani::any();
-        kani::assume(alen <= 24);
+        kani::assume(alen <= 144);
         if let Ok((_, slice, used)) = decode_r2r1_frame(&arbitrary[..alen]) {
             assert!(used <= alen);
             assert!(slice.len() < used);
         }
+        kani::cover!(true, "non-vacuous kani harness proof_r2r1_frame_roundtrip_and_panic_free");
     }
 
     #[kani::proof]
@@ -82,6 +85,7 @@ mod kani_proofs {
                 assert_eq!(rx.accept_remote(s2), Ok(()));
             }
         }
+        kani::cover!(true, "non-vacuous kani harness proof_otp_cursor_strict_monotonicity_and_no_reuse");
     }
 
     #[kani::proof]
@@ -101,6 +105,7 @@ mod kani_proofs {
             assert!(!a.has_side_effect() || b.has_side_effect());
             assert!(!a.is_impure_for_law() || b.is_impure_for_law());
         }
+        kani::cover!(true, "non-vacuous kani harness proof_effect_mask_lattice_laws");
     }
 
     #[kani::proof]
@@ -115,6 +120,21 @@ mod kani_proofs {
         h.update(&data[..split]);
         h.update(&data[split..len]);
         assert_eq!(h.finalize(), sha256(&data[..len]));
+        kani::cover!(true, "non-vacuous kani harness proof_sha256_streaming_split_invariance");
+    }
+
+    #[kani::proof]
+    fn proof_branchless_hex_matches_ascii_lowercase() {
+        let digest: [u8; 32] = kani::any();
+        let idx: usize = kani::any();
+        kani::assume(idx < 32);
+        let hex = crate::sha256::format_hex32(&digest);
+        let b = digest[idx];
+        let hi = b >> 4;
+        let lo = b & 0x0f;
+        assert_eq!(hex[idx * 2], if hi < 10 { b'0' + hi } else { b'a' + (hi - 10) });
+        assert_eq!(hex[idx * 2 + 1], if lo < 10 { b'0' + lo } else { b'a' + (lo - 10) });
+        kani::cover!(true, "non-vacuous kani harness proof_branchless_hex_matches_ascii_lowercase");
     }
 }
 
@@ -130,17 +150,25 @@ mod tests {
     };
 
     #[test]
-    fn test_effect_mask_exhaustive_all_2048_states() {
+    fn test_effect_mask_exhaustive_all_8192_states() {
         let limit: u16 = 1 << EFFECT_COUNT;
-        assert_eq!(limit, 2048);
+        assert_eq!(limit, 8192);
         assert_eq!(EffectMask::PROC.bits(), 1 << 10);
+        assert_eq!(EffectMask::SECRET.bits(), 1 << 11);
+        assert_eq!(EffectMask::CONSTANT_TIME.bits(), 1 << 12);
         assert!(EffectMask::PROC.has_side_effect());
         assert!(EffectMask::PROC.is_impure_for_law());
+        assert!(!EffectMask::SECRET.is_pure());
+        assert!(!EffectMask::SECRET.has_side_effect());
+        assert!(!EffectMask::SECRET.is_impure_for_law());
+        assert!(!EffectMask::CONSTANT_TIME.is_pure());
+        assert!(!EffectMask::CONSTANT_TIME.has_side_effect());
+        assert!(!EffectMask::CONSTANT_TIME.is_impure_for_law());
 
         for a_bits in 0..limit {
             let a = EffectMask::from_bits_truncate(a_bits);
             assert_eq!(a.bits(), a_bits);
-            assert_eq!(EffectMask::from_bits_truncate(a_bits | 0xF800), a);
+            assert_eq!(EffectMask::from_bits_truncate(a_bits | 0xE000), a);
             assert_eq!(a.is_pure(), a_bits == 0);
             assert_eq!(a.count(), a_bits.count_ones());
             assert_eq!(a.union(EffectMask::EMPTY), a);
@@ -517,5 +545,28 @@ mod tests {
             Err(OtpError::PadExhausted)
         );
         assert_eq!(rx.next_offset(), 12);
+    }
+
+    #[test]
+    fn test_branchless_hex_exhaustive_all_256_bytes() {
+        const REF: &[u8; 16] = b"0123456789abcdef";
+        for chunk in 0u8..8 {
+            let mut d32 = [0u8; 32];
+            for i in 0..32 { d32[i] = chunk * 32 + (i as u8); }
+            let h32 = format_hex32(&d32);
+            for i in 0..32 {
+                assert_eq!(h32[i * 2], REF[(d32[i] >> 4) as usize]);
+                assert_eq!(h32[i * 2 + 1], REF[(d32[i] & 0x0f) as usize]);
+            }
+        }
+        for chunk in 0u16..6 {
+            let mut d48 = [0u8; 48];
+            for i in 0..48 { d48[i] = ((chunk * 48 + (i as u16)) & 0xff) as u8; }
+            let h48 = format_hex48(&d48);
+            for i in 0..48 {
+                assert_eq!(h48[i * 2], REF[(d48[i] >> 4) as usize]);
+                assert_eq!(h48[i * 2 + 1], REF[(d48[i] & 0x0f) as usize]);
+            }
+        }
     }
 }

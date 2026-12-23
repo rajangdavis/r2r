@@ -266,7 +266,7 @@ pub fn emit_bindings_rs(ir: &UiIr) -> String {
         }
         for bfn in &pure_fns {
             let params = format_binding_params(&bfn.params);
-            let ret = bfn.returns.map_or("()", BindingTy::rust_type);
+            let ret = bfn.returns.as_ref().map_or_else(|| "()".to_string(), BindingTy::rust_type);
             let _ = writeln!(out, "    pub fn {}({params}) -> {ret} {{", bfn.name);
             let _ = writeln!(out, "        {}", bfn.rust);
             let _ = writeln!(out, "    }}");
@@ -277,7 +277,7 @@ pub fn emit_bindings_rs(ir: &UiIr) -> String {
             let wrap = spec.wrapper_name(&bfn.name);
             let params = format_binding_params(&bfn.params);
             let args: Vec<&str> = bfn.params.iter().map(|p| p.name.as_str()).collect();
-            let ret = bfn.returns.map_or("()", BindingTy::rust_type);
+            let ret = bfn.returns.as_ref().map_or_else(|| "()".to_string(), BindingTy::rust_type);
             let _ = writeln!(out, "pub fn {wrap}({params}) -> {ret} {{");
             let _ = writeln!(out, "    {mod_snake}::{}({})", bfn.name, args.join(", "));
             let _ = writeln!(out, "}}\n");
@@ -289,14 +289,7 @@ pub fn emit_bindings_rs(ir: &UiIr) -> String {
 fn format_binding_params(params: &[crate::bindings::BindingParam]) -> String {
     params
         .iter()
-        .map(|p| {
-            let rty = match p.ty {
-                BindingTy::String => "&str",
-                BindingTy::StringList => "&[String]",
-                other => other.rust_type(),
-            };
-            format!("{}: {rty}", p.name)
-        })
+        .map(|p| format!("{}: {}", p.name, p.ty.rust_param_type()))
         .collect::<Vec<_>>()
         .join(", ")
 }

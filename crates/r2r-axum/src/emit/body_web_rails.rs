@@ -31,6 +31,8 @@ pub(crate) fn body_uses_rails_or_cable(b: &str) -> bool {
         || b.contains("image_variant(")
         || b.contains("opengraph_unfurl(")
         || b.contains("file_path(")
+        || crate::emit::cp5c_body::body_uses_cp5c(b)
+        || crate::emit::i18n::body_uses_i18n(b)
 }
 
 fn normalize_cookie_format(raw: &str) -> &'static str {
@@ -72,7 +74,14 @@ pub(crate) fn lower_set_cookie(
         .unwrap_or("Lax");
     let ma_code = match kw
         .get("max_age")
-        .and_then(prism_util::as_i64)
+        .and_then(|n| {
+            prism_util::as_i64(n).or_else(|| {
+                r2r_core::parse_duration_node(n)
+                    .ok()
+                    .flatten()
+                    .and_then(|d| d.secs_exact())
+            })
+        })
         .map(|n| n.max(0) as u64)
         .or_else(|| permanent.then_some(RAILS_PERMANENT_MAX_AGE_SECS))
     {
@@ -128,7 +137,14 @@ pub(crate) fn lower_cookie_read(
     ))
 }
 
-fn lower_i64_expr(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>) -> Option<String> {
+pub(crate) fn lower_i64_expr(ctx: &mut WebCtx<'_>, node: &ruby_prism::Node<'_>) -> Option<String> {
+    if let Some(secs) = r2r_core::parse_duration_node(node)
+        .ok()
+        .flatten()
+        .and_then(|d| d.secs_exact())
+    {
+        return Some(format!("{secs}_i64"));
+    }
     let (expr, ty) = lower_value_expr(ctx, node)?;
     Some(match ty {
         WType::Int => expr,
@@ -199,6 +215,9 @@ pub(crate) fn lower_rails_stmt(
     if cname == "set_cookie" {
         return lower_set_cookie(ctx, pos, kw, indent);
     }
+    if cname == "headers" {
+        return crate::emit::cp5c_body::lower_web_headers_stmt(ctx, pos, kw, indent);
+    }
     if !ctx.ir.has_cable() {
         return None;
     }
@@ -258,7 +277,13 @@ pub(crate) fn lower_bcrypt_receiver_call(
     cname: &str,
     pos: &[ruby_prism::Node<'_>],
 ) -> Option<(String, WType)> {
+    if let Some(req) = crate::emit::cp5c_body::lower_web_request_call(ctx, recv, cname, pos) {
+        return Some(req);
+    }
     let cnst = recv.as_constant_read_node()?;
+    if cnst.name().as_slice() == b"I18n" && matches!(cname, "t" | "l") {
+        return crate::emit::i18n::lower_web_i18n_call(ctx, cname, pos, &BTreeMap::new());
+    }
     if cnst.name().as_slice() != b"Bcrypt" {
         return None;
     }
@@ -289,6 +314,12 @@ pub(crate) fn lower_rails_call_value(
     pos: &[ruby_prism::Node<'_>],
     kw: &BTreeMap<String, ruby_prism::Node<'_>>,
 ) -> Option<(String, WType)> {
+    if let Some(value) = crate::emit::cp5c_body::lower_value(ctx, cname, pos, kw) {
+        return Some(value);
+    }
+    if let Some(i18n_val) = crate::emit::i18n::lower_web_i18n_call(ctx, cname, pos, kw) {
+        return Some(i18n_val);
+    }
     match cname {
         "rails_signed_id_for" if pos.len() == 1 => {
             let id = lower_i64_expr(ctx, &pos[0])?;
@@ -457,8 +488,8 @@ pub(crate) fn lower_render_layout_opt(ctx: &mut WebCtx<'_>, kw: &BTreeMap<String
     }
 }
 
-/// Lower method calls (including safe-navigation `&.`) on a `WType::TraxUpload` local.
-pub(crate) fn lower_trax_upload_call(
+/// Lower method calls (including safe-navigation `&.`) on a `WType::SokuryuUpload` local.
+pub(crate) fn lower_sokuryu_upload_call(
     ctx: &mut WebCtx<'_>,
     ident: &str,
     cname: &str,
@@ -531,7 +562,7 @@ fn lower_cp5a_call_value(
         "inline_disposition" if pos.len() == 1 => Some((format!("crate::active_storage::inline_disposition(&({}))", lower_string_expr(ctx, &pos[0])?), WType::Str)),
         "image_variant" if pos.len() == 4 => {
             let (p, f, w, h) = (lower_string_expr(ctx, &pos[0])?, lower_string_expr(ctx, &pos[1])?, lower_i64_expr(ctx, &pos[2])?, lower_i64_expr(ctx, &pos[3])?);
-            Some((format!("crate::image_variant::image_variant(&({p}), &({f}), {w}, {h}).await"), WType::TraxUpload))
+            Some((format!("crate::image_variant::image_variant(&({p}), &({f}), {w}, {h}).await"), WType::SokuryuUpload))
         }
         "opengraph_unfurl" if pos.len() == 1 => Some((format!("crate::opengraph::opengraph_unfurl(&({})).await", lower_string_expr(ctx, &pos[0])?), WType::OptStr)),
         "file_path" if pos.len() == 1 => {

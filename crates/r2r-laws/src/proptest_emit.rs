@@ -59,7 +59,6 @@ pub fn emit_proptest_suite(unit_name: &str, seed_env: &str, specs: &[LawSpec]) -
         let (strat_expr, pat_expr) = build_tuple_strategy(spec);
         let _ = writeln!(out, "        let strategy = {strat_expr};");
         let _ = writeln!(out, "        runner.run(&strategy, |{pat_expr}| {{");
-        let _ = writeln!(out, "            cases_tested.fetch_add(1, Ordering::Relaxed);");
         for line in spec.body_rust.lines() {
             if line.trim().is_empty() {
                 let _ = writeln!(out);
@@ -67,6 +66,7 @@ pub fn emit_proptest_suite(unit_name: &str, seed_env: &str, specs: &[LawSpec]) -
                 let _ = writeln!(out, "            {line}");
             }
         }
+        let _ = writeln!(out, "            cases_tested.fetch_add(1, Ordering::Relaxed);");
         let _ = writeln!(out, "            Ok(())");
         let _ = writeln!(out, "        }}).expect(\"proptest law failed\");");
         let nv_msg = format!("non-vacuous law {} ran 0 cases", spec.law_name);

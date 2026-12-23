@@ -217,7 +217,10 @@ pub fn parse_set_call(
             let raw = prism_util::as_symbol_or_string(val).ok_or_else(|| bad_loc(path, source, &val.location(), "E-SET", "`set :mail_transport` expects `:dev`, `:smtp`, or `:lettre`"))?;
             ir.jobs.mail_transport = MailTransport::from_dsl(&raw).ok_or_else(|| bad_suggest(path, source, &val.location(), "E-SET", format!("unknown mail transport `{raw}`"), &raw, ["dev", "smtp", "lettre"]))?;
         }
-        other => return Err(bad_suggest(path, source, &call.pos[0].location(), "E-SET", format!("unknown `set` key `:{other}`"), other, ["bind", "port", "http1", "http2", "graceful_shutdown_secs", "max_header_bytes", "keep_alive_secs", "listener", "rust", "fips", "pqc", "force_ssl", "views", "layout", "turbo_frame_layout", "locales", "default_locale", "format_extensions", "max_upload_bytes", "jobs_backend", "mail_transport"])),
+        "trust_forwarded_for" => ir.cp5c.trust_forwarded_for = prism_util::as_bool(val).ok_or_else(|| bad_loc(path, source, &val.location(), "E-SET", "`set :trust_forwarded_for` expects a boolean"))?,
+        "merge_query_params" => ir.cp5c.merge_query_params = prism_util::as_bool(val).ok_or_else(|| bad_loc(path, source, &val.location(), "E-SET", "`set :merge_query_params` expects a boolean"))?,
+        "api_only" => ir.cp5c.routing.api_only = prism_util::as_bool(val).ok_or_else(|| bad_loc(path, source, &val.location(), "E-SET", "`set :api_only` expects a boolean"))?,
+        other => return Err(bad_suggest(path, source, &call.pos[0].location(), "E-SET", format!("unknown `set` key `:{other}`"), other, ["bind", "port", "http1", "http2", "graceful_shutdown_secs", "max_header_bytes", "keep_alive_secs", "listener", "rust", "fips", "pqc", "force_ssl", "views", "layout", "turbo_frame_layout", "locales", "default_locale", "format_extensions", "max_upload_bytes", "jobs_backend", "mail_transport", "trust_forwarded_for", "merge_query_params", "api_only"])),
     }
     Ok(())
 }
@@ -300,8 +303,12 @@ pub fn parse_params_call(
         if !seen.insert(fname.clone()) {
             return Err(bad_loc(path, source, &child.loc, "E-AXUM-PARAMS", format!("duplicate field `{fname}` in `params :{name}`")));
         }
-        let ty_raw = child.pos.get(1).and_then(prism_util::as_symbol_or_string).ok_or_else(|| {
-            bad_loc(path, source, &child.loc, "E-AXUM-PARAMS", format!("`field :{fname}` requires a scalar type"))
+        let list_elem = child.pos.get(1).and_then(|n| n.as_call_node()).and_then(|c| {
+            if c.name().as_slice() != b"list" { return None; }
+            c.arguments()?.arguments().iter().next().and_then(|n| prism_util::as_symbol_or_string(&n))
+        });
+        let ty_raw = child.pos.get(1).and_then(prism_util::as_symbol_or_string).or_else(|| list_elem.clone()).ok_or_else(|| {
+            bad_loc(path, source, &child.loc, "E-AXUM-PARAMS", format!("`field :{fname}` requires a scalar or `list(:type)` type"))
         })?;
         let is_upload = ty_raw == "upload";
         let ty = if is_upload { ScalarType::String } else {
@@ -315,6 +322,7 @@ pub fn parse_params_call(
         let mut max_length = None;
         let mut pattern = None;
         let mut default = None;
+        let mut wire_name = None;
         for (k, kloc, v) in &child.kw {
             match k.as_str() {
                 "in" => {
@@ -345,19 +353,20 @@ pub fn parse_params_call(
                     max_length = Some(n as usize);
                 }
                 "pattern" => pattern = prism_util::as_string(v),
-                "default" => default = literal_as_text(v),
+                "default" => default = literal_as_text(v).or_else(|| v.as_array_node().filter(|a| a.elements().is_empty()).map(|_| "[]".to_string())),
+                "name" => wire_name = Some(prism_util::as_string(v).filter(|s| !s.is_empty()).ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-PARAMS", "`name:` expects a non-empty wire name string"))?),
                 other => {
                     return Err(bad_suggest(
                         path, source, kloc, "E-AXUM-PARAMS",
                         format!("unknown `field` option `{other}:`"),
-                        other, ["in", "optional", "min", "max", "min_length", "max_length", "pattern", "default"],
+                        other, ["in", "optional", "min", "max", "min_length", "max_length", "pattern", "default", "name"],
                     ));
                 }
             }
         }
         let fline = prism_util::node_span(index, source, &child.loc).line;
         fields.push(ParamFieldSpec {
-            name: fname, ty, source: param_src, optional, is_upload, min, max, min_length, max_length, pattern, default, line: fline,
+            name: fname, ty, source: param_src, optional, is_upload, min, max, min_length, max_length, pattern, default, list: list_elem.is_some(), wire_name, line: fline,
         });
     }
     Ok(ParamsSpec { name, fields, line })
@@ -383,6 +392,8 @@ pub fn parse_route_call(
     let mut description = None;
     let mut declared_effects = None;
     let mut auth_guard = crate::ir_auth::RouteAuthGuard::default();
+    let mut cache = crate::ir_cp5c::RouteCache::None;
+    let mut skip_actions: Vec<String> = Vec::new();
     for (k, kloc, v) in &call.kw {
         match k.as_str() {
             "params" => {
@@ -392,12 +403,18 @@ pub fn parse_route_call(
             }
             "description" => description = prism_util::as_string(v),
             "effects" => declared_effects = Some(parse_effects_value(path, source, v)?),
+            "cache" => {
+                let raw = prism_util::as_symbol_or_string(v).ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-ROUTE", "`cache:` expects `:private`"))?;
+                cache = match raw.as_str() { "private" => crate::ir_cp5c::RouteCache::Private, other => return Err(bad_loc(path, source, &v.location(), "E-AXUM-ROUTE", format!("unsupported route cache `:{other}`"))) };
+            }
+            "skip" => skip_actions = crate::reader::controllers::parse_sym_list(path, source, v, "skip")?,
+            "constraints" => {}
             other if crate::reader::auth::apply_route_guard_kw(path, source, other, v, &mut auth_guard)? => {}
             other => {
                 return Err(bad_suggest(
                     path, source, kloc, "E-AXUM-ROUTE",
                     format!("unknown route option `{other}:`"),
-                    other, ["params", "description", "effects", "require_auth", "require_scope", "require_role", "pack"],
+                    other, ["params", "description", "effects", "cache", "skip", "constraints", "require_auth", "require_scope", "require_role", "pack"],
                 ));
             }
         }
@@ -413,7 +430,7 @@ pub fn parse_route_call(
     let line = prism_util::node_span(index, source, &call.loc).line;
     Ok(RouteSpec {
         method, path: route_path, params, description, body_source,
-        declared_effects, inferred_effects: Vec::new(), renders_view, auth_guard, line,
+        declared_effects, inferred_effects: Vec::new(), renders_view, auth_guard, cache, skip_actions, controller: None, line,
     })
 }
 
@@ -424,38 +441,39 @@ fn extract_render_view(body: &str) -> Option<String> {
     if name.is_empty() { None } else { Some(name) }
 }
 
-pub fn parse_static_call(
-    path: &str,
-    source: &str,
-    call: &DslCall<'_>,
-    index: &LineIndex,
-) -> Result<StaticSpec, CompileError> {
-    let mount = call.pos.first().and_then(prism_util::as_string).ok_or_else(|| {
-        bad_loc(path, source, &call.loc, "E-AXUM-STATIC", "`static` requires a mount path string")
-    })?;
-    let dir = call.kw_get("dir").and_then(prism_util::as_string).ok_or_else(|| {
-        bad_loc(path, source, &call.loc, "E-AXUM-STATIC", "`static` requires `dir:`")
-    })?;
-    let digest = call.kw_get("digest").and_then(prism_util::as_bool).unwrap_or(false);
-    let max_age = call.kw_get("max_age").and_then(prism_util::as_i64).map(|n| n.max(0) as u64);
-    let line = prism_util::node_span(index, source, &call.loc).line;
-    Ok(StaticSpec { mount, dir, digest, max_age, line })
+fn parse_max_age_opt(path: &str, source: &str, node: Option<&ruby_prism::Node<'_>>) -> Result<Option<u64>, CompileError> {
+    let Some(v) = node else { return Ok(None); };
+    if v.as_nil_node().is_some() { return Ok(None); }
+    let secs = prism_util::as_i64(v).or_else(|| r2r_core::parse_duration_node(v).ok().flatten().and_then(|d| d.secs_exact()))
+        .ok_or_else(|| bad_loc(path, source, &v.location(), "E-AXUM-STATIC", "`max_age:` expects a non-negative integer or duration literal"))?;
+    if secs < 0 { return Err(bad_loc(path, source, &v.location(), "E-AXUM-STATIC", "`max_age:` cannot be negative")); }
+    Ok(Some(secs as u64))
 }
-
-pub fn parse_serve_file_call(
-    path: &str,
-    source: &str,
-    call: &DslCall<'_>,
-    index: &LineIndex,
-) -> Result<ServeFileSpec, CompileError> {
-    let route_path = call.pos.first().and_then(prism_util::as_string).ok_or_else(|| {
-        bad_loc(path, source, &call.loc, "E-AXUM-STATIC", "`serve_file` requires a route path string")
-    })?;
-    let from = call.kw_get("from").and_then(prism_util::as_string).ok_or_else(|| {
-        bad_loc(path, source, &call.loc, "E-AXUM-STATIC", "`serve_file` requires `from:`")
-    })?;
-    let line = prism_util::node_span(index, source, &call.loc).line;
-    Ok(ServeFileSpec { path: route_path, from, line })
+pub fn parse_static_call(path: &str, source: &str, call: &DslCall<'_>, index: &LineIndex) -> Result<StaticSpec, CompileError> {
+    let mount = call.pos.first().and_then(prism_util::as_string).ok_or_else(|| bad_loc(path, source, &call.loc, "E-AXUM-STATIC", "`static` requires a mount path string"))?;
+    let dir = call.kw_get("dir").and_then(prism_util::as_string).ok_or_else(|| bad_loc(path, source, &call.loc, "E-AXUM-STATIC", "`static` requires `dir:`"))?;
+    let digest = call.kw_get("digest").and_then(prism_util::as_bool).unwrap_or(false);
+    let max_age = parse_max_age_opt(path, source, call.kw_get("max_age"))?;
+    let mut skip_actions = Vec::new();
+    for (k, kloc, v) in &call.kw {
+        match k.as_str() {
+            "dir" | "digest" | "max_age" => {}
+            "skip" => skip_actions = crate::reader::controllers::parse_sym_list(path, source, v, "skip")?,
+            other => return Err(bad_loc(path, source, kloc, "E-AXUM-STATIC", format!("unknown `static` option `{other}:`"))),
+        }
+    }
+    Ok(StaticSpec { mount, dir, digest, max_age, skip_actions, line: prism_util::node_span(index, source, &call.loc).line })
+}
+pub fn parse_serve_file_call(path: &str, source: &str, call: &DslCall<'_>, index: &LineIndex) -> Result<ServeFileSpec, CompileError> {
+    let route_path = call.pos.first().and_then(prism_util::as_string).ok_or_else(|| bad_loc(path, source, &call.loc, "E-AXUM-STATIC", "`serve_file` requires a route path string"))?;
+    let from = call.kw_get("from").and_then(prism_util::as_string).ok_or_else(|| bad_loc(path, source, &call.loc, "E-AXUM-STATIC", "`serve_file` requires `from:`"))?;
+    let max_age = parse_max_age_opt(path, source, call.kw_get("max_age"))?;
+    for (k, kloc, _) in &call.kw {
+        if !matches!(k.as_str(), "from" | "max_age" | "skip") {
+            return Err(bad_loc(path, source, kloc, "E-AXUM-STATIC", format!("unknown `serve_file` option `{k}:`")));
+        }
+    }
+    Ok(ServeFileSpec { path: route_path, from, max_age, line: prism_util::node_span(index, source, &call.loc).line })
 }
 
 pub fn parse_embedded_file_call(

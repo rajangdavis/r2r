@@ -9,10 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 const KNOWN_MIDDLEWARE_DECLS: &[&str] = &["set", "use_layer", "budget", "resource_budget", "effects"];
 const KNOWN_SET_KEYS: &[&str] = &["rust", "fips", "pqc", "force_ssl"];
 const KNOWN_LAYER_OPTIONS: &[&str] = &[
-    "security_headers", "cache_mb", "secs", "max", "per_sec",
+    "security_headers", "cache_mb", "enabled", "secs", "max", "per_sec",
     "origins", "csp", "hsts_secs", "header", "cookie", "effects",
     "host", "status", "skip_paths", "secret_env",
-    "etag", "vary_accept", "preload", "refresh_cookies", "session_cookie", "except", "version", "revision",
+    "etag", "vary_accept", "preload", "refresh_cookies", "session_cookie", "except", "version", "revision", "gzip_level",
 ];
 
 /// Parse a single layer declaration (`use_layer :kind, ...` or shorthand `kind ...`).
@@ -226,6 +226,24 @@ fn parse_layer_option(
             require_kind(path, source, kloc, key, kind, &[LayerKind::Front])?;
             let n = parse_bounded_int(path, source, vnode, key, 0)?;
             options.insert(key.to_string(), n.to_string());
+        }
+        "gzip_level" => {
+            require_kind(path, source, kloc, key, kind, &[LayerKind::Front, LayerKind::Compression])?;
+            let n = prism_util::as_i64(vnode).filter(|&v| (0..=9).contains(&v)).ok_or_else(|| bad_loc(path, source, &vnode.location(), "E-LAYER-OPT", "`gzip_level:` expects an integer between 0 and 9"))?;
+            options.insert(key.to_string(), n.to_string());
+        }
+        "enabled" => {
+            require_kind(path, source, kloc, key, kind, &[LayerKind::Front])?;
+            let value = match prism_util::as_bool(vnode) {
+                Some(flag) => flag.to_string(),
+                None => {
+                    let name = prism_util::as_symbol_or_string(vnode)
+                        .filter(|raw| !raw.trim().is_empty())
+                        .ok_or_else(|| bad_loc(path, source, &vnode.location(), "E-LAYER-OPT", "`enabled:` expects a boolean or a setting symbol such as `:front`"))?;
+                    format!("setting:{}", name.trim())
+                }
+            };
+            options.insert(key.to_string(), value);
         }
         "secs" => {
             require_kind(path, source, kloc, key, kind, &[LayerKind::Timeout])?;
@@ -496,6 +514,9 @@ fn validate_layer_bounds(path: &str, layer: &TowerLayerSpec) -> Result<(), Compi
                 return Err(err_at_line(path, layer.line, "E-LAYER-OPT", format!("`{key}:` must be >= {min}")));
             }
         }
+    }
+    if layer.options.get("gzip_level").is_some_and(|raw| !matches!(raw.parse::<u32>(), Ok(0..=9))) {
+        return Err(err_at_line(path, layer.line, "E-LAYER-OPT", "`gzip_level:` expects an integer between 0 and 9"));
     }
     if matches!(layer.kind, LayerKind::FetchMetadata | LayerKind::Csrf) {
         if let Some(skip_raw) = layer.options.get("skip_paths") {

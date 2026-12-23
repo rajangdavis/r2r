@@ -2,7 +2,12 @@
 name = "r2r-gpui"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [dependencies]
 r2r-core = { path = "../r2r-core" }

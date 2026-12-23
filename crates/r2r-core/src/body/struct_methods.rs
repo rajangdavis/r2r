@@ -182,7 +182,8 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             | Type::Opaque(_)
             | Type::Map(_)
             | Type::Result(_, _)
-            | Type::Newtype { inner: ScalarType::String, .. } => {
+            | Type::Newtype { inner: ScalarType::String, .. }
+            | Type::Secret(_) => {
                 format!("&{}", expr.wrap())
             }
             _ => {

@@ -187,8 +187,9 @@ pub fn parse_auth_call(path: &str, source: &str, call: &DslCall<'_>, index: &Lin
                 spec.key_epoch = ke;
             }
             "token_ttl" => {
-                let secs = child.pos.first().and_then(prism_util::as_i64)
-                    .ok_or_else(|| bad_loc(path, source, &child.loc, "E-AUTH-TOKEN-TTL", "`token_ttl` requires a positive integer number of seconds"))?;
+                let secs = child.pos.first().and_then(|n| {
+                    prism_util::as_i64(n).or_else(|| r2r_core::parse_duration_node(n).ok().flatten().and_then(|d| d.secs_exact()))
+                }).ok_or_else(|| bad_loc(path, source, &child.loc, "E-AUTH-TOKEN-TTL", "`token_ttl` requires a positive integer number of seconds or duration literal"))?;
                 if secs <= 0 {
                     return Err(bad_loc(path, source, &child.loc, "E-AUTH-TOKEN-TTL", format!("`token_ttl` must be > 0 (got `{secs}`)")));
                 }

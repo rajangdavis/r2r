@@ -78,6 +78,7 @@ fn parse_reflect_field_type(dsl_type: &str, rust_type: &str) -> Option<Type> {
 fn emit_int_bounds(
     out: &mut String,
     indent: &str,
+    harness: &str,
     var: &str,
     suffix: &str,
     c: &ConstraintSummary,
@@ -88,11 +89,13 @@ fn emit_int_bounds(
         (suffix != "i32" || i32::try_from(v).is_ok()).then_some(v)
     };
     if let Some(min) = c.min.as_deref().and_then(parse_ok) {
+        let _ = writeln!(out, "{indent}// r2r-kani-assumption: {harness}::{var}: {suffix} bounded by min={min}");
         let cond = format!("{var} >= {min}{suffix}");
         let _ = writeln!(out, "{indent}kani::assume({cond});");
         checks.push(cond);
     }
     if let Some(max) = c.max.as_deref().and_then(parse_ok) {
+        let _ = writeln!(out, "{indent}// r2r-kani-assumption: {harness}::{var}: {suffix} bounded by max={max}");
         let cond = format!("{var} <= {max}{suffix}");
         let _ = writeln!(out, "{indent}kani::assume({cond});");
         checks.push(cond);
@@ -102,33 +105,41 @@ fn emit_int_bounds(
 fn emit_param_binding(
     out: &mut String,
     indent: &str,
+    harness: &str,
     raw_name: &str,
     ty: &Type,
     constraint: Option<&ConstraintSummary>,
+    depth: usize,
 ) -> Vec<String> {
     let var = sanitize_ident(raw_name);
     let mut checks = Vec::new();
     match ty {
         Type::Scalar(ScalarType::I32) => {
             let _ = writeln!(out, "{indent}let {var}: i32 = kani::any::<i32>();");
-            if let Some(c) = constraint { emit_int_bounds(out, indent, &var, "i32", c, &mut checks); }
+            if let Some(c) = constraint { emit_int_bounds(out, indent, harness, &var, "i32", c, &mut checks); }
         }
         Type::Scalar(ScalarType::I64) => {
             let _ = writeln!(out, "{indent}let {var}: i64 = kani::any::<i64>();");
-            if let Some(c) = constraint { emit_int_bounds(out, indent, &var, "i64", c, &mut checks); }
+            if let Some(c) = constraint { emit_int_bounds(out, indent, harness, &var, "i64", c, &mut checks); }
         }
         Type::Scalar(ScalarType::F64) => {
+            let _ = writeln!(out, "{indent}// r2r-kani-assumption: {harness}::{var}: f64 finite (!is_nan(), is_finite())");
             let _ = writeln!(out, "{indent}let {var}: f64 = kani::any::<f64>();");
             let nan_cond = format!("!{var}.is_nan()");
             let _ = writeln!(out, "{indent}kani::assume({nan_cond});");
             checks.push(nan_cond);
+            let fin_cond = format!("{var}.is_finite()");
+            let _ = writeln!(out, "{indent}kani::assume({fin_cond});");
+            checks.push(fin_cond);
             if let Some(c) = constraint {
-                if let Some(min) = c.min.as_deref().and_then(|s| s.parse::<f64>().ok()).filter(|v| !v.is_nan()) {
+                if let Some(min) = c.min.as_deref().and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite()) {
+                    let _ = writeln!(out, "{indent}// r2r-kani-assumption: {harness}::{var}: f64 bounded by min={min:?}");
                     let cond = format!("{var} >= {}", format_f64_lit(min));
                     let _ = writeln!(out, "{indent}kani::assume({cond});");
                     checks.push(cond);
                 }
-                if let Some(max) = c.max.as_deref().and_then(|s| s.parse::<f64>().ok()).filter(|v| !v.is_nan()) {
+                if let Some(max) = c.max.as_deref().and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite()) {
+                    let _ = writeln!(out, "{indent}// r2r-kani-assumption: {harness}::{var}: f64 bounded by max={max:?}");
                     let cond = format!("{var} <= {}", format_f64_lit(max));
                     let _ = writeln!(out, "{indent}kani::assume({cond});");
                     checks.push(cond);
@@ -141,15 +152,21 @@ fn emit_param_binding(
         }
         Type::Scalar(ScalarType::String) => {
             if let Some(vals) = constraint.and_then(|c| c.enum_values.as_ref()).filter(|v| !v.is_empty()) {
+                let lits: Vec<String> = vals.iter().map(|v| format!("{v:?}")).collect();
+                let _ = writeln!(out, "{indent}// r2r-kani-assumption: {harness}::{var}: String in enum [{}]", lits.join(", "));
                 let _ = writeln!(out, "{indent}let {var}_idx: usize = kani::any::<usize>();");
                 let _ = writeln!(out, "{indent}kani::assume({var}_idx < {});", vals.len());
-                let lits: Vec<String> = vals.iter().map(|v| format!("{v:?}")).collect();
                 let _ = writeln!(out, "{indent}let {var}: String = [{}][{var}_idx].to_string();", lits.join(", "));
                 checks.push(format!("!{var}.is_empty() || {var}.is_empty()"));
             } else {
                 let min_len = constraint.and_then(|c| c.min_length);
+                let lo_disp = min_len.unwrap_or(0);
                 let base_cap = constraint.and_then(|c| c.max_length).unwrap_or(16).min(64);
                 let cap = min_len.map_or(base_cap, |m| base_cap.max(m));
+                let _ = writeln!(
+                    out,
+                    "{indent}// r2r-kani-assumption: {harness}::{var}: String constant-char \"a\".repeat(len) with len in [{lo_disp}, {cap}] (max_len 64 cap)"
+                );
                 let _ = writeln!(out, "{indent}let {var}_len: usize = kani::any::<usize>();");
                 if let Some(min_len) = min_len {
                     let _ = writeln!(out, "{indent}kani::assume({var}_len >= {min_len});");
@@ -160,10 +177,34 @@ fn emit_param_binding(
                 let _ = writeln!(out, "{indent}let {var}: String = \"a\".repeat({var}_len);");
             }
         }
+        Type::List(inner) if depth < 4 => {
+            let min_len = constraint.and_then(|c| c.min_length).unwrap_or(0);
+            let cap = constraint.and_then(|c| c.max_length).unwrap_or(4).min(16).max(min_len);
+            let elem_ty = inner.rust_type();
+            let elem_name = format!("{var}_elem_{depth}");
+            let inner_indent = format!("{indent}    ");
+            let _ = writeln!(
+                out,
+                "{indent}// r2r-kani-assumption: {harness}::{var}: List<{elem_ty}> len in [{min_len}, {cap}] (16 cap)"
+            );
+            let _ = writeln!(out, "{indent}let {var}_len: usize = kani::any::<usize>();");
+            if min_len > 0 {
+                let _ = writeln!(out, "{indent}kani::assume({var}_len >= {min_len});");
+                checks.push(format!("{var}.len() >= {min_len}"));
+            }
+            let _ = writeln!(out, "{indent}kani::assume({var}_len <= {cap});");
+            checks.push(format!("{var}.len() <= {cap}"));
+            let _ = writeln!(out, "{indent}let mut {var}: Vec<{elem_ty}> = Vec::with_capacity({var}_len);");
+            let _ = writeln!(out, "{indent}for _ in 0..{var}_len {{");
+            let _ = emit_param_binding(out, &inner_indent, harness, &elem_name, inner, None, depth + 1);
+            let _ = writeln!(out, "{indent}    {var}.push({elem_name});");
+            let _ = writeln!(out, "{indent}}}");
+        }
         Type::Opt(inner) => {
+            let _ = writeln!(out, "{indent}// r2r-kani-assumption: {harness}::{var}: Option<{}> ({var}_is_some bool)", inner.rust_type());
             let _ = writeln!(out, "{indent}let {var}_is_some: bool = kani::any::<bool>();");
             let inner_name = format!("{var}_val");
-            let _ = emit_param_binding(out, indent, &inner_name, inner, constraint);
+            let _ = emit_param_binding(out, indent, harness, &inner_name, inner, constraint, depth + 1);
             let _ = writeln!(
                 out,
                 "{indent}let {var}: Option<{}> = if {var}_is_some {{ Some({inner_name}) }} else {{ None }};",
@@ -172,10 +213,14 @@ fn emit_param_binding(
             checks.push(format!("{var}.is_some() == {var}_is_some"));
         }
         Type::Newtype { inner, .. } => {
-            let _ = emit_param_binding(out, indent, &var, &Type::Scalar(*inner), constraint);
+            let _ = emit_param_binding(out, indent, harness, &var, &Type::Scalar(*inner), constraint, depth + 1);
         }
         other => {
-            let _ = writeln!(out, "{indent}let {var}: {} = Default::default();", other.rust_type());
+            let ty_name = other.rust_type();
+            let _ = writeln!(
+                out,
+                "{indent}compile_error!(\"E-KANI-UNSUPPORTED-TYPE: harness `{harness}` param `{var}` has unsupported Kani forall type `{ty_name}`\");"
+            );
         }
     }
     checks
@@ -208,15 +253,23 @@ pub fn emit_kani_harnesses(table: &ReflectionTable, specs: &[KaniProofSpec]) -> 
         let _ = writeln!(out, "    fn {fn_ident}() {{");
         for (pname, pty) in &spec.params {
             let constraint = find_field_constraint(table, forall, pname);
-            let _ = emit_param_binding(&mut out, "        ", pname, pty, constraint);
+            let _ = emit_param_binding(&mut out, "        ", &fn_ident, pname, pty, constraint, 0);
         }
         let body = spec.body_rust.trim();
         if body.is_empty() {
-            let _ = writeln!(out, "        assert!(true);");
-        } else if body.contains("assert!") || body.contains(';') {
-            for line in body.lines() { let _ = writeln!(out, "        {line}"); }
+            let _ = writeln!(
+                out,
+                r#"        panic!("E-KANI-UNVERIFIED: law `{}` has empty body_rust; refusing vacuous proof");"#,
+                spec.law_name
+            );
         } else {
-            let _ = writeln!(out, "        assert!({body});");
+            if body.contains("assert!") || body.contains(';') {
+                for line in body.lines() { let _ = writeln!(out, "        {line}"); }
+            } else {
+                let _ = writeln!(out, "        assert!({body});");
+            }
+            let nv_msg = format!("non-vacuous kani harness {}", spec.law_name);
+            let _ = writeln!(out, "        kani::cover!(true, {nv_msg:?});");
         }
         let _ = writeln!(out, "    }}");
     }
@@ -257,14 +310,30 @@ pub fn emit_kani_from_reflection(table: &ReflectionTable) -> String {
         if let Some(rty) = law.forall.as_deref().and_then(|n| table.types.iter().find(|t| t.name == n)) {
             for field in &rty.fields {
                 if let Some(ty) = parse_reflect_field_type(&field.dsl_type, &field.rust_type) {
-                    checks.extend(emit_param_binding(&mut out, "        ", &field.name, &ty, Some(&field.constraints)));
+                    checks.extend(emit_param_binding(&mut out, "        ", &fn_name, &field.name, &ty, Some(&field.constraints), 0));
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "        compile_error!(\"E-KANI-UNSUPPORTED-TYPE: harness `{fn_name}` field `{}` has unsupported Kani type `{}`\");",
+                        field.name, field.rust_type
+                    );
                 }
             }
         }
         if checks.is_empty() {
-            let _ = writeln!(out, "        assert!(true);");
+            let _ = writeln!(
+                out,
+                r#"        panic!("E-KANI-UNVERIFIED: reflection-only stub for law `{}` has no reflected predicate; use domain Kani emitter");"#,
+                law.name
+            );
         } else {
+            let _ = writeln!(
+                out,
+                "        // Reflection-only field-bounds harness (law body requires domain Kani emitter)."
+            );
             for cond in checks { let _ = writeln!(out, "        assert!({cond});"); }
+            let nv_msg = format!("non-vacuous kani reflection {}", law.name);
+            let _ = writeln!(out, "        kani::cover!(true, {nv_msg:?});");
         }
         let _ = writeln!(out, "    }}");
     }

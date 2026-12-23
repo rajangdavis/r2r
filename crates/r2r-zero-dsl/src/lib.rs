@@ -1,6 +1,4 @@
 pub mod analyzer;
-pub mod anneal;
-pub mod anneal_v2;
 pub mod body;
 mod body_case;
 mod body_expr;
@@ -18,10 +16,9 @@ pub mod reader;
 mod reader_decls;
 mod reader_frame;
 pub mod reflect;
+mod secret_check;
 
 pub use analyzer::analyze;
-pub use anneal::emit_zero_anneal_bundle;
-pub use anneal_v2::{emit_zero_anneal_v2_bundle, has_v2_memory_constructs};
 pub use emit::{emit_via_ir, emit_via_ir_parts, files as emit_files, is_pure_ir_compatible};
 pub use ir::{ZeroCoreIr, ZeroFrame, ZeroFrameField};
 pub use lower_ir::{lower_ir_from_parts, lower_to_ir};

@@ -594,3 +594,69 @@ fn rewrites_postgres_placeholders_with_dedup_casts_quotes_and_comments() {
     assert_eq!(dq.1, vec!["id".to_string(), "code".to_string()]);
     assert_eq!(extract_sql_placeholders("SELECT $$:fake$$, $fn$:ignored$fn$ WHERE id = :id"), vec!["id".to_string()]);
 }
+
+#[test]
+fn mysql_emits_pool_tuning_and_hoisted_row_and_model_idx_decoders() {
+    let mysql_src = r##"sql "billing", version: "0.2.0" do
+  database :mysql, url: "mysql://root:pass@127.0.0.1:3306/billing", env: "DATABASE_URL", pool: 16
+
+  table :authors do
+    column :id, :i64, primary_key: true
+    column :username, :string, limit: 64, null: false
+  end
+
+  table :chirps do
+    column :id, :i64, primary_key: true
+    column :body, :text, null: false
+    column :author_id, :i64, null: false
+    foreign_key :author_id, references: :authors
+  end
+
+  model :Author, table: :authors do
+    has_many :chirps, model: :Chirp, foreign_key: :author_id
+  end
+
+  model :Chirp, table: :chirps do
+    belongs_to :author, model: :Author, foreign_key: :author_id
+  end
+
+  record :Invoice do
+    field :id, :i64
+    field :title, :string
+  end
+
+  query :list_invoices, returns: list(:Invoice), sql: "SELECT id, title FROM invoices"
+end
+"##;
+    let mut ir = r2r_sql::compile("billing.rbst", mysql_src).expect("mysql compiles");
+    ir.model_queries.push(r2r_sql::ModelQuerySpec {
+        fn_name: "list_chirps_with_author".to_string(),
+        model: "Chirp".to_string(),
+        kind: r2r_sql::ModelQueryKind::List {
+            filters: vec![],
+            joins: vec![],
+            distinct: false,
+            order: vec![],
+            has_limit: false,
+            has_offset: false,
+            reverse_rows: false,
+            eager_load: Some("author".to_string()),
+        },
+        line: 1,
+    });
+    let db_rs = r2r_sql::emit_db_rs(&ir);
+    assert!(db_rs.contains(".test_before_acquire(false)"));
+    assert!(db_rs.contains(".idle_timeout(Some(std::time::Duration::from_secs(300)))"));
+    assert!(db_rs.contains(".max_lifetime(Some(std::time::Duration::from_secs(1800)))"));
+    assert!(db_rs.contains("struct RowIdxInvoice"));
+    assert!(db_rs.contains("fn from_cols("));
+    assert!(db_rs.contains("RowIdxInvoice::from_cols(::sqlx::Row::columns(&rows[0]))"));
+    assert!(db_rs.contains("fn decode_row_invoice_idx("));
+    assert!(db_rs.contains("decode_row_invoice_idx(r, &__idx)"));
+    assert!(db_rs.contains("struct ModelIdxChirp"));
+    assert!(db_rs.contains("struct ModelIdxChirpWithAuthor"));
+    assert!(db_rs.contains("fn decode_model_chirp_idx("));
+    assert!(db_rs.contains("fn decode_model_chirp_with_author_idx("));
+    assert!(db_rs.contains("ModelIdxChirpWithAuthor::from_cols(::sqlx::Row::columns(&rows[0]))"));
+    assert!(db_rs.contains("decode_model_chirp_with_author_idx(r, &__idx)"));
+}
