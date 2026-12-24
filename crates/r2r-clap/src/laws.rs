@@ -344,9 +344,15 @@ fn domain_lines(a: &ArgsStruct, ir: &CliIr) -> Vec<String> {
         .collect::<Vec<_>>()
         .join(", ");
 
-    let mut out = vec![
-        "    #[derive(Parser, Debug)]".to_string(),
-        format!("    struct {probe} {{"),
+    let mut out = vec!["    #[derive(Parser, Debug)]".to_string()];
+    let claims_h = crate::flat_cli::args_claims_short_h(a);
+    if claims_h { out.push("    #[command(disable_help_flag = true)]".to_string()); }
+    out.push(format!("    struct {probe} {{"));
+    if claims_h {
+        out.push("        #[arg(long = \"help\", action = clap::ArgAction::Help)]".to_string());
+        out.push("        _r2r_help: Option<bool>,".to_string());
+    }
+    out.extend([
         "        #[command(flatten)]".to_string(),
         format!("        inner: {},", a.name),
         "    }".to_string(),
@@ -368,7 +374,7 @@ fn domain_lines(a: &ArgsStruct, ir: &CliIr) -> Vec<String> {
         ),
         format!("            let want = {} {{ {init_fields} }};", a.name),
         "            let mut argv: Vec<std::ffi::OsString> = vec![\"probe\".into()];".to_string(),
-    ];
+    ]);
     for p in push {
         out.push(format!("            {p}"));
     }

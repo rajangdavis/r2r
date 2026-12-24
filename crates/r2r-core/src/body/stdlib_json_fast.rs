@@ -55,10 +55,10 @@ fn r2r_json_path_seg(path: &str, depth: usize) -> Option<(&str, bool)> {
     if path.is_empty() { return None; }
     let mut cur = path;
     for _ in 0..depth {
-        let idx = cur.find('.')?;
+        let idx = r2r_find_byte(cur.as_bytes(), b'.')?;
         cur = &cur[idx + 1..];
     }
-    match cur.find('.') {
+    match r2r_find_byte(cur.as_bytes(), b'.') {
         Some(idx) => Some((&cur[..idx], false)),
         None => Some((cur, true)),
     }
@@ -72,9 +72,8 @@ impl<'a> R2rJsonFastScanner<'a> {
     #[inline]
     fn skip_ws(&mut self) {
         let len = self.bytes.len();
-        while self.pos < len && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r') {
-            self.pos += 1;
-        }
+        if self.pos < len && !matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r') { return; }
+        while self.pos < len && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r') { self.pos += 1; }
     }
 
     #[inline]
@@ -204,13 +203,39 @@ impl<'a> R2rJsonFastScanner<'a> {
         Ok(())
     }
 
+    fn skip_str(&mut self) -> Result<(), ()> {
+        if self.peek() != Some(b'"') { return Err(()); }
+        self.pos += 1;
+        loop {
+            let hit = self.find_str_special(self.pos)?;
+            self.pos = hit + 1;
+            if self.bytes[hit] == b'"' { return Ok(()); }
+            let esc = self.peek().ok_or(())?;
+            self.pos += 1;
+            match esc {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                b'u' => { let _ = r2r_json_decode_u_escape(self.bytes, &mut self.pos)?; }
+                _ => return Err(()),
+            }
+        }
+    }
+    fn skip_num(&mut self) -> Result<(), ()> {
+        let rest = &self.bytes[self.pos..];
+        if let Some(end) = r2r_find_byte3(rest, b',', b']', b'}') {
+            if end > 0 && end <= 18 {
+                let (digs, ok) = if rest[0] == b'-' { (&rest[1..end], end >= 2 && (rest[1] != b'0' || end == 2) && rest[1].is_ascii_digit()) } else { (&rest[..end], (rest[0] != b'0' || end == 1) && rest[0].is_ascii_digit()) };
+                if ok && digs.iter().all(|b| b.is_ascii_digit()) { self.pos += end; return Ok(()); }
+            }
+        }
+        self.scan_num_into(None)
+    }
     fn skip_value(&mut self, depth: usize) -> Result<(), ()> {
         match self.peek().ok_or(())? {
             b'n' => if self.bytes[self.pos..].starts_with(b"null") { self.pos += 4; Ok(()) } else { Err(()) },
             b't' => if self.bytes[self.pos..].starts_with(b"true") { self.pos += 4; Ok(()) } else { Err(()) },
             b'f' => if self.bytes[self.pos..].starts_with(b"false") { self.pos += 5; Ok(()) } else { Err(()) },
-            b'"' => self.scan_str_into(None, false),
-            b'-' | b'0'..=b'9' => self.scan_num_into(None),
+            b'"' => self.skip_str(),
+            b'-' | b'0'..=b'9' => self.skip_num(),
             b'[' => {
                 if depth >= R2R_JSON_MAX_DEPTH { return Err(()); }
                 self.pos += 1;
@@ -232,7 +257,7 @@ impl<'a> R2rJsonFastScanner<'a> {
                 self.skip_ws();
                 if self.peek() == Some(b'}') { self.pos += 1; return Ok(()); }
                 loop {
-                    self.scan_str_into(None, false)?;
+                    self.skip_str()?;
                     self.skip_ws();
                     if self.peek() != Some(b':') { return Err(()); }
                     self.pos += 1;
@@ -475,14 +500,7 @@ fn r2r_json_compact_writeln(raw: &str) -> Result<(), String> {
 }
 
 #[allow(dead_code)]
-fn r2r_json_extract_path_into(
-    raw: &str,
-    keys: &[String],
-    raw_str: bool,
-    compact: bool,
-    sort_keys: bool,
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
+fn r2r_json_extract_path_into(raw: &str, keys: &[String], raw_str: bool, compact: bool, sort_keys: bool, out: &mut Vec<u8>) -> Result<(), String> {
     let start_len = out.len();
     let mut s = R2rJsonFastScanner::new(raw);
     let mut found = false;
@@ -513,13 +531,7 @@ fn r2r_json_extract_path_into(
 }
 
 #[allow(dead_code)]
-fn r2r_json_extract_path_fmt(
-    raw: &str,
-    keys: &[String],
-    raw_str: bool,
-    compact: bool,
-    sort_keys: bool,
-) -> Result<String, String> {
+fn r2r_json_extract_path_fmt(raw: &str, keys: &[String], raw_str: bool, compact: bool, sort_keys: bool) -> Result<String, String> {
     let mut out = Vec::new();
     r2r_json_extract_path_into(raw, keys, raw_str, compact, sort_keys, &mut out)?;
     String::from_utf8(out).map_err(|_| "invalid JSON".to_string())
@@ -531,13 +543,7 @@ fn r2r_json_extract_path(raw: &str, keys: &[String], raw_str: bool) -> Result<St
 }
 
 #[allow(dead_code)]
-fn r2r_json_extract_path_writeln(
-    raw: &str,
-    keys: &[String],
-    raw_str: bool,
-    compact: bool,
-    sort_keys: bool,
-) -> Result<(), String> {
+fn r2r_json_extract_path_writeln(raw: &str, keys: &[String], raw_str: bool, compact: bool, sort_keys: bool) -> Result<(), String> {
     R2R_JSON_SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
         buf.clear();

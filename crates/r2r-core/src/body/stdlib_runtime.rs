@@ -7,15 +7,22 @@ pub fn emit_stdlib_runtime(tags: &BTreeSet<String>) -> String {
     let mut out = String::new();
     let needs_find = !tags.contains("no_find_byte")
         && (tags.contains("json_read") || tags.contains("json_fast") || tags.contains("json_scan")
-            || tags.contains("stream_line") || tags.contains("par_line") || tags.contains("memchr"));
+            || tags.contains("json_stream") || tags.contains("stream_line") || tags.contains("par_line")
+            || tags.contains("memchr") || tags.contains("bytes_scan") || tags.contains("str_fields"));
     if needs_find {
-        if tags.contains("memchr") { out.push_str(FIND_BYTE_MEMCHR_RUNTIME); }
-        else { out.push_str(FIND_BYTE_SWAR_RUNTIME); }
+        if tags.contains("memchr") {
+            out.push_str(FIND_BYTE_MEMCHR_RUNTIME);
+            out.push_str(super::stdlib_bytes_runtime::FIND_BYTE_EXTRA_MEMCHR_RUNTIME);
+        } else {
+            out.push_str(FIND_BYTE_SWAR_RUNTIME);
+            out.push_str(super::stdlib_bytes_runtime::FIND_BYTE_EXTRA_SWAR_RUNTIME);
+        }
         out.push_str(HAS_CTRL_SWAR_RUNTIME);
     }
     if tags.contains("fs_helpers") { out.push_str(FS_HELPERS_RUNTIME); }
     if tags.contains("fs_cli_helpers") { out.push_str(super::stdlib_cli_runtime::FS_CLI_HELPERS_RUNTIME); }
     if tags.contains("fs_walk") { out.push_str(FS_WALK_RUNTIME); }
+    if tags.contains("fs_dir") { out.push_str(super::stdlib_dir_runtime::FS_DIR_RUNTIME); }
     if tags.contains("path_contained") { out.push_str(PATH_CONTAINED_RUNTIME); }
     if tags.contains("crypto_sha256") { out.push_str(CRYPTO_SHA256_RUNTIME); }
     if tags.contains("crypto_hex") { out.push_str(CRYPTO_HEX_RUNTIME); }
@@ -23,22 +30,29 @@ pub fn emit_stdlib_runtime(tags: &BTreeSet<String>) -> String {
     if tags.contains("proc_output") { out.push_str(PROC_OUTPUT_RUNTIME); }
     if tags.contains("proc_cli") { out.push_str(super::stdlib_cli_runtime::PROC_CLI_RUNTIME); }
     if tags.contains("crypto_aead") { out.push_str(super::stdlib_cli_runtime::CRYPTO_AEAD_RUNTIME); }
-    if tags.contains("base64_helpers") { out.push_str(BASE64_HELPERS_RUNTIME); }
+    if tags.contains("base64_helpers") { out.push_str(BASE64_HELPERS_RUNTIME); out.push_str(super::stdlib_bytes_runtime::BASE64_DECODE_RUNTIME); }
+    if tags.contains("bytes_helpers") { out.push_str(super::stdlib_bytes_runtime::BYTES_HELPERS_RUNTIME); }
+    if tags.contains("bytes_scan") { out.push_str(super::stdlib_bytes_runtime::BYTES_SCAN_RUNTIME); }
+    if tags.contains("str_fields") { out.push_str(super::stdlib_bytes_runtime::STR_FIELDS_RUNTIME); }
+    if tags.contains("aho_corasick") { out.push_str(super::stdlib_bytes_runtime::STRING_MATCHER_RUNTIME); }
     if tags.contains("json_helpers") { out.push_str(JSON_HELPERS_RUNTIME); }
     if tags.contains("json_read") { out.push_str(super::stdlib_json_runtime::JSON_READ_RUNTIME); }
     if tags.contains("json_fast") { out.push_str(super::stdlib_json_fast::JSON_FAST_RUNTIME); }
     if tags.contains("json_scan") { out.push_str(super::stdlib_json_scan::JSON_SCAN_RUNTIME); }
+    if tags.contains("json_stream") { out.push_str(super::stdlib_json_stream::JSON_STREAM_RUNTIME); }
     if tags.contains("sqlite_runtime") { out.push_str(SQLITE_RUNTIME); }
     if tags.contains("stdin_helpers") { out.push_str(STDIN_HELPERS_RUNTIME); }
     if tags.contains("stdin_line") { out.push_str(super::stdlib_cli_runtime::STDIN_LINE_RUNTIME); }
     if !tags.contains("no_io_buffered") {
-        if tags.contains("io_buffered") || tags.contains("par_line") || tags.contains("json_fast") || tags.contains("json_scan") {
+        if tags.contains("io_buffered") || tags.contains("par_line") || tags.contains("json_fast") || tags.contains("json_scan") || tags.contains("json_stream") {
             out.push_str(super::stdlib_stream::IO_BUFFERED_RUNTIME);
         } else if tags.contains("io_helpers") {
             out.push_str(IO_HELPERS_RUNTIME);
         }
     }
     if tags.contains("par_line") { out.push_str(super::stdlib_par::PAR_LINE_RUNTIME); }
+    if tags.contains("runtime_regex") { out.push_str(super::regexp_ops::RUNTIME_REGEX_RUNTIME); }
+    if tags.contains("par_walk") { out.push_str(super::stdlib_dir_runtime::PAR_WALK_RUNTIME); if tags.contains("io_buffered") && !tags.contains("no_io_buffered") { out.push_str(super::stdlib_dir_runtime::PAR_WALK_IO_RUNTIME); } }
     super::secret::append_secret_runtime(tags, &mut out);
     out
 }
@@ -567,8 +581,6 @@ fn r2r_stdin_read_all() -> Result<String, String> {
     String::from_utf8(buf).map_err(|e| format!("stdin is not valid UTF-8: {e}"))
 }
 "#;
-
-
 
 const IO_HELPERS_RUNTIME: &str = r#"
 #[allow(dead_code)]

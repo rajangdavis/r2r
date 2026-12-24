@@ -17,7 +17,7 @@ const SECRET_METHODS: &[&str] = &["length", "size", "bytesize", "empty?", "clone
 pub(crate) fn contains_secret_type(ty: &Type) -> bool {
     match ty {
         Type::Secret(_) => true,
-        Type::Opt(inner) | Type::List(inner) | Type::Map(inner) => contains_secret_type(inner),
+        Type::Opt(inner) | Type::List(inner) | Type::Map(inner) | Type::Set(inner) => contains_secret_type(inner),
         Type::Result(ok, err) => contains_secret_type(ok) || contains_secret_type(err),
         _ => false,
     }

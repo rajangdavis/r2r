@@ -4,11 +4,13 @@ pub mod reader;
 pub mod reflect;
 
 pub use emit::{
-    cargo_http_client_deps, cargo_http_client_deps_with_fips, cargo_tls_deps, emit_http_client_rs,
-    emit_http_client_rs_with_fips, emit_listener_rs, emit_tls_rs, files as emit_files,
+    cargo_http_client_deps, cargo_http_client_deps_with_fips, cargo_tls_deps,
+    cargo_tls_server_deps, emit_http_client_rs, emit_http_client_rs_with_fips,
+    emit_listener_rs, emit_tls_rs, emit_tls_server_rs, files as emit_files,
 };
 pub use ir::{
-    effective_tls_profile, parse_tls_profile, HyperConfig, HyperIr, TlsConfig, TlsProfile,
+    effective_tls_profile, is_valid_tls_domain, parse_tls_profile, HyperConfig, HyperIr,
+    TlsConfig, TlsProfile,
 };
 pub use reader::read;
 pub use reflect::build_reflection;

@@ -3,7 +3,8 @@
 use crate::common;
 use r2r_axum::{compile, emit_files};
 use r2r_core::r2r_laws::ct_verify::{
-    disassemble_symbol, emit_binsec_target_b_ini, emit_valgrind_client_request_rs,
+    disassemble_binary_demangled, disassemble_symbol, discover_ct_symbols,
+    emit_binsec_target_b_ini, emit_valgrind_client_request_rs, extract_symbol_block,
     env_flag_enabled, find_objdump, find_valgrind, mutate_inject_ct_early_return,
     mutate_strip_zeroize_wipe, run_valgrind_ct, verify_anti_dse_zeroize, verify_branchless_ct,
     verify_consumer_binary, Arch, ConsumerBinaryCtOptions, CtBranchPolicy,
@@ -209,6 +210,18 @@ fn main() {
     ct3_target_b::auth::init_auth_from_bytes(&auth_secret).expect("re-init defined auth secret");
     let verified = ct3_target_b::auth::verify_sokuryu_token(&token).expect("verify token");
     assert_eq!(verified.sub, "user:42");
+    for len in 0..=65usize {
+        let buf: Vec<u8> = (0..len).map(|i| ((i * 37 + len * 13) & 0xff) as u8).collect();
+        let got = ct3_target_b::auth::ct_base64url_encode(&buf);
+        let expected_b64 = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &buf);
+        assert_eq!(got, expected_b64, "ct_base64url_encode parity mismatch at len {len}");
+    }
+    let all_bytes: Vec<u8> = (0..=255u8).collect();
+    assert_eq!(
+        ct3_target_b::auth::ct_base64url_encode(&all_bytes),
+        base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &all_bytes),
+        "ct_base64url_encode parity mismatch on 0..=255"
+    );
     let _ = (&mut a, &mut b, &mut c);
 }
 "##;
@@ -241,7 +254,7 @@ fn target_b_release_lto_ct_anti_dse_valgrind_and_100pct_mutant_kill() {
 
     let mut cargo_toml = files["Cargo.toml"].clone();
     let rel_needle = "[profile.release]
-lto = \"thin\"
+lto = \"fat\"
 codegen-units = 1";
     assert!(cargo_toml.contains(rel_needle), "expected profile.release in emitted Cargo.toml");
     cargo_toml = cargo_toml.replacen(
@@ -396,6 +409,32 @@ stderr:
         let drop_dis = disassemble_symbol(&bin_path, "ct_target_b_credentials_drop").expect("disasm ct_target_b_credentials_drop");
         verify_anti_dse_zeroize(&drop_dis, "ct_target_b_credentials_drop", arch)
             .unwrap_or_else(|e| panic!("ct_target_b_credentials_drop anti-DSE check failed: {e}\n{drop_dis}"));
+
+        let full_dis = disassemble_binary_demangled(&bin_path).expect("disasm target_b");
+        let zero_branch_policy = CtBranchPolicy { max_forward_cond_branches: 0, max_backward_cond_branches: 0, forbid_cond_branch_inside_loop: true };
+        let prim_syms = discover_ct_symbols(&full_dis, &["webhooks::hex_nib_byte".to_string(), "auth::ct_b64url_byte".to_string()])
+            .expect("discover hex_nib_byte and ct_b64url_byte in target_b");
+        assert_eq!(prim_syms.len(), 2, "expected both hex_nib_byte and ct_b64url_byte symbols: {prim_syms:?}");
+        for sym in &prim_syms {
+            let block = extract_symbol_block(&full_dis, &sym.full_name).expect("extract primitive disasm");
+            verify_branchless_ct(&block, &sym.full_name, arch, zero_branch_policy)
+                .unwrap_or_else(|e| panic!("{} CT branchless check failed: {e}\n{block}", sym.full_name));
+            for line in block.lines().skip(1) {
+                let low = line.to_ascii_lowercase();
+                assert!(!low.contains("cmov") && !low.contains("csel"), "{} synthesized cmov/csel: {line}\n{block}", sym.full_name);
+            }
+        }
+        let enc_syms = discover_ct_symbols(&full_dis, &["webhooks::to_hex".to_string(), "auth::ct_base64url_encode".to_string()])
+            .expect("discover to_hex and ct_base64url_encode in target_b");
+        assert_eq!(enc_syms.len(), 2, "expected both to_hex and ct_base64url_encode symbols: {enc_syms:?}");
+        for sym in &enc_syms {
+            let block = extract_symbol_block(&full_dis, &sym.full_name).expect("extract encoder disasm");
+            assert!(!block.to_ascii_lowercase().contains("encode_utf8"), "{} kept String::push UTF-8 branch:\n{block}", sym.full_name);
+            for line in block.lines().skip(1) {
+                let low = line.to_ascii_lowercase();
+                assert!(!low.contains("cmov") && !low.contains("csel"), "{} synthesized cmov/csel: {line}\n{block}", sym.full_name);
+            }
+        }
     }
 
     if has_valgrind {

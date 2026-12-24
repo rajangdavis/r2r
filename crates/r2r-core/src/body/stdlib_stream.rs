@@ -9,7 +9,7 @@ use crate::types::{rust_local_ident, ScalarType, Type};
 use r2r_zero::EffectMask;
 use std::collections::{BTreeMap, BTreeSet};
 
-const FILE_METHODS: &[&str] = &["each_line!"];
+const FILE_METHODS: &[&str] = &["each_line!", "read_bytes", "read_bytes!", "each_chunk!"];
 
 pub(super) const IO_BUFFERED_RUNTIME: &str = r#"
 #[allow(dead_code)]
@@ -268,6 +268,12 @@ impl<'a> BorrowScan<'a> {
         if let Some(n) = node.as_local_variable_operator_write_node() { self.visit(&n.value(), false); return; }
         if let Some(n) = node.as_local_variable_or_write_node() { self.visit(&n.value(), false); return; }
         if let Some(n) = node.as_local_variable_and_write_node() { self.visit(&n.value(), false); return; }
+        if let Some(n) = node.as_index_operator_write_node() {
+            if let Some(r) = n.receiver() { self.visit(&r, false); }
+            if let Some(args) = n.arguments() { for a in args.arguments().iter() { self.visit(&a, false); } }
+            self.visit(&n.value(), false);
+            return;
+        }
         if let Some(n) = node.as_interpolated_string_node() {
             for part in n.parts().iter() {
                 if let Some(emb) = part.as_embedded_statements_node() {
@@ -303,6 +309,8 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
     ) -> Result<LoweredExpr, CompileError> {
         match name {
             "each_line!" => self.lower_file_each_line(call, env),
+            "read_bytes" | "read_bytes!" => self.lower_file_read_bytes(call, name, env),
+            "each_chunk!" => self.lower_file_each_chunk(call, env),
             _ => Err(self.bad_suggest(
                 &call.location(),
                 format!("unknown method `{name}` on `File`"),
@@ -310,6 +318,85 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 FILE_METHODS.iter().copied(),
             )),
         }
+    }
+
+    fn lower_file_read_bytes(
+        &mut self,
+        call: &ruby_prism::CallNode<'a>,
+        name: &str,
+        env: &BTreeMap<String, Type>,
+    ) -> Result<LoweredExpr, CompileError> {
+        let label = format!("File.{name}");
+        let args = self.stdlib_pos_args(call, &label, 1)?;
+        let path_code = self.lower_str_arg(&args[0], env, &label)?;
+        self.mark_effect(EffectMask::IO);
+        let code = format!("std::fs::read({path_code}).map_err(|__e| __e.to_string())");
+        Ok(self.finish_stdlib_fallible(name.ends_with('!'), code, crate::body::stdlib_bytes::r2r_bytes_ty()))
+    }
+
+    fn lower_file_each_chunk(
+        &mut self,
+        call: &ruby_prism::CallNode<'a>,
+        env: &BTreeMap<String, Type>,
+    ) -> Result<LoweredExpr, CompileError> {
+        let loc = call.location();
+        let (pos, kw) = split_call_args(self, call)?;
+        if !kw.is_empty() {
+            return Err(self.bad(&loc, "`File.each_chunk!` does not accept keyword arguments"));
+        }
+        if pos.len() != 1 && pos.len() != 2 {
+            return Err(self.bad(&loc, format!("`File.each_chunk!` expects 1 or 2 arguments, got {}", pos.len())));
+        }
+        let path_code = self.lower_str_arg(&pos[0], env, "File.each_chunk!")?;
+        let chunk_sz_code = if pos.len() == 2 {
+            self.lower_i64_arg(&pos[1], env, "File.each_chunk!")?
+        } else {
+            "65536".to_string()
+        };
+        let Some(blk) = call.block().and_then(|b| b.as_block_node()) else {
+            return Err(self.bad(&loc, "`File.each_chunk!` requires a block, e.g. `|chunk|`"));
+        };
+        let param = self.extract_single_block_param(&blk, "File.each_chunk!")?;
+        let Some(stmts) = blk.body().and_then(|b| b.as_statements_node()) else {
+            return Err(self.bad(&blk.location(), "empty `File.each_chunk!` block"));
+        };
+        let bytes_ty = crate::body::stdlib_bytes::r2r_bytes_ty();
+        let written = crate::body::ruby_ergonomics::scan_written_names(&stmts);
+        let borrow_only = if param == "_" {
+            true
+        } else {
+            let p_list = vec![(param.clone(), bytes_ty.clone())];
+            let bo = crate::body::borrow_params::find_borrow_only_params(
+                &stmts, &p_list, &written, &BTreeSet::new(),
+                &self.config.helpers, &self.config.externs, &self.config.structs, &self.config.method_ctx,
+            );
+            bo.contains(&param)
+        };
+        let mut inner_env = env.clone();
+        if param != "_" { inner_env.insert(param.clone(), bytes_ty); }
+        self.mark_effect(EffectMask::IO);
+        self.mark_effect(EffectMask::FALLIBLE);
+        self.fallible = true;
+        self.escape_count += 1;
+        self.loop_depth += 1;
+        let body_res = self.lower_void_block_stmts(&stmts, &mut inner_env);
+        self.loop_depth -= 1;
+        let body_code = body_res?;
+        let bind_code = if param == "_" {
+            String::new()
+        } else {
+            let ident = rust_local_ident(&param);
+            if borrow_only {
+                format!("let {ident}: &[u8] = __r2r_chunk; ")
+            } else {
+                let mut_kw = if written.contains(&param) { "mut " } else { "" };
+                format!("let {mut_kw}{ident} = __r2r_chunk.to_vec(); ")
+            }
+        };
+        let code = format!(
+            "{{ let mut __r2r_file = std::fs::File::open({path_code}).map_err(|__e| __e.to_string())?; let __r2r_cs_i64: i64 = {chunk_sz_code}; if __r2r_cs_i64 <= 0 {{ return Err(\"File.each_chunk! chunk_size must be > 0\".to_string()); }} let __r2r_cs = usize::try_from(__r2r_cs_i64).unwrap_or(usize::MAX); let mut __r2r_buf: Vec<u8> = vec![0u8; __r2r_cs]; loop {{ let __r2r_n = match std::io::Read::read(&mut __r2r_file, &mut __r2r_buf) {{ Ok(0) => break, Ok(__n) => __n, Err(ref __e) if __e.kind() == std::io::ErrorKind::Interrupted => continue, Err(__e) => return Err(__e.to_string()), }}; let __r2r_chunk: &[u8] = &__r2r_buf[..__r2r_n]; {bind_code}{body_code} }} }}"
+        );
+        Ok(LoweredExpr::new(code, Type::Unit, true))
     }
 
     fn lower_file_each_line(
@@ -440,6 +527,11 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         arg: &ruby_prism::Node<'a>,
         env: &BTreeMap<String, Type>,
     ) -> Result<Option<LoweredExpr>, CompileError> {
+        if let Some(borrowed) = self.try_lower_nth_field_borrowed(arg, env)? {
+            self.mark_effect(EffectMask::IO);
+            self.require_runtime("io_helpers");
+            return Ok(Some(LoweredExpr::new(format!("r2r_io_puts({borrowed})"), Type::Unit, true)));
+        }
         let unwrapped = crate::body::narrow::unwrap_parens(arg);
         let inner_node = unwrapped.as_ref().unwrap_or(arg);
         let Some(c) = inner_node.as_call_node() else { return Ok(None); };

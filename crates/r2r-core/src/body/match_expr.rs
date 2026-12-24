@@ -6,73 +6,76 @@ use crate::domain::BodyExtension;
 use crate::types::{ScalarType, Type};
 use std::collections::{BTreeMap, BTreeSet};
 
+struct PreparedInArm<'a> {
+    pat_head: String,
+    arm_env: BTreeMap<String, Type>,
+    preamble: Vec<String>,
+    in_node: ruby_prism::InNode<'a>,
+}
+
+struct PreparedCaseMatch<'a> {
+    subj: LoweredExpr,
+    subj_ty: Type,
+    mode: MatchScrutineeMode,
+    arms: Vec<PreparedInArm<'a>>,
+    needs_unreachable: bool,
+}
+
+fn scrutinee_mode(subj_ty: &Type) -> Option<MatchScrutineeMode> {
+    match subj_ty {
+        ty if is_string_like(ty) => Some(MatchScrutineeMode::StrRef),
+        Type::Opt(inner) if is_string_like(inner) => Some(MatchScrutineeMode::OptStrRef),
+        Type::Opt(inner) if is_copy_type(inner) => Some(MatchScrutineeMode::Direct),
+        Type::Opt(_) | Type::Struct(_) | Type::Result(_, _) | Type::TaggedEnum(_)
+        | Type::Newtype { inner: ScalarType::String, .. } => Some(MatchScrutineeMode::OwnedClone),
+        ty if is_copy_type(ty) => Some(MatchScrutineeMode::Direct),
+        _ => None,
+    }
+}
+
+fn wrap_match_scrutinee(mode: MatchScrutineeMode, subj: &LoweredExpr, rust_arms: &[String]) -> String {
+    let arms_joined = rust_arms.join(", ");
+    let subj_clean = strip_single_outer_parens(&subj.code);
+    match mode {
+        MatchScrutineeMode::Direct => format!("match {subj_clean} {{ {arms_joined} }}"),
+        MatchScrutineeMode::StrRef => format!("{{ let __m_ref = &{}; let __m: &str = __m_ref; match __m {{ {arms_joined} }} }}", subj.wrap()),
+        MatchScrutineeMode::OptStrRef => format!("{{ let __m_ref = &{}; match __m_ref.as_deref() {{ {arms_joined} }} }}", subj.wrap()),
+        MatchScrutineeMode::OwnedClone => format!("match {}.clone() {{ {arms_joined} }}", subj.wrap()),
+    }
+}
+
 impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
-    pub(crate) fn lower_case_match_expr(
+    fn prepare_case_match(
         &mut self,
         node: &ruby_prism::CaseMatchNode<'a>,
         env: &BTreeMap<String, Type>,
-        expected: Option<&Type>,
-    ) -> Result<LoweredExpr, CompileError> {
+    ) -> Result<PreparedCaseMatch<'a>, CompileError> {
         let Some(pred_node) = node.predicate() else {
             return Err(self.bad(&node.location(), "`case/in` requires a subject expression"));
         };
         let subj = self.lower_expr(&pred_node, env, None)?;
         let subj_ty = default_int_lit(subj.ty.clone());
-
-        let mode = match &subj_ty {
-            ty if is_string_like(ty) => MatchScrutineeMode::StrRef,
-            Type::Opt(inner) if is_string_like(inner) => MatchScrutineeMode::OptStrRef,
-            Type::Opt(inner) if is_copy_type(inner) => MatchScrutineeMode::Direct,
-            Type::Opt(_)
-            | Type::Struct(_)
-            | Type::Result(_, _)
-            | Type::TaggedEnum(_)
-            | Type::Newtype { inner: ScalarType::String, .. } => MatchScrutineeMode::OwnedClone,
-            ty if is_copy_type(ty) => MatchScrutineeMode::Direct,
-            other => {
-                return Err(self.bad(
-                    &pred_node.location(),
-                    format!("`case/in` does not support matching on type `{}`", other.rust_type()),
-                ));
-            }
+        let Some(mode) = scrutinee_mode(&subj_ty) else {
+            return Err(self.bad(&pred_node.location(), format!("`case/in` does not support matching on type `{}`", subj_ty.rust_type())));
         };
-
         let cond_nodes: Vec<_> = node.conditions().iter().collect();
         if cond_nodes.is_empty() {
             return Err(self.bad(&node.location(), "`case/in` requires at least one `in` arm"));
         }
-
-        let mut arms: Vec<(String, Vec<String>, LoweredExpr, ruby_prism::Location<'a>)> = Vec::new();
+        let mut arms = Vec::with_capacity(cond_nodes.len());
         let mut coverage = MatchCoverage::default();
-
         for cond_node in &cond_nodes {
             let Some(in_node) = cond_node.as_in_node() else {
                 return Err(self.bad(&cond_node.location(), "expected `in` clause in `case/in`"));
             };
             let (raw_pat, user_guard) = self.split_in_pattern_guard(in_node.pattern())?;
             let has_user_guard = user_guard.is_some();
-
             let mut seen_bindings = BTreeSet::new();
             let mut field_counter = 0usize;
-            let lowered_pat = self.lower_match_pattern(
-                &raw_pat,
-                &subj_ty,
-                mode,
-                false,
-                false,
-                &mut seen_bindings,
-                &mut field_counter,
-            )?;
-
-            if !has_user_guard {
-                coverage.merge(&lowered_pat.coverage);
-            }
-
+            let lowered_pat = self.lower_match_pattern(&raw_pat, &subj_ty, mode, false, false, &mut seen_bindings, &mut field_counter)?;
+            if !has_user_guard { coverage.merge(&lowered_pat.coverage); }
             let mut arm_env = env.clone();
-            for (bname, bty, _) in &lowered_pat.bindings {
-                arm_env.insert(bname.clone(), bty.clone());
-            }
-
+            for (bname, bty, _) in &lowered_pat.bindings { arm_env.insert(bname.clone(), bty.clone()); }
             let mut all_guards = lowered_pat.extra_guards;
             if let Some((guard_expr_node, negated)) = user_guard {
                 let saved_reads = std::mem::take(&mut self.read_vars);
@@ -81,152 +84,128 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 self.read_vars.extend(guard_reads.iter().cloned());
                 let guard = guard_res?;
                 if guard.ty != Type::bool() {
-                    return Err(self.bad(
-                        &guard_expr_node.location(),
-                        format!(
-                            "`in` guard must be bool, got `{}`",
-                            guard.ty.rust_type()
-                        ),
-                    ));
+                    return Err(self.bad(&guard_expr_node.location(), format!("`in` guard must be bool, got `{}`", guard.ty.rust_type())));
                 }
-                let guard_preamble: Vec<String> = lowered_pat
-                    .bindings
-                    .iter()
-                    .filter(|(bname, _, needs_to_string)| {
-                        *needs_to_string && guard_reads.contains(bname)
-                    })
+                let guard_preamble: Vec<String> = lowered_pat.bindings.iter()
+                    .filter(|(bname, _, needs)| *needs && guard_reads.contains(bname))
                     .map(|(bname, _, _)| format!("let {bname} = {bname}.to_string();"))
                     .collect();
-                let guard_expr = if negated {
-                    negate_bool_expr(&guard.code)
-                } else {
-                    strip_single_outer_parens(&guard.code).to_string()
-                };
-                if guard_preamble.is_empty() {
-                    all_guards.push(guard_expr);
-                } else {
-                    all_guards.push(format!("{{ {} {guard_expr} }}", guard_preamble.join(" ")));
-                }
+                let guard_expr = if negated { negate_bool_expr(&guard.code) } else { strip_single_outer_parens(&guard.code).to_string() };
+                if guard_preamble.is_empty() { all_guards.push(guard_expr); }
+                else { all_guards.push(format!("{{ {} {guard_expr} }}", guard_preamble.join(" "))); }
             }
-
-            let Some(in_stmts) = in_node.statements() else {
-                return Err(self.bad(&in_node.location(), "empty `in` branch"));
-            };
-            let (mut lets, val) = self.lower_stmts_in_scope(&in_stmts, &mut arm_env, expected)?;
-
-            // Convert borrowed &str pattern bindings to owned String in arm body.
-            let mut preamble = Vec::new();
-            for (bname, _, needs_to_string) in &lowered_pat.bindings {
-                if *needs_to_string {
-                    preamble.push(format!("let {bname} = {bname}.to_string();"));
-                }
-            }
-            if !preamble.is_empty() {
-                preamble.append(&mut lets);
-                lets = preamble;
-            }
-
-            let pat_head = if all_guards.is_empty() {
-                lowered_pat.rust_pat
-            } else {
-                format!("{} if {}", lowered_pat.rust_pat, all_guards.join(" && "))
-            };
-            arms.push((pat_head, lets, val, in_node.location()));
+            let preamble = lowered_pat.bindings.iter()
+                .filter(|(_, _, needs)| *needs)
+                .map(|(bname, _, _)| format!("let {bname} = {bname}.to_string();"))
+                .collect();
+            let pat_head = if all_guards.is_empty() { lowered_pat.rust_pat } else { format!("{} if {}", lowered_pat.rust_pat, all_guards.join(" && ")) };
+            arms.push(PreparedInArm { pat_head, arm_env, preamble, in_node });
         }
+        let (_, needs_unreachable) = self.check_match_exhaustiveness(&node.location(), &subj_ty, &coverage, node.else_clause().is_some())?;
+        Ok(PreparedCaseMatch { subj, subj_ty, mode, arms, needs_unreachable })
+    }
 
-        let else_clause = node.else_clause();
-        let (exhaustive_without_else, needs_unreachable) =
-            self.check_match_exhaustiveness(&node.location(), &subj_ty, &coverage, else_clause.is_some())?;
-
-        let else_arm = if let Some(else_node) = else_clause {
+    pub(crate) fn lower_case_match_expr(
+        &mut self,
+        node: &ruby_prism::CaseMatchNode<'a>,
+        env: &BTreeMap<String, Type>,
+        expected: Option<&Type>,
+    ) -> Result<LoweredExpr, CompileError> {
+        let prep = self.prepare_case_match(node, env)?;
+        let mut arms = Vec::with_capacity(prep.arms.len());
+        for mut arm in prep.arms {
+            let Some(in_stmts) = arm.in_node.statements() else {
+                return Err(self.bad(&arm.in_node.location(), "empty `in` branch"));
+            };
+            let (mut lets, val) = self.lower_stmts_in_scope(&in_stmts, &mut arm.arm_env, expected)?;
+            if !arm.preamble.is_empty() {
+                arm.preamble.append(&mut lets);
+                lets = arm.preamble;
+            }
+            arms.push((arm.pat_head, lets, val, arm.in_node.location()));
+        }
+        let else_arm = if let Some(else_node) = node.else_clause() {
             let Some(est) = else_node.statements() else {
                 return Err(self.bad(&else_node.location(), "empty `else` branch in `case/in`"));
             };
             let mut else_env = env.clone();
             let (else_lets, else_val) = self.lower_stmts_in_scope(&est, &mut else_env, expected)?;
             Some((else_lets, else_val, else_node.location()))
-        } else {
-            let _ = exhaustive_without_else;
-            None
-        };
-
-        // Unify arm result types (allowing diverging return/raise arms).
+        } else { None };
         let mut unified: Option<Type> = None;
         for (_, _, val, arm_loc) in &arms {
             if !val.is_never {
-                unified = match unified {
-                    None => Some(val.ty.clone()),
-                    Some(acc) => Some(self.unify_types(arm_loc, &acc, &val.ty)?),
-                };
+                unified = Some(match unified { None => val.ty.clone(), Some(acc) => self.unify_types(arm_loc, &acc, &val.ty)? });
             }
         }
         if let Some((_, ref else_val, ref else_loc)) = else_arm {
             if !else_val.is_never {
-                unified = match unified {
-                    None => Some(else_val.ty.clone()),
-                    Some(acc) => Some(self.unify_types(else_loc, &acc, &else_val.ty)?),
-                };
+                unified = Some(match unified { None => else_val.ty.clone(), Some(acc) => self.unify_types(else_loc, &acc, &else_val.ty)? });
             }
         }
-
         let all_diverge = unified.is_none();
         let final_ty = unified.unwrap_or(Type::Unit);
-
         let mut rust_arms = Vec::with_capacity(arms.len() + 1);
         for (pat_head, lets, val, arm_loc) in arms {
-            let coerced = if val.is_never {
-                val
-            } else {
-                self.coerce_expr(&arm_loc, val, &final_ty)?
-            };
+            let coerced = if val.is_never { val } else { self.coerce_expr(&arm_loc, val, &final_ty)? };
             let clean = strip_single_outer_parens(&coerced.code);
-            let body = if lets.is_empty() {
-                clean.to_string()
-            } else {
-                format_branch_braced(&lets, clean)
-            };
+            let body = if lets.is_empty() { clean.to_string() } else { format_branch_braced(&lets, clean) };
             rust_arms.push(format!("{pat_head} => {body}"));
         }
-
         if let Some((else_lets, else_val, else_loc)) = else_arm {
-            let else_c = if else_val.is_never {
-                else_val
-            } else {
-                self.coerce_expr(&else_loc, else_val, &final_ty)?
-            };
+            let else_c = if else_val.is_never { else_val } else { self.coerce_expr(&else_loc, else_val, &final_ty)? };
             let clean = strip_single_outer_parens(&else_c.code);
-            let body = if else_lets.is_empty() {
-                clean.to_string()
-            } else {
-                format_branch_braced(&else_lets, clean)
-            };
+            let body = if else_lets.is_empty() { clean.to_string() } else { format_branch_braced(&else_lets, clean) };
             rust_arms.push(format!("_ => {body}"));
-        } else if needs_unreachable {
+        } else if prep.needs_unreachable {
             rust_arms.push("_ => unreachable!()".to_string());
         }
+        let _ = prep.subj_ty;
+        let code = wrap_match_scrutinee(prep.mode, &prep.subj, &rust_arms);
+        if all_diverge { Ok(LoweredExpr::never(code)) } else { Ok(LoweredExpr::new(code, final_ty, true)) }
+    }
 
-        let arms_joined = rust_arms.join(", ");
-        let subj_clean = strip_single_outer_parens(&subj.code);
-        let code = match mode {
-            MatchScrutineeMode::Direct => format!("match {subj_clean} {{ {arms_joined} }}"),
-            MatchScrutineeMode::StrRef => format!(
-                "{{ let __m_ref = &{}; let __m: &str = __m_ref; match __m {{ {arms_joined} }} }}",
-                subj.wrap()
-            ),
-            MatchScrutineeMode::OptStrRef => format!(
-                "{{ let __m_ref = &{}; match __m_ref.as_deref() {{ {arms_joined} }} }}",
-                subj.wrap()
-            ),
-            MatchScrutineeMode::OwnedClone => {
-                format!("match {}.clone() {{ {arms_joined} }}", subj.wrap())
-            }
-        };
-
-        if all_diverge {
-            Ok(LoweredExpr::never(code))
-        } else {
-            Ok(LoweredExpr::new(code, final_ty, true))
+    pub(crate) fn lower_case_match_stmt(
+        &mut self,
+        node: &ruby_prism::CaseMatchNode<'a>,
+        env: &BTreeMap<String, Type>,
+    ) -> Result<String, CompileError> {
+        let prep = self.prepare_case_match(node, env)?;
+        let mut rust_arms = Vec::with_capacity(prep.arms.len() + 1);
+        for mut arm in prep.arms {
+            let body = match arm.in_node.statements() {
+                Some(in_stmts) => self.lower_void_block_stmts(&in_stmts, &mut arm.arm_env)?,
+                None => String::new(),
+            };
+            if !body.is_empty() { arm.preamble.push(body); }
+            let arm_block = if arm.preamble.is_empty() { "{}".to_string() } else { format!("{{ {} }}", arm.preamble.join(" ")) };
+            rust_arms.push(format!("{} => {arm_block}", arm.pat_head));
         }
+        if let Some(else_node) = node.else_clause() {
+            let mut else_env = env.clone();
+            let else_body = match else_node.statements() {
+                Some(est) => self.lower_void_block_stmts(&est, &mut else_env)?,
+                None => String::new(),
+            };
+            let arm_block = if else_body.is_empty() { "{}".to_string() } else { format!("{{ {else_body} }}") };
+            rust_arms.push(format!("_ => {arm_block}"));
+        } else if prep.needs_unreachable {
+            rust_arms.push("_ => unreachable!(\"r2r exhaustive match\")".to_string());
+        }
+        let _ = prep.subj_ty;
+        Ok(wrap_match_scrutinee(prep.mode, &prep.subj, &rust_arms))
+    }
+
+    pub(super) fn probe_in_arm_env(&self, subj_ty: &Type, pat: ruby_prism::Node<'a>, env: &BTreeMap<String, Type>) -> BTreeMap<String, Type> {
+        let mut arm_env = env.clone();
+        let Some(mode) = scrutinee_mode(subj_ty) else { return arm_env };
+        if let Ok((raw_pat, _)) = self.split_in_pattern_guard(pat) {
+            let (mut seen, mut fc) = (BTreeSet::new(), 0usize);
+            if let Ok(lp) = self.lower_match_pattern(&raw_pat, subj_ty, mode, false, false, &mut seen, &mut fc) {
+                for (bname, bty, _) in lp.bindings { arm_env.insert(bname, bty); }
+            }
+        }
+        arm_env
     }
 
     fn split_in_pattern_guard(

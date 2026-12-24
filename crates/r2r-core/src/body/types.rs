@@ -109,6 +109,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 Ok(Type::opt(u))
             }
             (Type::Map(av), Type::Map(bv)) => Ok(Type::map(self.unify_types(loc, av, bv)?)),
+            (Type::Set(ae), Type::Set(be)) => Ok(Type::set(self.unify_types(loc, ae, be)?)),
             (Type::Result(ok1, err1), Type::Result(ok2, err2)) => {
                 let ok = self.unify_result_slot(loc, ok1, ok2)?;
                 let err = self.unify_result_slot(loc, err1, err2)?;
@@ -403,6 +404,13 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             return Ok(LoweredExpr::new(format!("{}.saturating_mul(u32::try_from({rc}.max(0)).unwrap_or(u32::MAX))", lhs.wrap()), duration_type(), true));
         }
 
+        // Set algebra operators (|, &, -)
+        if matches!(op, "|" | "&" | "-") {
+            if let Type::Set(elem) = lhs.ty.clone() {
+                return self.lower_set_binary_op(loc, op, lhs, rhs, &elem);
+            }
+        }
+
         // String concatenation
         if op == "+" && is_string_like(&lhs.ty) && is_string_like(&rhs.ty) {
             return Ok(LoweredExpr::new(
@@ -497,6 +505,9 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                     true,
                 ));
             }
+            if lhs.ty == rhs.ty && matches!(&lhs.ty, Type::Opaque(n) if n == "Vec<u8>") {
+                return Ok(LoweredExpr::new(format!("(&*{} {op} &*{})", lhs.wrap(), rhs.wrap()), Type::bool(), true));
+            }
             if lhs.ty == rhs.ty && matches!(lhs.ty, Type::Newtype { inner: ScalarType::String, .. }) {
                 return Ok(LoweredExpr::new(
                     format!("({}.as_str() {op} {}.as_str())", lhs.wrap(), rhs.wrap()),
@@ -507,7 +518,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             let ty = self.unify_types(loc, &lhs.ty, &rhs.ty)?;
             let l = self.coerce_expr(loc, lhs, &ty)?;
             let r = self.coerce_expr(loc, rhs, &ty)?;
-            let (lc, rc) = if matches!(ty, Type::TaggedEnum(_) | Type::Result(_, _) | Type::Map(_)) {
+            let (lc, rc) = if matches!(ty, Type::TaggedEnum(_) | Type::Result(_, _) | Type::Map(_) | Type::Set(_)) {
                 (owned_expr(&l), owned_expr(&r))
             } else {
                 (l.wrap(), r.wrap())
@@ -585,6 +596,7 @@ pub(crate) fn default_int_lit(ty: Type) -> Type {
         Type::Opt(inner) => Type::opt(default_int_lit(*inner)),
         Type::List(inner) => Type::list(default_int_lit(*inner)),
         Type::Map(val) => Type::map(default_int_lit(*val)),
+        Type::Set(elem) => Type::set(default_int_lit(*elem)),
         Type::Result(ok, err) => Type::result(default_int_lit(*ok), default_int_lit(*err)),
         other => other,
     }
@@ -600,6 +612,7 @@ pub(crate) fn finalize_inferred_type(ty: Type) -> Type {
         Type::Opt(inner) => Type::opt(finalize_inferred_type(*inner)),
         Type::List(inner) => Type::list(finalize_inferred_type(*inner)),
         Type::Map(val) => Type::map(finalize_inferred_type(*val)),
+        Type::Set(elem) => Type::set(finalize_inferred_type(*elem)),
         other => other,
     }
 }

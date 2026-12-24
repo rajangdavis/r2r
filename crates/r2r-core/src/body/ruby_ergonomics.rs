@@ -74,10 +74,14 @@ impl MutScan {
             if let Some(base) = w.receiver().as_ref().and_then(receiver_base) {
                 self.force(&base);
             }
+        } else if let Some(w) = node.as_index_operator_write_node() {
+            if let Some(base) = w.receiver().as_ref().and_then(receiver_base) {
+                self.force(&base);
+            }
         } else if let Some(c) = node.as_call_node() {
             let name = String::from_utf8_lossy(c.name().as_slice()).into_owned();
             let setter = name.ends_with('=') && !matches!(name.as_str(), "==" | "!=" | ">=" | "<=");
-            let mutating = setter || name == "push" || name == "<<" || name == "pop" || name == "delete";
+            let mutating = setter || matches!(name.as_str(), "push" | "<<" | "pop" | "delete" | "add" | "add?" | "insert" | "remove" | "clear");
             if mutating {
                 if let Some(base) = c.receiver().as_ref().and_then(receiver_base) {
                     self.force(&base);
@@ -140,6 +144,16 @@ impl MutScan {
 }
 
 impl<'pr> Visit<'pr> for MutScan {
+    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
+        for stmt in node.body().iter() {
+            if let Some(c) = stmt.as_call_node() {
+                if c.name().as_slice() == b"append" {
+                    if let Some(base) = c.receiver().as_ref().and_then(receiver_base) { self.force(&base); }
+                }
+            }
+        }
+        ruby_prism::visit_statements_node(self, node);
+    }
     fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
         if !self.scoped { ruby_prism::visit_block_node(self, node); return; }
         if let Some(body) = node.body() { let mut c = self.spawn_child(); c.visit(&body); self.merge_child(c); }
@@ -158,6 +172,12 @@ impl<'pr> Visit<'pr> for MutScan {
     }
     fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
         if !self.scoped { ruby_prism::visit_case_node(self, node); return; }
+        if let Some(pred) = node.predicate() { self.visit(&pred); }
+        for cond in node.conditions().iter() { let mut c = self.spawn_child(); c.visit(&cond); self.merge_child(c); }
+        if let Some(ec) = node.else_clause() { let mut c = self.spawn_child(); c.visit(&ec.as_node()); self.merge_child(c); }
+    }
+    fn visit_case_match_node(&mut self, node: &ruby_prism::CaseMatchNode<'pr>) {
+        if !self.scoped { ruby_prism::visit_case_match_node(self, node); return; }
         if let Some(pred) = node.predicate() { self.visit(&pred); }
         for cond in node.conditions().iter() { let mut c = self.spawn_child(); c.visit(&cond); self.merge_child(c); }
         if let Some(ec) = node.else_clause() { let mut c = self.spawn_child(); c.visit(&ec.as_node()); self.merge_child(c); }
@@ -183,17 +203,13 @@ pub(super) fn scan_mut_locals_with_methods(
         arg_mutating: arg_mutating.clone(),
         ..MutScan::default()
     };
-    for node in stmts.body().iter() {
-        scan.visit(&node);
-    }
+    scan.visit_statements_node(stmts);
     scan.finish()
 }
 
 pub(super) fn scan_written_names(stmts: &ruby_prism::StatementsNode<'_>) -> BTreeSet<String> {
     let mut scan = MutScan::default();
-    for node in stmts.body().iter() {
-        scan.visit(&node);
-    }
+    scan.visit_statements_node(stmts);
     scan.counts.keys().cloned().chain(scan.forced).collect()
 }
 
@@ -363,38 +379,28 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         env: &BTreeMap<String, Type>,
         tail_expected: Option<&Type>,
     ) -> Result<Option<Option<Type>>, CompileError> {
-        let empty_arr = assign.value().as_array_node().is_some_and(|a| a.elements().is_empty());
-        let empty_hash = !empty_arr && crate::body::hash_ops::is_empty_hash_node(&assign.value());
-        if (!empty_arr && !empty_hash) || env.contains_key(raw) {
-            return Ok(None);
-        }
-        let hint = self.infer_empty_hint(raw, rest, env, empty_hash).or_else(|| {
-            rest.last().and_then(|n| n.as_local_variable_read_node())
-                .is_some_and(|lv| lv.name().as_slice() == raw.as_bytes())
-                .then(|| tail_expected.cloned()).flatten()
+        use crate::body::set_ops::EmptyCollKind;
+        let kind = if assign.value().as_array_node().is_some_and(|a| a.elements().is_empty()) { Some(EmptyCollKind::List) }
+            else if crate::body::hash_ops::is_empty_hash_node(&assign.value()) { Some(EmptyCollKind::Map) }
+            else if crate::body::set_ops::is_empty_set_node(&assign.value()) { Some(EmptyCollKind::Set) } else { None };
+        let Some(kind) = kind else { return Ok(None); };
+        if env.contains_key(raw) { return Ok(None); }
+        let hint = self.infer_empty_hint(raw, rest, env, kind).or_else(|| {
+            rest.last().and_then(|n| n.as_local_variable_read_node()).is_some_and(|lv| lv.name().as_slice() == raw.as_bytes()).then(|| tail_expected.cloned()).flatten()
         });
         if hint.is_none() && self.config.method_ctx.infer_probe {
-            let msg = if empty_arr { "pending []" } else { "pending {}" };
+            let msg = match kind { EmptyCollKind::List => "pending []", EmptyCollKind::Map => "pending {}", EmptyCollKind::Set => "pending Set.new" };
             return Err(self.diag_code(&assign.value().location(), crate::body::infer::PENDING_INFER_CODE, msg));
         }
         Ok(Some(hint))
     }
     pub(super) fn infer_empty_array_hint(&mut self, var: &str, nodes: &[Node<'a>], env: &BTreeMap<String, Type>) -> Option<Type> {
-        self.infer_empty_hint(var, nodes, env, false)
+        self.infer_empty_hint(var, nodes, env, crate::body::set_ops::EmptyCollKind::List)
     }
-
-    fn infer_empty_hint(
-        &mut self,
-        var: &str,
-        nodes: &[Node<'a>],
-        env: &BTreeMap<String, Type>,
-        want_hash: bool,
-    ) -> Option<Type> {
+    fn infer_empty_hint(&mut self, var: &str, nodes: &[Node<'a>], env: &BTreeMap<String, Type>, kind: crate::body::set_ops::EmptyCollKind) -> Option<Type> {
         let mut probe_env = env.clone();
         for node in nodes {
-            if let Some(found) = self.scan_node_for_push(var, node, &mut probe_env, want_hash) {
-                return Some(found);
-            }
+            if let Some(found) = self.scan_node_for_push(var, node, &mut probe_env, kind) { return Some(found); }
             for narrowed in crate::body::narrow::extract_guard_narrow_vars(node) {
                 if let Some(Type::Opt(inner)) = probe_env.get(&narrowed).cloned() {
                     probe_env.insert(narrowed, *inner);
@@ -404,135 +410,109 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         None
     }
 
-    fn scan_node_for_push(
-        &mut self,
-        var: &str,
-        node: &Node<'a>,
-        env: &mut BTreeMap<String, Type>,
-        want_hash: bool,
-    ) -> Option<Type> {
+    fn scan_node_for_push(&mut self, var: &str, node: &Node<'a>, env: &mut BTreeMap<String, Type>, kind: crate::body::set_ops::EmptyCollKind) -> Option<Type> {
+        use crate::body::set_ops::{is_set_binary_op_method, is_set_infer_method, EmptyCollKind};
         if let Some(w) = node.as_local_variable_write_node() {
             let wname = String::from_utf8_lossy(w.name().as_slice()).into_owned();
-            if let Some(found) = self.scan_node_for_push(var, &w.value(), env, want_hash) {
-                return Some(found);
-            }
-            if wname != var {
-                if let Some(ty) = self.probe_expr_type(&w.value(), env) {
-                    env.insert(wname, ty);
-                }
+            if let Some(found) = self.scan_node_for_push(var, &w.value(), env, kind) { return Some(found); }
+            if wname != var { if let Some(ty) = self.probe_expr_type(&w.value(), env) { env.insert(wname, ty); } }
+            return None;
+        }
+        if let Some(idx_op) = node.as_index_operator_write_node() {
+            if kind == EmptyCollKind::Map && idx_op.block().is_none() && idx_op.receiver().as_ref().and_then(receiver_base).as_deref() == Some(var) {
+                return self.probe_expr_type(&idx_op.value(), env).map(Type::map);
             }
             return None;
+        }
+        if let Some(and_n) = node.as_and_node() {
+            return self.scan_node_for_push(var, &and_n.left(), env, kind).or_else(|| self.scan_node_for_push(var, &and_n.right(), env, kind));
+        }
+        if let Some(or_n) = node.as_or_node() {
+            return self.scan_node_for_push(var, &or_n.left(), env, kind).or_else(|| self.scan_node_for_push(var, &or_n.right(), env, kind));
         }
         if let Some(c) = node.as_call_node() {
             let cname = String::from_utf8_lossy(c.name().as_slice()).into_owned();
             if c.block().is_none() {
                 if let Some(recv) = c.receiver() {
+                    if cname == "!" && c.arguments().is_none() { return self.scan_node_for_push(var, &recv, env, kind); }
                     let rname = node_name(&recv).or_else(|| {
                         let rc = recv.as_call_node()?;
-                        (rc.receiver().is_none() && rc.arguments().is_none() && rc.block().is_none())
-                            .then(|| String::from_utf8_lossy(rc.name().as_slice()).into_owned())
+                        (rc.receiver().is_none() && rc.arguments().is_none() && rc.block().is_none()).then(|| String::from_utf8_lossy(rc.name().as_slice()).into_owned())
                     });
                     if rname.as_deref() == Some(var) {
                         let args: Vec<_> = c.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
-                        if want_hash {
-                            if cname == "[]=" && args.len() == 2 {
-                                return self.probe_expr_type(&args[1], env).map(Type::map);
+                        match kind {
+                            EmptyCollKind::Map if cname == "[]=" && args.len() == 2 => return self.probe_expr_type(&args[1], env).map(Type::map),
+                            EmptyCollKind::Set if args.len() == 1 && is_set_infer_method(&cname) => return self.probe_expr_type(&args[0], env).map(Type::set),
+                            EmptyCollKind::Set if args.len() == 1 && is_set_binary_op_method(&cname) => {
+                                if let Some(Type::Set(el)) = self.probe_expr_type(&args[0], env) { return Some(Type::set(*el)); }
                             }
-                        } else if args.len() == 1 {
-                            if cname == "<<" || cname == "push" || cname == "append" {
-                                return self.probe_expr_type(&args[0], env).map(Type::list);
+                            EmptyCollKind::List if args.len() == 1 => {
+                                if cname == "<<" || cname == "push" || cname == "append" { return self.probe_expr_type(&args[0], env).map(Type::list); }
+                                if cname == "concat" { if let Some(Type::List(el)) = self.probe_expr_type(&args[0], env) { return Some(Type::list(*el)); } }
                             }
-                            if cname == "concat" {
-                                if let Some(Type::List(el)) = self.probe_expr_type(&args[0], env) {
-                                    return Some(Type::list(*el));
-                                }
-                            }
+                            _ => {}
                         }
                     }
                 }
             } else if let Some(blk) = c.block().and_then(|b| b.as_block_node()) {
                 if let Some(stmts) = blk.body().and_then(|b| b.as_statements_node()) {
                     let mut blk_env = env.clone();
-                    let params: Vec<String> = blk.parameters()
-                        .and_then(|p| p.as_block_parameters_node())
-                        .and_then(|bp| bp.parameters())
-                        .map(|pl| pl.requireds().iter().filter_map(|r| r.as_required_parameter_node().map(|rn| String::from_utf8_lossy(rn.name().as_slice()).into_owned())).collect())
-                        .unwrap_or_default();
+                    let params: Vec<String> = blk.parameters().and_then(|p| p.as_block_parameters_node()).and_then(|bp| bp.parameters())
+                        .map(|pl| pl.requireds().iter().filter_map(|r| r.as_required_parameter_node().map(|rn| String::from_utf8_lossy(rn.name().as_slice()).into_owned())).collect()).unwrap_or_default();
                     if let Some(recv) = c.receiver() {
-                        if recv.as_range_node().is_some() && params.len() == 1 {
-                            blk_env.insert(params[0].clone(), Type::i64());
-                        } else if let Some(rty) = self.probe_expr_type(&recv, env) {
+                        if recv.as_range_node().is_some() && params.len() == 1 { blk_env.insert(params[0].clone(), Type::i64()); }
+                        else if let Some(rty) = self.probe_expr_type(&recv, env) {
                             match rty {
-                                Type::List(el) if params.len() == 1 => { blk_env.insert(params[0].clone(), *el); }
-                                Type::List(el) if params.len() == 2 && cname == "each_with_index" => {
-                                    blk_env.insert(params[0].clone(), *el); blk_env.insert(params[1].clone(), Type::i64());
-                                }
-                                Type::Map(v) if params.len() == 2 && cname == "each" => {
-                                    blk_env.insert(params[0].clone(), Type::string()); blk_env.insert(params[1].clone(), *v);
-                                }
+                                Type::List(el) | Type::Set(el) if params.len() == 1 => { blk_env.insert(params[0].clone(), *el); }
+                                Type::List(el) if params.len() == 2 && cname == "each_with_index" => { blk_env.insert(params[0].clone(), *el); blk_env.insert(params[1].clone(), Type::i64()); }
+                                Type::Map(v) if params.len() == 2 && cname == "each" => { blk_env.insert(params[0].clone(), Type::string()); blk_env.insert(params[1].clone(), *v); }
                                 _ => {}
                             }
                         }
                     }
                     let child_nodes: Vec<_> = stmts.body().iter().collect();
-                    if let Some(found) = self.infer_empty_hint(var, &child_nodes, &blk_env, want_hash) {
-                        return Some(found);
-                    }
+                    if let Some(found) = self.infer_empty_hint(var, &child_nodes, &blk_env, kind) { return Some(found); }
                 }
             }
             return None;
         }
         if let Some(if_n) = node.as_if_node() {
+            if let Some(t) = self.scan_node_for_push(var, &if_n.predicate(), env, kind) { return Some(t); }
             let then_env = narrow_probe_env(&if_n.predicate(), true, env);
-            if let Some(s) = if_n.statements() {
-                let ns: Vec<_> = s.body().iter().collect();
-                if let Some(t) = self.infer_empty_hint(var, &ns, &then_env, want_hash) { return Some(t); }
-            }
+            if let Some(s) = if_n.statements() { let ns: Vec<_> = s.body().iter().collect(); if let Some(t) = self.infer_empty_hint(var, &ns, &then_env, kind) { return Some(t); } }
             if let Some(sub) = if_n.subsequent() {
                 let mut else_env = narrow_probe_env(&if_n.predicate(), false, env);
-                if let Some(el) = sub.as_else_node() {
-                    if let Some(s) = el.statements() {
-                        let ns: Vec<_> = s.body().iter().collect();
-                        if let Some(t) = self.infer_empty_hint(var, &ns, &else_env, want_hash) { return Some(t); }
-                    }
-                } else if let Some(t) = self.scan_node_for_push(var, &sub, &mut else_env, want_hash) {
-                    return Some(t);
-                }
+                if let Some(el) = sub.as_else_node() { if let Some(s) = el.statements() { let ns: Vec<_> = s.body().iter().collect(); if let Some(t) = self.infer_empty_hint(var, &ns, &else_env, kind) { return Some(t); } } }
+                else if let Some(t) = self.scan_node_for_push(var, &sub, &mut else_env, kind) { return Some(t); }
             }
         } else if let Some(un_n) = node.as_unless_node() {
+            if let Some(t) = self.scan_node_for_push(var, &un_n.predicate(), env, kind) { return Some(t); }
             let then_env = narrow_probe_env(&un_n.predicate(), false, env);
-            if let Some(s) = un_n.statements() {
-                let ns: Vec<_> = s.body().iter().collect();
-                if let Some(t) = self.infer_empty_hint(var, &ns, &then_env, want_hash) { return Some(t); }
-            }
+            if let Some(s) = un_n.statements() { let ns: Vec<_> = s.body().iter().collect(); if let Some(t) = self.infer_empty_hint(var, &ns, &then_env, kind) { return Some(t); } }
             if let Some(el) = un_n.else_clause() {
                 let else_env = narrow_probe_env(&un_n.predicate(), true, env);
-                if let Some(s) = el.statements() {
-                    let ns: Vec<_> = s.body().iter().collect();
-                    if let Some(t) = self.infer_empty_hint(var, &ns, &else_env, want_hash) { return Some(t); }
-                }
+                if let Some(s) = el.statements() { let ns: Vec<_> = s.body().iter().collect(); if let Some(t) = self.infer_empty_hint(var, &ns, &else_env, kind) { return Some(t); } }
             }
         } else if let Some(wh_n) = node.as_while_node() {
-            if let Some(s) = wh_n.statements() {
-                let ns: Vec<_> = s.body().iter().collect();
-                if let Some(t) = self.infer_empty_hint(var, &ns, env, want_hash) { return Some(t); }
-            }
+            if let Some(t) = self.scan_node_for_push(var, &wh_n.predicate(), env, kind) { return Some(t); }
+            if let Some(s) = wh_n.statements() { let ns: Vec<_> = s.body().iter().collect(); if let Some(t) = self.infer_empty_hint(var, &ns, env, kind) { return Some(t); } }
         } else if let Some(ut_n) = node.as_until_node() {
-            if let Some(s) = ut_n.statements() {
-                let ns: Vec<_> = s.body().iter().collect();
-                if let Some(t) = self.infer_empty_hint(var, &ns, env, want_hash) { return Some(t); }
-            }
+            if let Some(t) = self.scan_node_for_push(var, &ut_n.predicate(), env, kind) { return Some(t); }
+            if let Some(s) = ut_n.statements() { let ns: Vec<_> = s.body().iter().collect(); if let Some(t) = self.infer_empty_hint(var, &ns, env, kind) { return Some(t); } }
         } else if let Some(cs_n) = node.as_case_node() {
-            for cond in cs_n.conditions().iter() {
-                if let Some(s) = cond.as_when_node().and_then(|w| w.statements()) {
+            for cond in cs_n.conditions().iter() { if let Some(s) = cond.as_when_node().and_then(|w| w.statements()) { let ns: Vec<_> = s.body().iter().collect(); if let Some(t) = self.infer_empty_hint(var, &ns, env, kind) { return Some(t); } } }
+            if let Some(s) = cs_n.else_clause().and_then(|e| e.statements()) { let ns: Vec<_> = s.body().iter().collect(); if let Some(t) = self.infer_empty_hint(var, &ns, env, kind) { return Some(t); } }
+        } else if let Some(cm_n) = node.as_case_match_node() {
+            let subj_ty = cm_n.predicate().and_then(|p| self.probe_expr_type(&p, env));
+            for cond in cm_n.conditions().iter() {
+                if let Some(in_n) = cond.as_in_node() { if let Some(s) = in_n.statements() {
+                    let arm_env = subj_ty.as_ref().map(|t| self.probe_in_arm_env(t, in_n.pattern(), env));
                     let ns: Vec<_> = s.body().iter().collect();
-                    if let Some(t) = self.infer_empty_hint(var, &ns, env, want_hash) { return Some(t); }
-                }
+                    if let Some(t) = self.infer_empty_hint(var, &ns, arm_env.as_ref().unwrap_or(env), kind) { return Some(t); }
+                } }
             }
-            if let Some(s) = cs_n.else_clause().and_then(|e| e.statements()) {
-                let ns: Vec<_> = s.body().iter().collect();
-                if let Some(t) = self.infer_empty_hint(var, &ns, env, want_hash) { return Some(t); }
-            }
+            if let Some(s) = cm_n.else_clause().and_then(|e| e.statements()) { let ns: Vec<_> = s.body().iter().collect(); if let Some(t) = self.infer_empty_hint(var, &ns, env, kind) { return Some(t); } }
         }
         None
     }

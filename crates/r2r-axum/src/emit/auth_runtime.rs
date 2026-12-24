@@ -289,6 +289,53 @@ fn derive_epoch_key(secret: &[u8], epoch: u32) -> hmac::Key {
     hmac::Key::new(hmac::HMAC_SHA256, &*key_bytes)
 }
 
+#[inline(always)]
+fn ct_gt_mask(v: u8, bound: u8) -> u8 {
+    let diff = core::hint::black_box(bound).wrapping_sub(v);
+    core::hint::black_box((diff >> 7).wrapping_neg())
+}
+
+#[inline(never)]
+fn ct_b64url_byte(v: u8) -> u8 {
+    let x = v & 0x3f;
+    let m_lower = ct_gt_mask(x, 25);
+    let m_digit = ct_gt_mask(x, 51);
+    let m_dash = ct_gt_mask(x, 61);
+    let m_under = ct_gt_mask(x, 62);
+    x.wrapping_add(65)
+        .wrapping_add(m_lower & 6)
+        .wrapping_add(m_digit & 181)
+        .wrapping_add(m_dash & 243)
+        .wrapping_add(m_under & 49)
+}
+
+/// Constant-time, lookup-table-free RFC 4648 base64url (no-pad) encoder for MAC/token bytes.
+#[inline(never)]
+pub fn ct_base64url_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let (b0, b1, b2) = (bytes[i], bytes[i + 1], bytes[i + 2]);
+        out.push((ct_b64url_byte(b0 >> 2) & 0x7f) as char);
+        out.push((ct_b64url_byte(((b0 & 0x03) << 4) | (b1 >> 4)) & 0x7f) as char);
+        out.push((ct_b64url_byte(((b1 & 0x0f) << 2) | (b2 >> 6)) & 0x7f) as char);
+        out.push((ct_b64url_byte(b2 & 0x3f) & 0x7f) as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let b0 = bytes[i];
+        out.push((ct_b64url_byte(b0 >> 2) & 0x7f) as char);
+        out.push((ct_b64url_byte((b0 & 0x03) << 4) & 0x7f) as char);
+    } else if rem == 2 {
+        let (b0, b1) = (bytes[i], bytes[i + 1]);
+        out.push((ct_b64url_byte(b0 >> 2) & 0x7f) as char);
+        out.push((ct_b64url_byte(((b0 & 0x03) << 4) | (b1 >> 4)) & 0x7f) as char);
+        out.push((ct_b64url_byte((b1 & 0x0f) << 2) & 0x7f) as char);
+    }
+    out
+}
+
 /// Mint a signed `sokuryu1.<payload_b64url>.<sig_b64url>` token matching `r2r-rmcp` byte-for-byte.
 pub fn mint_sokuryu_token(claims: &SokuryuTokenClaims) -> Result<String, &'static str> {
     if claims.epoch == 0 {
@@ -300,7 +347,7 @@ pub fn mint_sokuryu_token(claims: &SokuryuTokenClaims) -> Result<String, &'stati
     let signing_input = format!("sokuryu1.{payload_b64}");
     let key = derive_epoch_key(&secret, claims.epoch);
     let tag = hmac::sign(&key, signing_input.as_bytes());
-    let sig_b64 = URL_SAFE_NO_PAD.encode(tag.as_ref());
+    let sig_b64 = ct_base64url_encode(tag.as_ref());
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 

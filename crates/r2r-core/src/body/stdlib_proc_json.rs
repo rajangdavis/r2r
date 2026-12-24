@@ -16,6 +16,7 @@ const JSON_METHODS: &[&str] = &[
     "escape", "str", "int", "bool", "opt_str", "kv", "array", "object", "parse", "valid?",
     "compact", "compact!", "extract_path", "extract_path!", "extract_paths", "extract_paths!",
     "extract_length", "extract_length!", "scan_paths!",
+    "each_element!", "write_compact!", "write_pretty!", "write_compact_raw!", "write_escaped!",
 ];
 const JSON_VALUE_METHODS: &[&str] = &[
     "get", "at", "[]", "dig", "str", "as_str", "int", "as_i64", "as_f64", "bool", "as_bool",
@@ -346,6 +347,11 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 Ok(self.finish_stdlib_fallible(name.ends_with('!'), format!("r2r_json_extract_length({raw}, {keys})"), Type::i64()))
             }
             "scan_paths!" => self.lower_json_scan_paths(call, env),
+            "each_element!" => self.lower_json_each_element(call, env),
+            "write_compact!" => self.lower_json_write_val(call, env, false),
+            "write_pretty!" => self.lower_json_write_val(call, env, true),
+            "write_compact_raw!" => self.lower_json_write_compact_raw(call, env),
+            "write_escaped!" => self.lower_json_write_escaped(call, env),
             "extract_paths" | "extract_paths!" => {
                 let args = self.stdlib_pos_args(call, &label, 2)?;
                 let raw = self.lower_str_arg(&args[0], env, &label)?;

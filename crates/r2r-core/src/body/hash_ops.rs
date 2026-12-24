@@ -14,9 +14,14 @@ const MAP_METHODS: &[&str] = &[
 ];
 
 fn local_var_name(node: &Node<'_>) -> Option<String> {
-    node.as_local_variable_read_node()
-        .map(|lv| String::from_utf8_lossy(lv.name().as_slice()).into_owned())
+    if let Some(lv) = node.as_local_variable_read_node() {
+        return Some(String::from_utf8_lossy(lv.name().as_slice()).into_owned());
+    }
+    let c = node.as_call_node()?;
+    (c.receiver().is_none() && c.arguments().is_none() && c.block().is_none())
+        .then(|| String::from_utf8_lossy(c.name().as_slice()).into_owned())
 }
+
 
 pub(super) fn is_empty_hash_node(node: &Node<'_>) -> bool {
     if node.as_hash_node().is_some_and(|h| h.elements().is_empty()) {
@@ -211,6 +216,69 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         let v_coerced = self.coerce_expr(&args[1].location(), v_expr, &val_ty)?;
         Ok(Some(format!("{target}.insert({}, {});", self.own_value(&k_expr), self.own_value(&v_coerced))))
     }
+
+    pub(super) fn try_lower_hash_index_op_write(
+        &mut self,
+        node: &ruby_prism::IndexOperatorWriteNode<'a>,
+        env: &BTreeMap<String, Type>,
+    ) -> Result<Option<String>, CompileError> {
+        let Some(recv_node) = node.receiver() else { return Ok(None) };
+        let Some((target, ty)) = self.hash_place_expr(&recv_node, env) else { return Ok(None) };
+        let Type::Map(val_ty) = ty else { return Ok(None) };
+        if let Some(blk) = node.block() {
+            return Err(self.bad(&blk.location(), "map index operator assignment does not accept a block"));
+        }
+        let args: Vec<_> = node.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+        if args.len() != 1 {
+            return Err(self.bad(&node.location(), format!("map index operator assignment expects 1 key argument, got {}", args.len())));
+        }
+        self.check_map_mutation_allowed(&node.location(), &target)?;
+        let k_expr = self.lower_expr(&args[0], env, Some(&Type::string()))?;
+        if k_expr.ty != Type::string() {
+            return Err(self.bad(&args[0].location(), format!("hash keys must be `string`, got `{}`", k_expr.ty.rust_type())));
+        }
+        let v_expr = self.lower_expr(&node.value(), env, Some(&val_ty))?;
+        let v_coerced = self.coerce_expr(&node.value().location(), v_expr, &val_ty)?;
+        let op = node.binary_operator().as_slice();
+        let (d_ty, d_code, hit, miss) = match (op, val_ty.as_ref()) {
+            (b"+", Type::Scalar(ScalarType::I64)) => {
+                self.record_checked_op("add:i64");
+                ("i64", v_coerced.code, "*__v = checked_add_i64(*__v, __d)?;", "__d".to_string())
+            }
+            (b"+", Type::Scalar(ScalarType::I32)) => {
+                self.record_checked_op("add:i32");
+                ("i32", v_coerced.code, "*__v = checked_add_i32(*__v, __d)?;", "__d".to_string())
+            }
+            (b"+", Type::Scalar(ScalarType::F64)) => ("f64", v_coerced.code, "*__v += __d;", "__d".to_string()),
+            (b"+", Type::Scalar(ScalarType::String)) => ("String", self.own_value(&v_coerced), "__v.push_str(&*__d);", "__d".to_string()),
+            (b"-", Type::Scalar(ScalarType::I64)) => {
+                self.record_checked_op("sub:i64");
+                ("i64", v_coerced.code, "*__v = checked_sub_i64(*__v, __d)?;", "checked_sub_i64(0i64, __d)?".to_string())
+            }
+            (b"-", Type::Scalar(ScalarType::I32)) => {
+                self.record_checked_op("sub:i32");
+                ("i32", v_coerced.code, "*__v = checked_sub_i32(*__v, __d)?;", "checked_sub_i32(0i32, __d)?".to_string())
+            }
+            (b"-", Type::Scalar(ScalarType::F64)) => ("f64", v_coerced.code, "*__v -= __d;", "-__d".to_string()),
+            (b"+", other) | (b"-", other) => {
+                let op_s = String::from_utf8_lossy(op);
+                return Err(self.bad(&node.location(), format!("operator `{op_s}=` is not supported on map value type `{}`", other.rust_type())));
+            }
+            _ => {
+                let op_s = String::from_utf8_lossy(op);
+                return Err(self.bad(&node.location(), format!("operator `{op_s}=` is not supported on map index")));
+            }
+        };
+        let k_is_place = k_expr.source_var.is_some() || k_expr.code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '#');
+        let k_borrowed = k_expr.str_lit.is_some() || k_is_place;
+        let stmt = if k_borrowed {
+            format!("{{ let __k = {}; let __d: {d_ty} = {d_code}; if let Some(__v) = {target}.get_mut(__k) {{ {hit} }} else {{ {target}.insert(__k.to_string(), {miss}); }} }}", k_expr.as_str_ref())
+        } else {
+            format!("{{ let __k = {}; let __d: {d_ty} = {d_code}; if let Some(__v) = {target}.get_mut(__k.as_str()) {{ {hit} }} else {{ {target}.insert(__k, {miss}); }} }}", k_expr.code)
+        };
+        Ok(Some(stmt))
+    }
+
 
     pub(super) fn lower_map_method(
         &mut self,

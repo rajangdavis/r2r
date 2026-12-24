@@ -203,6 +203,8 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         }
         let code = if parts.is_empty() {
             format!("{name}::default()")
+        } else if parts.len() == fields.len() {
+            format!("{name} {{ {} }}", parts.join(", "))
         } else {
             format!("{name} {{ {}, ..{name}::default() }}", parts.join(", "))
         };

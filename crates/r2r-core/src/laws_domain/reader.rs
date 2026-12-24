@@ -10,8 +10,9 @@ use crate::prism_util::{
     as_f64, as_i64, as_string, as_symbol_or_string, loc_byte_range, parse_source, DslCall,
 };
 use crate::type_def_reader::{
-    extract_leading_doc_and_rbs, parse_newtype_call, parse_rbs_inline_sig, parse_sorbet_sig_call,
-    parse_struct_call, parse_tagged_enum_call,
+    extract_leading_doc_and_rbs, normalize_tagged_enum_spec, normalize_type_with,
+    parse_newtype_call, parse_rbs_inline_sig, parse_sorbet_sig_call, parse_struct_call,
+    parse_tagged_enum_call,
 };
 use crate::type_defs::{NewtypeSpec, ParsedMethodSig, StructSpec, TaggedEnumSpec};
 use crate::types::{is_camel, is_helper_name, is_rust_kw, is_semver, is_snake, ScalarType, Type};
@@ -76,14 +77,7 @@ impl TypeEnv {
         None
     }
     fn normalize(&self, ty: Type) -> Type {
-        match ty {
-            Type::Struct(ref n) => self.resolve(n).unwrap_or(ty),
-            Type::List(i) => Type::list(self.normalize(*i)),
-            Type::Opt(i) => Type::opt(self.normalize(*i)),
-            Type::Map(i) => Type::map(self.normalize(*i)),
-            Type::Result(o, e) => Type::result(self.normalize(*o), self.normalize(*e)),
-            other => other,
-        }
+        normalize_type_with(ty, &|n| self.resolve(n))
     }
 }
 
@@ -174,9 +168,22 @@ fn collect_types(path: &str, source: &str, nodes: &[ruby_prism::Node<'_>]) -> Re
             _ => {}
         }
     }
-    for i in 0..env.structs.len() {
-        let fields: Vec<_> = env.structs[i].fields.iter().map(|(k, t)| (k.clone(), env.normalize(t.clone()))).collect();
-        env.structs[i].fields = fields;
+    let resolve_map: BTreeMap<String, Type> = env
+        .structs
+        .iter()
+        .map(|s| (s.name.clone(), Type::Struct(s.name.clone())))
+        .chain(env.tagged_enums.iter().map(|e| (e.name.clone(), Type::tagged_enum(&e.name))))
+        .chain(env.newtypes.iter().map(|n| (n.name.clone(), n.ty())))
+        .collect();
+    let resolve_fn = |n: &str| resolve_map.get(n).cloned();
+    for st in &mut env.structs {
+        for (_, ty) in &mut st.fields {
+            let prev = std::mem::replace(ty, Type::Unit);
+            *ty = normalize_type_with(prev, &resolve_fn);
+        }
+    }
+    for en in &mut env.tagged_enums {
+        normalize_tagged_enum_spec(en, &resolve_fn);
     }
     Ok(env)
 }
@@ -471,4 +478,36 @@ fn lower_all_bodies<'pr>(path: &str, source: &str, types: &TypeEnv, raw_fns: Vec
         });
     }
     Ok((lowered_fns, lowered_laws))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::type_defs::EnumPayload;
+
+    #[test]
+    fn laws_enum_forward_ref_and_optional_field_normalize() {
+        let src = r#"
+laws "exprs", version: "0.1.0" do
+  enum :Expr do
+    variant :Unary, op: :UnaryOp
+    variant :ListOp, [:UnaryOp]
+    variant :MaybeOp, :"UnaryOp?"
+  end
+  enum :UnaryOp do
+    variant :Neg
+  end
+  struct :Holder do
+    field :op, :UnaryOp, optional: true
+  end
+end
+"#;
+        let ir = read_laws_unit("exprs.rbst", src).expect("read laws unit");
+        let expr = ir.tagged_enums.iter().find(|e| e.name == "Expr").unwrap();
+        assert_eq!(expr.variants[0].payload, EnumPayload::Struct(vec![("op".into(), Type::tagged_enum("UnaryOp"))]));
+        assert_eq!(expr.variants[1].payload, EnumPayload::Tuple(vec![Type::list(Type::tagged_enum("UnaryOp"))]));
+        assert_eq!(expr.variants[2].payload, EnumPayload::Tuple(vec![Type::opt(Type::tagged_enum("UnaryOp"))]));
+        let holder = ir.structs.iter().find(|s| s.name == "Holder").unwrap();
+        assert_eq!(holder.fields[0].1, Type::opt(Type::tagged_enum("UnaryOp")));
+    }
 }

@@ -28,6 +28,14 @@ mod json_and_stream_tests;
 mod math_bitwise_tests;
 #[path = "module_struct_methods_oracle_tests.rs"]
 mod module_struct_methods_oracle_tests;
+#[path = "phase_a_set_regexp_tests.rs"]
+mod phase_a_set_regexp_tests;
+#[path = "phase_b_p2_bytes_scan_tests.rs"]
+mod phase_b_p2_bytes_scan_tests;
+#[path = "phase_b_p4_json_stream_tests.rs"]
+mod phase_b_p4_json_stream_tests;
+#[path = "phase_b_par_walk_tests.rs"]
+mod phase_b_par_walk_tests;
 #[path = "regression_properties.rs"]
 mod regression_properties;
 #[path = "ruby_ergonomics_tests.rs"]

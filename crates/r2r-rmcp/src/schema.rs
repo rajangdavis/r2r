@@ -128,6 +128,11 @@ fn type_schema_map(ty: &Type, ir: &McpIr) -> Value {
             obj.insert("type".to_string(), Value::String("object".to_string()));
             obj.insert("additionalProperties".to_string(), type_schema_map(val, ir));
         }
+        Type::Set(inner) => {
+            obj.insert("type".to_string(), Value::String("array".to_string()));
+            obj.insert("items".to_string(), type_schema_map(inner, ir));
+            obj.insert("uniqueItems".to_string(), Value::Bool(true));
+        }
         Type::Enum { scalar, values, .. } => {
             let base = type_schema_map(&Type::Scalar(*scalar), ir);
             if let Value::Object(m) = base {

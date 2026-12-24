@@ -63,7 +63,7 @@ fn parse_closure_body(a: &ArgsStruct, f: &FieldSpec) -> String {
 
 /// Emit plain `struct <Name>` (no `clap::Args`), `check()`, and pure-std `parse_direct(...)`.
 pub fn struct_lines(a: &ArgsStruct, ir: &CliIr, test_only: bool) -> Vec<String> {
-    let mut used_fields: BTreeSet<&str> = ir.commands.iter().filter(|c| c.args_struct.as_deref() == Some(a.name.as_str())).flat_map(|c| c.param_names.iter().map(String::as_str)).collect();
+    let mut used_fields: BTreeSet<&str> = ir.iter_commands().filter(|c| c.args_struct.as_deref() == Some(a.name.as_str())).flat_map(|c| c.param_names.iter().map(String::as_str)).collect();
     for f in &a.fields { if laws::is_list(&f.dsl_type) && (f.min_items.is_some() || f.max_items.is_some()) { used_fields.insert(f.name.as_str()); } }
     let mut o = vec![format!("/// args :{} (line {})", a.name, a.line)];
     if test_only { o.push("#[cfg(test)]".to_string()); }
@@ -82,12 +82,12 @@ pub fn struct_lines(a: &ArgsStruct, ir: &CliIr, test_only: bool) -> Vec<String> 
         for c in checks { o.push(format!("        {c}")); }
         o.push("        Ok(())\n    }\n".to_string());
     }
-    emit_parse_direct(a, &mut o);
+    emit_parse_direct(a, ir, &mut o);
     o.push("}".to_string());
     o
 }
 
-fn emit_parse_direct(a: &ArgsStruct, o: &mut Vec<String>) {
+fn emit_parse_direct(a: &ArgsStruct, ir: &CliIr, o: &mut Vec<String>) {
     let has_pos = a.fields.iter().any(|f| f.kind == FieldKind::Arg);
     let long_fields: Vec<&FieldSpec> = a.fields.iter().filter(|f| f.kind != FieldKind::Arg).collect();
     let short_fields: Vec<&FieldSpec> = long_fields.iter().copied().filter(|f| f.short.is_some()).collect();
@@ -95,7 +95,7 @@ fn emit_parse_direct(a: &ArgsStruct, o: &mut Vec<String>) {
     o.push("    fn parse_direct(raw: &[String], json: &mut bool, help_text: &str) -> Result<Self, (u8, String)> {".to_string());
     for f in &a.fields {
         let ty = laws::scalar_rust(&f.dsl_type);
-        if f.kind == FieldKind::Flag { o.push(format!("        let mut v_{} = false;", f.name)); continue; }
+        if f.kind == FieldKind::Flag { o.push(if f.is_count { format!("        let mut v_{}: i64 = 0;", f.name) } else { format!("        let mut v_{} = false;", f.name) }); continue; }
         if laws::is_list(&f.dsl_type) {
             o.push(format!("        let mut v_{}: Vec<{ty}> = Vec::new();", f.name));
             if f.optional || f.default.is_some() { o.push(format!("        let mut seen_{} = false;", f.name)); }
@@ -103,7 +103,13 @@ fn emit_parse_direct(a: &ArgsStruct, o: &mut Vec<String>) {
         o.push(format!("        let __parse_{} = |__raw: &str| -> Result<{ty}, String> {{ {} }};", f.name, parse_closure_body(a, f)));
     }
     if has_pos { o.push("        let mut pos: Vec<String> = Vec::new();".to_string()); }
-    o.push(PARSE_LOOP_HEAD.to_string());
+    let claims_h = crate::flat_cli::args_claims_short_h(a);
+    let mut head = if claims_h { PARSE_LOOP_HEAD.replace("(arg == \"--help\" || arg == \"-h\")", "arg == \"--help\"") } else { PARSE_LOOP_HEAD.to_string() };
+    if ir.root_command.is_some() {
+        let ver_lit = rust_string_literal(&format!("{} {}", ir.name, ir.version));
+        head = head.replace("if !after_dd && arg == \"--json\"", &format!("if !after_dd && (arg == \"--version\" || arg == \"-V\") {{ return Err((0, {ver_lit}.to_string())); }}\n            if !after_dd && arg == \"--json\""));
+    }
+    o.push(head);
     if long_fields.is_empty() {
         o.push("                let _ = inline_val; return Err((2, format!(\"unknown option `{flag_name}`\")));".to_string());
     } else {
@@ -111,7 +117,8 @@ fn emit_parse_direct(a: &ArgsStruct, o: &mut Vec<String>) {
         for f in &long_fields {
             let long_flag = format!("--{}", f.name.replace('_', "-"));
             if f.kind == FieldKind::Flag {
-                o.push(format!("                    {:?} => {{ if inline_val.is_some() {{ return Err((2, format!(\"flag `{{flag_name}}` does not take a value\"))); }} v_{} = true; }}", long_flag, f.name));
+                let set_expr = if f.is_count { format!("v_{} += 1;", f.name) } else { format!("v_{} = true;", f.name) };
+                o.push(format!("                    {:?} => {{ if inline_val.is_some() {{ return Err((2, format!(\"flag `{{flag_name}}` does not take a value\"))); }} {set_expr} }}", long_flag));
             } else {
                 let assign = assign_opt_expr(f);
                 o.push(format!("                    {:?} => {{ let __val = match inline_val {{ Some(v) => v, None => {{ i += 1; raw.get(i).map(String::as_str).ok_or_else(|| (2u8, format!(\"option `{{flag_name}}` requires a value\")))? }} }}; {assign} }}", long_flag));
@@ -129,11 +136,15 @@ fn emit_parse_direct(a: &ArgsStruct, o: &mut Vec<String>) {
         o.push(format!("                if {neg_guard} {{ pos.push(arg.clone()); i += 1; continue; }}"));
     }
     o.push("                for (byte_off, ch) in arg[1..].char_indices() { match ch {".to_string());
-    o.push("                    'h' => return Err((0, help_text.to_string())),".to_string());
+    if !claims_h { o.push("                    'h' => return Err((0, help_text.to_string())),".to_string()); }
+    if ir.root_command.is_some() {
+        let ver_lit = rust_string_literal(&format!("{} {}", ir.name, ir.version));
+        o.push(format!("                    'V' => return Err((0, {ver_lit}.to_string())),"));
+    }
     for f in &short_fields {
         let ch = f.short.expect("filtered");
         if f.kind == FieldKind::Flag {
-            o.push(format!("                    '{ch}' => {{ v_{} = true; }}", f.name));
+            o.push(if f.is_count { format!("                    '{ch}' => {{ v_{} += 1; }}", f.name) } else { format!("                    '{ch}' => {{ v_{} = true; }}", f.name) });
         } else {
             let assign = assign_opt_expr(f);
             o.push(format!("                    '{ch}' => {{ let __rest = &arg[1 + byte_off + ch.len_utf8()..]; let __val = if !__rest.is_empty() {{ __rest }} else {{ i += 1; raw.get(i).map(String::as_str).ok_or_else(|| (2u8, format!(\"option `-{ch}` requires a value\")))? }}; {assign} break; }}"));
@@ -246,12 +257,14 @@ fn format_sub_help(ir: &CliIr, c: &CommandSpec) -> String {
             match &f.help { Some(h) => s.push_str(&format!("{full:<24} {h}\n")), None => s.push_str(&format!("{full}\n")) }
         }
     }
-    s.push_str("      --json             Print the result as one JSON object\n  -h, --help             Print help");
+    let help_line = if crate::flat_cli::cmd_claims_short_h(ir, c) { "      --help             Print help" } else { "  -h, --help             Print help" };
+    s.push_str(&format!("      --json             Print the result as one JSON object\n{help_line}"));
     s
 }
 
 /// Emit direct parser helpers, `struct Cli`, `enum Command`, and `Cli::try_parse_from*`.
 pub fn emit_cli_and_parser(ir: &CliIr, o: &mut Vec<String>) {
+    if let Some(ref root) = ir.root_command { crate::flat_cli::emit_direct_cli_and_parser(ir, root, o); return; }
     o.push(DIRECT_CLI_PREAMBLE.to_string());
     for c in &ir.commands {
         let variant = snake_to_camel(&c.name);
@@ -287,6 +300,8 @@ pub fn emit_cli_and_parser(ir: &CliIr, o: &mut Vec<String>) {
 
 /// Emit `json_str`, `fail`, `run()`, `main()`, and zero-clap `#[cfg(test)] mod laws`.
 pub fn emit_main_and_laws(ir: &CliIr, o: &mut Vec<String>) {
+    if let Some(ref root) = ir.root_command { crate::flat_cli::emit_direct_main_and_laws(ir, root, o); return; }
+    if ir.commands.iter().any(|c| c.returns_unit) { crate::flat_cli::emit_direct_subcommand_main_with_unit(ir, o); return; }
     let has_db = crate::sql::has_db(ir);
     o.push(DIRECT_MAIN_HEAD.to_string());
     if has_db { crate::sql::emit_db_open_lines(o); }
@@ -306,7 +321,7 @@ pub fn emit_main_and_laws(ir: &CliIr, o: &mut Vec<String>) {
     emit_direct_laws_mod(ir, o);
 }
 
-fn emit_direct_laws_mod(ir: &CliIr, o: &mut Vec<String>) {
+pub(crate) fn emit_direct_laws_mod(ir: &CliIr, o: &mut Vec<String>) {
     if !laws::has_laws_mod(ir) { return; }
     o.push("\n// ---- laws: `cargo test` checks them (direct parser mode) ----\n#[cfg(test)]\nmod laws {\n    use super::*;".to_string());
     if laws::needs_proptest(ir) {
@@ -340,12 +355,15 @@ fn emit_domain_test(a: &ArgsStruct, ir: &CliIr, o: &mut Vec<String>) {
     let init = names.iter().map(|n| format!("{n}: {n}.clone()")).collect::<Vec<_>>().join(", ");
     o.push(format!("    #[test] fn domain_{}() {{", laws::snake_case(&a.name)));
     o.push(format!("        let mut r = runner({}, 256);", rust_string_literal(&format!("domain_{}", a.name))));
-    o.push(format!("        let res = r.run(&{}, |{}| {{", laws::strategies(&a.fields), laws::tuple(&names)));
+    let strats: Vec<String> = a.fields.iter().map(|f| crate::flat_cli::domain_field_strategy(f, false)).collect();
+    o.push(format!("        let res = r.run(&{}, |{}| {{", laws::tuple(&strats), laws::tuple(&names)));
+    if let Some(guard) = crate::flat_cli::domain_positional_guard(a) { o.push(format!("            {guard}")); }
     o.push(format!("            let want = {} {{ {init} }};", a.name));
     o.push("            let mut argv: Vec<String> = Vec::new();".to_string());
     for f in a.fields.iter().filter(|f| f.kind != FieldKind::Arg) {
         let long = format!("--{}", f.name.replace('_', "-"));
-        let line = if f.kind == FieldKind::Flag { format!("if {} {{ argv.push({}.to_string()); }}", f.name, rust_string_literal(&long)) }
+        let line = if f.kind == FieldKind::Flag && f.is_count { format!("for _ in 0..{} {{ argv.push({}.to_string()); }}", f.name, rust_string_literal(&long)) }
+        else if f.kind == FieldKind::Flag { format!("if {} {{ argv.push({}.to_string()); }}", f.name, rust_string_literal(&long)) }
         else if laws::is_list(&f.dsl_type) { format!("for v in {}.iter(){} {{ argv.push(format!(\"{long}={{v}}\")); }}", f.name, if f.optional { ".flatten()" } else { "" }) }
         else if f.optional { format!("if let Some(v) = &{} {{ argv.push(format!(\"{long}={{v}}\")); }}", f.name) }
         else { format!("argv.push(format!(\"{long}={{}}\", {}));", f.name) };
@@ -425,7 +443,7 @@ const DIRECT_TRY_PARSE_HEAD: &str = r#"impl Cli {
         let sub_args = &rest[i + 1..];
         let command = match sub {"#;
 
-const DIRECT_MAIN_HEAD: &str = r#"fn json_str(s: &str) -> String {
+pub(crate) const DIRECT_MAIN_HEAD: &str = r#"fn json_str(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
     for c in s.chars() {

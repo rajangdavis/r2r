@@ -301,20 +301,29 @@ fn r2r_json_push_escaped_char_bytes(ch: char, out: &mut Vec<u8>) {
 fn r2r_json_write_escaped_bytes(s: &str, out: &mut Vec<u8>) {
     out.push(b'"');
     let bytes = s.as_bytes();
-    if r2r_find_byte2(bytes, b'"', b'\\').is_none() && !r2r_has_ctrl_byte(bytes) {
-        out.extend_from_slice(bytes);
-        out.push(b'"');
-        return;
-    }
-    let mut seg = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'"' || b == b'\\' || b < 0x20 {
-            if i > seg { out.extend_from_slice(&bytes[seg..i]); }
-            r2r_json_push_escaped_char_bytes(b as char, out);
-            seg = i + 1;
+    let mut seg = 0usize;
+    while seg < bytes.len() {
+        let rest = &bytes[seg..];
+        let rel = r2r_find_byte2(rest, b'"', b'\\');
+        let hit = seg + rel.unwrap_or(rest.len());
+        let chunk = &bytes[seg..hit];
+        if !r2r_has_ctrl_byte(chunk) {
+            if !chunk.is_empty() { out.extend_from_slice(chunk); }
+        } else {
+            let mut cseg = seg;
+            for i in seg..hit {
+                if bytes[i] < 0x20 {
+                    if i > cseg { out.extend_from_slice(&bytes[cseg..i]); }
+                    r2r_json_push_escaped_char_bytes(bytes[i] as char, out);
+                    cseg = i + 1;
+                }
+            }
+            if cseg < hit { out.extend_from_slice(&bytes[cseg..hit]); }
         }
+        if rel.is_none() { break; }
+        r2r_json_push_escaped_char_bytes(bytes[hit] as char, out);
+        seg = hit + 1;
     }
-    if seg < bytes.len() { out.extend_from_slice(&bytes[seg..]); }
     out.push(b'"');
 }
 
@@ -337,20 +346,28 @@ fn r2r_json_push_escaped_char(ch: char, out: &mut String) {
 fn r2r_json_read_escape_into(s: &str, out: &mut String) {
     out.push('"');
     let bytes = s.as_bytes();
-    if r2r_find_byte2(bytes, b'"', b'\\').is_none() && !r2r_has_ctrl_byte(bytes) {
-        out.push_str(s);
-        out.push('"');
-        return;
-    }
-    let mut seg = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'"' || b == b'\\' || b < 0x20 {
-            if i > seg { out.push_str(&s[seg..i]); }
-            r2r_json_push_escaped_char(b as char, out);
-            seg = i + 1;
+    let mut seg = 0usize;
+    while seg < bytes.len() {
+        let rest = &bytes[seg..];
+        let rel = r2r_find_byte2(rest, b'"', b'\\');
+        let hit = seg + rel.unwrap_or(rest.len());
+        if !r2r_has_ctrl_byte(&bytes[seg..hit]) {
+            if hit > seg { out.push_str(&s[seg..hit]); }
+        } else {
+            let mut cseg = seg;
+            for i in seg..hit {
+                if bytes[i] < 0x20 {
+                    if i > cseg { out.push_str(&s[cseg..i]); }
+                    r2r_json_push_escaped_char(bytes[i] as char, out);
+                    cseg = i + 1;
+                }
+            }
+            if cseg < hit { out.push_str(&s[cseg..hit]); }
         }
+        if rel.is_none() { break; }
+        r2r_json_push_escaped_char(bytes[hit] as char, out);
+        seg = hit + 1;
     }
-    if seg < s.len() { out.push_str(&s[seg..]); }
     out.push('"');
 }
 

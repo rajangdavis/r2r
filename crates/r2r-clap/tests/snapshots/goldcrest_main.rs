@@ -30,7 +30,6 @@ fn checked_add_i64(a: i64, b: i64) -> Result<i64, String> {
 
 // helper `parse_note` (goldcrest.rbst:33)
 fn helper_parse_note(s: &str) -> String {
-    let s = s.to_string();
     { let fixed = format!("{}{}", ({ let __s_ref = &s; let __s: &str = __s_ref; let __i: i64 = 0; usize::try_from(__i).ok().and_then(|__u| __s.chars().nth(__u)).map(|__c| __c.to_string()) }.unwrap_or("".to_string())).to_uppercase(), ({ let __s_ref = &s; let __s: &str = __s_ref; let __st: i64 = 1; let __ln: i64 = (s.chars().count() as i64); match (usize::try_from(__st), usize::try_from(__ln)) { (Ok(__u_st), Ok(__u_ln)) if __u_st <= __s.chars().count() => Some(__s.chars().skip(__u_st).take(__u_ln).collect::<String>()), _ => None } }.unwrap_or("".to_string()))); fixed.replace("##", "𝄪").replace("bb", "𝄫").replace("#", "♯").replace("b", "♭").trim_matches(|c: char| matches!(c, '\u{0}' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ')).to_string() }
 }
 
@@ -46,7 +45,6 @@ fn helper_intervals() -> String {
 
 // helper `note_index` (goldcrest.rbst:50)
 fn helper_note_index(name: &str) -> i64 {
-    let name = name.to_string();
     { let t = helper_notes(); let pos = { let __s_ref = &t; let __s: &str = __s_ref; let __n_ref = &format!(" {} ", name); let __n: &str = __n_ref; __s.find(__n).map(|__b| __s[..__b].chars().count() as i64) }.unwrap_or((-1)); if (pos < 0) { (-1) } else { (({ let __s_ref = &t; let __s: &str = __s_ref; let __st: i64 = 0; let __ln: i64 = pos; match (usize::try_from(__st), usize::try_from(__ln)) { (Ok(__u_st), Ok(__u_ln)) if __u_st <= __s.chars().count() => Some(__s.chars().skip(__u_st).take(__u_ln).collect::<String>()), _ => None } }.unwrap_or("".to_string())).split(|c: char| matches!(c, ' ' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r')).filter(|__p| !__p.is_empty()).map(|__p| __p.to_string()).collect::<Vec<String>>().len() as i64) } }
 }
 
@@ -57,38 +55,26 @@ fn helper_note_at(i: i64) -> String {
 
 // helper `interval_shift` (goldcrest.rbst:62)
 fn helper_interval_shift(step: &str) -> Result<i64, String> {
-    let step = step.to_string();
     Ok({ let pair = { let mut __found = None; for __item in helper_intervals().split(|c: char| matches!(c, ' ' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r')).filter(|__p| !__p.is_empty()).map(|__p| __p.to_string()).collect::<Vec<String>>().iter() { let kv = __item.clone(); if kv.starts_with(&*format!("{}=", step)) { __found = Some(__item.clone()); break; } } __found }.unwrap_or("".to_string()); if pair.is_empty() { return Err("unknown interval".to_string()); } (pair.split("=").map(|__p| __p.to_string()).collect::<Vec<String>>().last().cloned().unwrap_or("".to_string())).trim().parse::<i64>().unwrap_or(0) })
 }
 
 // helper `interval_up` (goldcrest.rbst:69)
 fn helper_interval_up(note: &str, step: &str) -> Result<String, String> {
-    let note = note.to_string();
-    let step = step.to_string();
     Ok({ let i = helper_note_index(&*note); let at = checked_add_i64(i, helper_interval_shift(&*step)?)?; if (((i < 0) || (at < 0)) || (at > 34)) { "".to_string() } else { helper_note_at(at) } })
 }
 
 // helper `triad` (goldcrest.rbst:75)
 fn helper_triad(root: &str, a: &str, b: &str) -> Result<String, String> {
-    let root = root.to_string();
-    let a = a.to_string();
-    let b = b.to_string();
     Ok({ let x = helper_interval_up(&*root, &*a)?; let y = helper_interval_up(&*x, &*b)?; if y.is_empty() { "".to_string() } else { format!("{}, {}, {}", root, x, y) } })
 }
 
 // helper `seventh` (goldcrest.rbst:81)
 fn helper_seventh(root: &str, a: &str, b: &str, c: &str) -> Result<String, String> {
-    let root = root.to_string();
-    let a = a.to_string();
-    let b = b.to_string();
-    let c = c.to_string();
     Ok({ let x = helper_interval_up(&*root, &*a)?; let y = helper_interval_up(&*x, &*b)?; let z = helper_interval_up(&*y, &*c)?; if z.is_empty() { "".to_string() } else { format!("{}, {}, {}, {}", root, x, y, z) } })
 }
 
 // helper `chord_notes` (goldcrest.rbst:89)
 fn helper_chord_notes(root: &str, quality: &str) -> Result<String, String> {
-    let root = root.to_string();
-    let quality = quality.to_string();
     Ok({ let r = helper_parse_note(&*root); { let __k_owned = quality; let __k: &str = &*__k_owned; if __k == "major" { helper_triad(&*r, "major_third", "minor_third")? } else if __k == "minor" { helper_triad(&*r, "minor_third", "major_third")? } else if __k == "dominant_seventh" { helper_seventh(&*r, "major_third", "minor_third", "minor_third")? } else if __k == "major_seventh" { helper_seventh(&*r, "major_third", "minor_third", "major_third")? } else if __k == "minor_seventh" { helper_seventh(&*r, "minor_third", "major_third", "minor_third")? } else if __k == "half_diminished_seventh" { helper_seventh(&*r, "minor_third", "minor_third", "major_third")? } else { return Err("unknown chord".to_string()) } } })
 }
 

@@ -342,6 +342,19 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         if matches!(const_name.as_str(), "SecretString" | "SecretBytes") {
             return self.lower_secret_const_call(call, &const_name, name, env).map(Some);
         }
+        if const_name == "Regexp" {
+            return self.lower_regexp_const_call(call, name, env).map(Some);
+        }
+        if const_name == "Bytes" {
+            return self.lower_bytes_const_call(call, name, env).map(Some);
+        }
+        if const_name == "StringMatcher" {
+            return self.lower_string_matcher_const_call(call, name, env).map(Some);
+        }
+
+        if const_name == "Dir" {
+            return self.lower_dir_call(call, name, env).map(Some);
+        }
 
         if const_name == "Math" {
             if let Some(blk) = call.block() {

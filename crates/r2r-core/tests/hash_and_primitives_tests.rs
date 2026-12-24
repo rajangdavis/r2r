@@ -1,4 +1,6 @@
+use r2r_core::body::struct_methods::{MethodCompileCtx, MethodKind};
 use r2r_core::body::{BodyCompiler, BodyConfig, HelperSig, LoweredBody};
+use r2r_core::type_defs::{emit_tagged_enum_rust, EnumVariantSpec, TaggedEnumSpec};
 use r2r_core::domain::NoopExtension;
 use r2r_core::emit_util::strip_outer_parens;
 use r2r_core::types::Type;
@@ -11,6 +13,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const MATH_PRELUDE: &str = r#"
 #[allow(dead_code)]
 fn checked_add_i64(a: i64, b: i64) -> Result<i64, String> { a.checked_add(b).ok_or_else(|| "overflow".to_string()) }
+#[allow(dead_code)]
+fn checked_sub_i64(a: i64, b: i64) -> Result<i64, String> { a.checked_sub(b).ok_or_else(|| "overflow".to_string()) }
+#[allow(dead_code)]
+fn checked_add_i32(a: i32, b: i32) -> Result<i32, String> { a.checked_add(b).ok_or_else(|| "overflow".to_string()) }
+#[allow(dead_code)]
+fn checked_sub_i32(a: i32, b: i32) -> Result<i32, String> { a.checked_sub(b).ok_or_else(|| "overflow".to_string()) }
+#[allow(dead_code)]
+fn checked_mul_i64(a: i64, b: i64) -> Result<i64, String> { a.checked_mul(b).ok_or_else(|| "overflow".to_string()) }
 "#;
 
 fn fresh_dir(label: &str) -> PathBuf {
@@ -246,4 +256,273 @@ fn hash_negative_compile_errors() {
 
     let e_bad_write_val = compile_err("m = { \"a\" => 1 }; m[\"b\"] = \"oops\"", vec![], None);
     assert!(e_bad_write_val.contains("type mismatch"), "unexpected: {e_bad_write_val}");
+}
+
+#[test]
+fn hash_index_op_write_p3_oracle() {
+    let ext = NoopExtension;
+    let b_i64 = compile(
+        r##"m = { "a" => 10 }; m["a"] += 5; m["b"] += 7; m["a"] -= 3; m["c"] -= 4; m["d"] -= (-10); "#{m.fetch("a", 0)}:#{m.fetch("b", 0)}:#{m.fetch("c", 0)}:#{m.fetch("d", 0)}""##,
+        vec![],
+        Some(Type::string()),
+        BTreeMap::new(),
+    );
+    assert!(b_i64.code.contains(".get_mut("), "expected .get_mut( in: {}", b_i64.code);
+    assert!(b_i64.checked_ops.contains("add:i64"), "{:?}", b_i64.checked_ops);
+    assert!(b_i64.checked_ops.contains("sub:i64"), "{:?}", b_i64.checked_ops);
+    assert!(b_i64.fallible);
+
+    let b_ovf = compile(
+        r##"m = { "x" => 9223372036854775800 }; m["x"] += d; m.fetch("x", 0)"##,
+        vec![("d", Type::i64())],
+        Some(Type::i64()),
+        BTreeMap::new(),
+    );
+    let b_miss_under = compile(
+        r##"m = {}; m["x"] -= d; m.fetch("x", 0)"##,
+        vec![("d", Type::i64())],
+        Some(Type::i64()),
+        BTreeMap::new(),
+    );
+    let b_i32 = compile(
+        r##"m = Hash.new(:i32); m["a"] += d; m["a"] += d; m["b"] -= d; "#{m.fetch("a", 0)}:#{m.fetch("b", 0)}""##,
+        vec![("d", Type::i32())],
+        Some(Type::string()),
+        BTreeMap::new(),
+    );
+    assert!(b_i32.checked_ops.contains("add:i32"), "{:?}", b_i32.checked_ops);
+    assert!(b_i32.checked_ops.contains("sub:i32"), "{:?}", b_i32.checked_ops);
+
+    let b_f64 = compile(
+        r##"m = { "a" => 1.5 }; m["a"] += 2.25; m["b"] += 3.0; m["a"] -= 0.5; m["c"] -= 4.5; "#{m.fetch("a", 0.0)}:#{m.fetch("b", 0.0)}:#{m.fetch("c", 0.0)}""##,
+        vec![],
+        Some(Type::string()),
+        BTreeMap::new(),
+    );
+    assert!(!b_f64.fallible);
+
+    let b_str = compile(
+        r##"m = { "a" => "hi" }; suffix = "!"; m["a"] += suffix; m["b"] += "yo"; m["c"] += "#{suffix}ok"; "#{m.fetch("a", "")}|#{m.fetch("b", "")}|#{m.fetch("c", "")}|#{suffix}""##,
+        vec![],
+        Some(Type::string()),
+        BTreeMap::new(),
+    );
+    assert!(!b_str.fallible);
+    assert!(b_str.code.contains(".get_mut("), "{}", b_str.code);
+
+    let b_str_params = compile(
+        r##"m = {}; m[k] += v; m[k] += "!"; m.fetch(k, "")"##,
+        vec![("k", Type::string()), ("v", Type::string())],
+        Some(Type::string()),
+        BTreeMap::new(),
+    );
+    let b_infer = compile(
+        r##"m = {}; m["k"] += 1; m["k"] += 2; m["m"] -= 5; "#{m.fetch("k", 0)}:#{m.fetch("m", 0)}""##,
+        vec![],
+        Some(Type::string()),
+        BTreeMap::new(),
+    );
+
+    let structs = BTreeMap::from([(
+        "Counter".to_string(),
+        vec![("counts".to_string(), Type::from_dsl("map<i64>").unwrap())],
+    )]);
+    let b_self = BodyCompiler::compile_source(
+        BodyConfig::new("counter.rbst", "self.counts[k] += delta", &ext)
+            .with_params(vec![
+                ("self".into(), Type::Struct("Counter".into())),
+                ("k".into(), Type::string()),
+                ("delta".into(), Type::i64()),
+            ])
+            .with_expected_return(Type::Unit)
+            .with_structs(structs)
+            .with_method_ctx(MethodCompileCtx {
+                kind: MethodKind::Struct("Counter".into()),
+                ..Default::default()
+            }),
+    )
+    .expect("compile self.counts[k] += delta");
+    assert!(b_self.self_mutated);
+    assert!(b_self.code.contains(".get_mut("), "{}", b_self.code);
+
+    let mut prog = String::from("#![allow(unused_parens)]\n");
+    prog.push_str(MATH_PRELUDE);
+    prog.push_str("struct Counter { counts: std::collections::BTreeMap<String, i64> }\n");
+    prog.push_str(&format!(
+        "impl Counter {{ fn bump(&mut self, k: &str, delta: i64) -> Result<(), String> {{ {}; Ok(()) }} }}\n",
+        strip_outer_parens(&b_self.code)
+    ));
+    prog.push_str(&wrap_fn("f_i64()", "String", &b_i64));
+    prog.push_str(&wrap_fn("f_ovf(d: i64)", "i64", &b_ovf));
+    prog.push_str(&wrap_fn("f_under(d: i64)", "i64", &b_miss_under));
+    prog.push_str(&wrap_fn("f_i32(d: i32)", "String", &b_i32));
+    prog.push_str(&wrap_fn("f_f64()", "String", &b_f64));
+    prog.push_str(&wrap_fn("f_str()", "String", &b_str));
+    prog.push_str(&wrap_fn("f_str_params(k: String, v: String)", "String", &b_str_params));
+    prog.push_str(&wrap_fn("f_infer()", "String", &b_infer));
+    prog.push_str(r#"fn main() {
+    assert_eq!(f_i64().unwrap(), "12:7:-4:10");
+    assert_eq!(f_ovf(5).unwrap(), 9223372036854775805);
+    assert!(f_ovf(20).is_err());
+    assert!(f_under(i64::MIN).is_err());
+    assert_eq!(f_under(9).unwrap(), -9);
+    assert_eq!(f_i32(3).unwrap(), "6:-3");
+    assert_eq!(f_f64(), "3.25:3:-4.5");
+    assert_eq!(f_str(), "hi!|yo|!ok|!");
+    assert_eq!(f_str_params("k".to_string(), "ab".to_string()), "ab!");
+    assert_eq!(f_infer().unwrap(), "3:-5");
+    let mut c = Counter { counts: std::collections::BTreeMap::new() };
+    c.bump("hits", 2).unwrap();
+    c.bump("hits", 5).unwrap();
+    assert_eq!(c.counts.get("hits"), Some(&7));
+    println!("OK");
+}"#);
+    assert_eq!(build_and_run("p3_hash_op_write", &prog).trim(), "OK");
+}
+
+#[test]
+fn hash_index_op_write_negative_errors() {
+    let e_str_sub = compile_err(r#"m = { "a" => "x" }; m["a"] -= "y""#, vec![], None);
+    assert!(e_str_sub.contains("-="), "unexpected: {e_str_sub}");
+
+    let e_mul = compile_err(r#"m = { "a" => 2 }; m["a"] *= 3"#, vec![], None);
+    assert!(e_mul.contains("*="), "unexpected: {e_mul}");
+
+    let e_param = compile_err(
+        r#"m["a"] += 1"#,
+        vec![("m", Type::from_dsl("map<i64>").unwrap())],
+        None,
+    );
+    assert!(e_param.contains("cannot mutate parameter"), "unexpected: {e_param}");
+
+    let e_key = compile_err(r#"m = { "a" => 1 }; m[1] += 2"#, vec![], None);
+    assert!(e_key.contains("hash keys must be `string`"), "unexpected: {e_key}");
+}
+
+#[test]
+fn case_in_statement_position_e1a_oracle() {
+    let ext = NoopExtension;
+    let msg_spec = TaggedEnumSpec::new(
+        "Msg",
+        vec![
+            EnumVariantSpec::unit("Quit"),
+            EnumVariantSpec::tuple("Tick", vec![Type::i64()]),
+            EnumVariantSpec::struct_variant(
+                "Resize",
+                vec![("w".into(), Type::i64()), ("h".into(), Type::i64())],
+            ),
+            EnumVariantSpec::tuple("Note", vec![Type::string()]),
+        ],
+    );
+    let enums = BTreeMap::from([("Msg".to_string(), msg_spec.clone())]);
+
+    let src_enum_stmt = r##"
+s = "init"
+xs = []
+counts = {}
+case msg
+in Msg::Quit
+in Msg::Tick(n)
+  s = "tick:#{n}"
+  xs.push(s)
+  counts["tick"] += n
+in Msg::Resize(w:, h:)
+  s = "resize:#{w}x#{h}"
+  counts["area"] += w * h
+in Msg::Note(text)
+  s = text
+  xs.push(text)
+end
+"#{s}|#{xs.join(",")}|#{counts.fetch("tick", 0)}:#{counts.fetch("area", 0)}"
+"##;
+    let b_enum_stmt = BodyCompiler::compile_source(
+        BodyConfig::new("e1a_enum.rbst", src_enum_stmt, &ext)
+            .with_params(vec![("msg".into(), Type::TaggedEnum("Msg".into()))])
+            .with_expected_return(Type::string())
+            .with_tagged_enums(enums.clone()),
+    )
+    .expect("compile statement case/in on TaggedEnum");
+
+    let mut helpers = BTreeMap::new();
+    helpers.insert(
+        "record_event".to_string(),
+        HelperSig::new(vec![Type::string()], Type::Unit),
+    );
+    let src_unit_enum = r#"
+case msg
+in Msg::Quit
+in Msg::Tick(n)
+  record_event("tick:#{n}")
+in Msg::Resize(w:, h:)
+  record_event("resize:#{w}x#{h}")
+in Msg::Note(text)
+  record_event(text)
+end
+"#;
+    let b_unit_enum = BodyCompiler::compile_source(
+        BodyConfig::new("e1a_unit_enum.rbst", src_unit_enum, &ext)
+            .with_params(vec![("msg".into(), Type::TaggedEnum("Msg".into()))])
+            .with_expected_return(Type::Unit)
+            .with_tagged_enums(enums)
+            .with_helpers(helpers.clone()),
+    )
+    .expect("compile Type::Unit tail case/in on TaggedEnum");
+
+    let src_opt_stmt = r#"
+out = "none"
+case opt
+in nil
+in val
+  out = val
+end
+out
+"#;
+    let b_opt_stmt = compile(
+        src_opt_stmt,
+        vec![("opt", Type::opt(Type::string()))],
+        Some(Type::string()),
+        BTreeMap::new(),
+    );
+
+    let src_opt_unit = r#"
+case opt
+in nil
+  record_event("empty")
+in val
+  record_event(val)
+end
+"#;
+    let b_opt_unit = compile(
+        src_opt_unit,
+        vec![("opt", Type::opt(Type::string()))],
+        Some(Type::Unit),
+        helpers,
+    );
+
+    let mut prog = String::from("#![allow(unused_parens)]\n");
+    prog.push_str(MATH_PRELUDE);
+    prog.push_str(&emit_tagged_enum_rust(&msg_spec));
+    prog.push('\n');
+    prog.push_str("static LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());\n");
+    prog.push_str("fn helper_record_event(s: &str) { LOG.lock().unwrap().push(s.to_string()); }\n");
+    prog.push_str(&wrap_fn("f_enum_stmt(msg: Msg)", "String", &b_enum_stmt));
+    prog.push_str(&wrap_fn("f_unit_enum(msg: Msg)", "()", &b_unit_enum));
+    prog.push_str(&wrap_fn("f_opt_stmt(opt: Option<String>)", "String", &b_opt_stmt));
+    prog.push_str(&wrap_fn("f_opt_unit(opt: Option<String>)", "()", &b_opt_unit));
+    prog.push_str(r#"fn main() {
+    assert_eq!(f_enum_stmt(Msg::Quit).unwrap(), "init||0:0");
+    assert_eq!(f_enum_stmt(Msg::Tick(4)).unwrap(), "tick:4|tick:4|4:0");
+    assert_eq!(f_enum_stmt(Msg::Resize { w: 3, h: 5 }).unwrap(), "resize:3x5||0:15");
+    assert_eq!(f_enum_stmt(Msg::Note("hi".into())).unwrap(), "hi|hi|0:0");
+    f_unit_enum(Msg::Quit);
+    f_unit_enum(Msg::Note("hello".into()));
+    assert_eq!(f_opt_stmt(None), "none");
+    assert_eq!(f_opt_stmt(Some("bound".into())), "bound");
+    f_opt_unit(None);
+    f_opt_unit(Some("ev".into()));
+    let events = LOG.lock().unwrap().clone();
+    assert_eq!(events, vec!["hello", "empty", "ev"]);
+    println!("OK");
+}"#);
+    assert_eq!(build_and_run("e1a_case_in_stmt", &prog).trim(), "OK");
 }

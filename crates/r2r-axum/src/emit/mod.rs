@@ -5,7 +5,7 @@ pub mod auth_runtime;
 pub mod bindings;
 pub mod body;
 mod body_bindings;
-mod body_http; mod view_bridge;
+mod body_http; mod body_locals; mod view_bridge;
 mod body_model; mod body_model_dirty; mod body_model_r2;
 pub mod body_model_writes;
 mod model_behavior; mod model_callbacks; pub(crate) mod model_r2b;
@@ -49,10 +49,12 @@ mod packs_tests;
 pub mod rails_crypto;
 mod rails_crypto_tpl;
 pub mod realtime;
+pub mod response_cache;
 pub mod routes;
 pub mod sanitizer; pub(crate) mod secret_rt;
 mod sanitizer_tpl;
 mod send_file;
+mod server;
 pub mod services;
 mod services_route;
 pub mod storage; mod storage_presign; mod storage_analyzer;
@@ -68,13 +70,12 @@ pub(crate) mod legacy_session_tpl;
 use crate::ir::AxumIr;
 use crate::ir_t6::CacheBackend;
 use r2r_html::emit_views_rs;
-use r2r_hyper::{emit_listener_rs, emit_tls_rs};
+use r2r_hyper::{emit_listener_rs, emit_tls_rs, emit_tls_server_rs};
 use r2r_jobs::{emit_jobs_rs_with_otel, JobsBackend};
 use r2r_sql::{emit_db_rs_with_otel, SqlAdapter};
 use r2r_tower::{
     axum_layers_has_csrf, axum_layers_has_format_extension,
-    axum_layers_needs_outer_method_override, emit_axum_format_extension_fn,
-    emit_axum_layers_rs_with_otel, LayerKind, TowerLayerSpec,
+    emit_axum_format_extension_fn, emit_axum_layers_rs_with_otel, LayerKind, TowerLayerSpec,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -113,6 +114,7 @@ pub fn files(ir: &AxumIr) -> BTreeMap<String, String> {
     out.insert("src/listener.rs".to_string(), emit_listener_rs(&ir.hyper));
     if ir.has_tls() {
         out.insert("src/tls.rs".to_string(), emit_tls_rs(&ir.hyper));
+        out.insert("src/tls_server.rs".to_string(), emit_tls_server_rs(&ir.hyper));
     }
     if ir.has_telemetry() {
         out.insert("src/otel.rs".to_string(), otel::emit_otel_rs(ir));
@@ -283,7 +285,7 @@ fn emit_main_rs(ir: &AxumIr, has_web_rt: bool, has_secret_rt: bool) -> String {
     out.push_str("mod listener;\n");
     if ir.has_telemetry() { out.push_str("#[allow(dead_code)]\npub mod otel;\n"); }
     if ir.has_otel_collector() { out.push_str("#[allow(dead_code)]\npub mod otel_collector;\n"); }
-    if ir.has_tls() { out.push_str("mod tls;\n"); }
+    if ir.has_tls() { out.push_str("mod tls;\nmod tls_server;\n"); }
     if ir.has_layers() { out.push_str("mod layers;\n"); }
     if ir.has_sql() { out.push_str("mod db;\n"); }
     if model_behavior::ir_has_model_behavior(ir) { out.push_str("mod model_methods;\n"); }
@@ -395,6 +397,7 @@ fn emit_main_rs(ir: &AxumIr, has_web_rt: bool, has_secret_rt: bool) -> String {
     let sql_adapter = ir.sql.database.as_ref().map(|d| d.adapter);
     if ir.has_response_cache() && sql_adapter == Some(SqlAdapter::Sqlite) {
         out.push_str("    crate::db::register_write_notifier(crate::response_cache::bump_write_gen);\n");
+        out.push_str("    crate::response_cache::register_sqlite_target(&db.target);\n");
     }
     if ir.has_storage() {
         out.push_str("    if let Ok(svc) = storage::StorageService::from_env() { storage::init_storage(svc); }\n");
@@ -531,28 +534,7 @@ fn emit_main_rs(ir: &AxumIr, has_web_rt: bool, has_secret_rt: bool) -> String {
     if ir.has_layers() && axum_layers_has_format_extension(&ir.layers) {
         out.push_str("    let app = layers::apply_format_extension(app);\n");
     }
-    out.push_str("    let tcp = listener::bind_tcp_listener().await?;\n");
-    if ir.has_layers() && axum_layers_needs_outer_method_override(&ir.layers) {
-        out.push_str("    use axum::ServiceExt as _;\n");
-        out.push_str("    let app = layers::apply_outer_layers(app);\n");
-        out.push_str("    axum::serve(tcp, app.into_make_service())\n");
-    } else {
-        out.push_str("    axum::serve(tcp, app)\n");
-    }
-    if has_bg_tasks || ir.has_cable() {
-        out.push_str("        .with_graceful_shutdown(async move {\n");
-        out.push_str("            listener::shutdown_signal().await;\n");
-        if has_bg_tasks {
-            out.push_str("            let _ = jobs_shutdown_tx.send(true);\n");
-        }
-        if ir.has_cable() {
-            out.push_str("            crate::cable::cable_stop();\n");
-        }
-        out.push_str("        })\n");
-    } else {
-        out.push_str("        .with_graceful_shutdown(listener::shutdown_signal())\n");
-    }
-    out.push_str("        .await?;\n");
+    server::emit_server_startup(&mut out, ir, has_bg_tasks);
     if ir.has_jobs() && has_job_handlers {
         out.push_str("    let _ = worker_handle.await;\n");
     }
@@ -591,7 +573,7 @@ mod tests {
         let ir = compile("app.rbst", "application \"perf_app\" do\n  get \"/\" do\n    text \"ok\"\n  end\nend\n").unwrap();
         let emitted = files(&ir);
         let cargo = emitted.get("Cargo.toml").expect("Cargo.toml");
-        assert!(cargo.contains("[profile.release]\nlto = \"thin\"\ncodegen-units = 1"), "cargo:\n{cargo}");
+        assert!(cargo.contains("[profile.release]\nlto = \"fat\"\ncodegen-units = 1"), "cargo:\n{cargo}");
         assert!(!cargo.contains("panic = \"abort\""), "cargo:\n{cargo}");
     }
 }

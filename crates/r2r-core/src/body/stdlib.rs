@@ -8,11 +8,12 @@ use r2r_zero::EffectMask;
 use std::collections::BTreeMap;
 
 const FS_METHODS: &[&str] = &[
-    "read", "read!", "write", "write!", "mkdir_p", "mkdir_p!",
+    "read", "read!", "write", "write!", "write_bytes", "write_bytes!", "mkdir_p", "mkdir_p!",
     "remove_dir_all", "remove_dir_all!", "read_dir", "read_dir!",
     "walk_files", "walk_files!", "exists?", "is_dir?", "is_file?",
     "canonicalize", "canonicalize!", "file_size", "file_size!", "is_symlink?",
     "remove_file", "remove_file!", "rename", "rename!", "mtime_ms", "mtime_ms!",
+    "copy", "copy!", "read_link", "read_link!", "stat", "stat!", "lstat", "lstat!",
 ];
 const PATH_METHODS: &[&str] = &[
     "join", "parent", "file_name", "file_stem", "extension",
@@ -24,7 +25,7 @@ const CRYPTO_METHODS: &[&str] = &[
     "aes256_gcm_encrypt", "aes256_gcm_encrypt!", "aes256_gcm_decrypt", "aes256_gcm_decrypt!",
 ];
 const TIME_METHODS: &[&str] = &["now_ms", "elapsed_ms", "sleep_ms", "sleep"];
-const BASE64_METHODS: &[&str] = &["encode"];
+const BASE64_METHODS: &[&str] = &["encode", "decode", "decode!"];
 const STDIN_METHODS: &[&str] = &["read_all", "read_all!", "read_line", "read_line!", "each_line!"];
 const IO_METHODS: &[&str] = &["print", "puts", "eprintln", "buffered", "tty?", "flush"];
 
@@ -58,6 +59,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         env: &BTreeMap<String, Type>,
         label: &str,
     ) -> Result<String, CompileError> {
+        if let Some(s) = self.try_lower_fs_entry_str_ref(node, env)? { return Ok(s); }
         let expr = self.lower_expr(node, env, Some(&Type::string()))?;
         if expr.ty == Type::string() || matches!(expr.ty, Type::Enum { scalar: ScalarType::String, .. }) {
             Ok(expr.as_str_ref())
@@ -186,6 +188,14 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 let code = format!("std::fs::write({p}, {c}).map_err(|__e| __e.to_string())");
                 Ok(self.finish_stdlib_fallible(is_bang, code, Type::Unit))
             }
+            ("write_bytes", _) => {
+                let args = self.stdlib_pos_args(call, &label, 2)?;
+                let p = self.lower_str_arg(&args[0], env, &label)?;
+                let b = self.lower_bytes_arg(&args[1], env, &label)?;
+                self.mark_effect(EffectMask::IO);
+                let code = format!("std::fs::write({p}, {b}).map_err(|__e| __e.to_string())");
+                Ok(self.finish_stdlib_fallible(is_bang, code, Type::Unit))
+            }
             ("mkdir_p", _) => {
                 let args = self.stdlib_pos_args(call, &label, 1)?;
                 let p = self.lower_str_arg(&args[0], env, &label)?;
@@ -267,6 +277,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 self.require_runtime("fs_cli_helpers");
                 Ok(self.finish_stdlib_fallible(is_bang, format!("r2r_fs_mtime_ms({p})"), Type::i64()))
             }
+            ("copy" | "read_link" | "stat" | "lstat", _) => self.lower_fs_meta_op(call, base, is_bang, &label, env),
             _ => Err(self.bad_suggest(
                 &call.location(),
                 format!("unknown method `{name}` on `Fs`"),
@@ -525,6 +536,12 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 let s = self.lower_str_arg(&args[0], env, &label)?;
                 self.require_runtime("base64_helpers");
                 Ok(LoweredExpr::new(format!("r2r_base64_encode({s})"), Type::string(), true))
+            }
+            "decode" | "decode!" => {
+                let args = self.stdlib_pos_args(call, &label, 1)?;
+                let s = self.lower_str_arg(&args[0], env, &label)?;
+                self.require_runtime("base64_helpers");
+                Ok(self.finish_stdlib_fallible(name.ends_with('!'), format!("r2r_base64_decode({s})"), crate::body::stdlib_bytes::r2r_bytes_ty()))
             }
             _ => Err(self.bad_suggest(
                 &call.location(),

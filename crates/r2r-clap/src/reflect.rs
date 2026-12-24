@@ -82,6 +82,7 @@ pub fn build_reflection(ir: &CliIr) -> ReflectionTable {
     let entrypoints = ir
         .commands
         .iter()
+        .chain(ir.root_command.iter())
         .map(|c| {
             let mut effects = Vec::new();
             if c.body.fallible {

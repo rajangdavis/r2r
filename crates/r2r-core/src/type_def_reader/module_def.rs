@@ -1,7 +1,7 @@
 //! Sorbet/RBS signature parsing plus module and struct-method readers.
 use super::{err_loc, resolve_field_type, split_top_comma};
 use crate::diagnostic::{CompileError, Diagnostic, LineIndex};
-use crate::prism_util::{as_symbol_or_string, loc_byte_range, DslCall};
+use crate::prism_util::{as_bool, as_symbol_or_string, loc_byte_range, DslCall};
 use crate::type_defs::{ParsedMethodDef, ParsedMethodSig, ParsedModuleDef, StructSpec};
 use crate::types::{is_camel, is_rust_kw, is_snake, Type};
 use std::collections::BTreeSet;
@@ -20,7 +20,12 @@ fn sorbet_scalar(s: &str) -> Option<Type> {
         "I64" | "Integer" => Type::i64(),
         "I32" => Type::i32(),
         "F64" | "Float" => Type::f64(),
+        "FsStat" => Type::Opaque("R2rFsStat".to_string()),
+        "FsEntry" => Type::Opaque("R2rFsEntry".to_string()),
         "T::Boolean" | "Bool" => Type::bool(),
+        "Regexp" => Type::Opaque("R2rRegex".to_string()),
+        "Bytes" => Type::Opaque("Vec<u8>".to_string()),
+        "StringMatcher" => Type::Opaque("R2rStringMatcher".to_string()),
         _ => return None,
     })
 }
@@ -36,6 +41,9 @@ fn sorbet_type_str<F: Fn(&str) -> Option<Type>>(path: &str, source: &str, raw: &
     }
     for pre in ["T::Array[", "Array["] {
         if let Some(inner) = strip_wrap(&compact, pre, "]") { return Ok(Type::list(sorbet_type_str(path, source, inner, loc, resolve)?)); }
+    }
+    for pre in ["T::Set[", "Set["] {
+        if let Some(inner) = strip_wrap(&compact, pre, "]") { return Ok(Type::set(sorbet_type_str(path, source, inner, loc, resolve)?)); }
     }
     for pre in ["T::Hash[", "Hash["] {
         if let Some(inner) = strip_wrap(&compact, pre, "]") {
@@ -172,13 +180,21 @@ fn parse_rbs_type<F: Fn(&str) -> Option<Type>>(path: &str, source: &str, line: u
         "I32" | "i32" => Some(Type::i32()),
         "F64" | "Float" | "f64" => Some(Type::f64()),
         "bool" | "Bool" | "T::Boolean" => Some(Type::bool()),
+        "Regexp" | "regexp" => Some(Type::Opaque("R2rRegex".to_string())),
+        "Bytes" | "bytes" => Some(Type::Opaque("Vec<u8>".to_string())),
+        "StringMatcher" | "string_matcher" => Some(Type::Opaque("R2rStringMatcher".to_string())),
         "nil" => Some(Type::Nil),
+        "FsStat" | "fs_stat" => Some(Type::Opaque("R2rFsStat".to_string())),
+        "FsEntry" | "fs_entry" => Some(Type::Opaque("R2rFsEntry".to_string())),
         "()" | "unit" => Some(Type::Unit),
         _ => None,
     };
     if let Some(t) = scalar { return Ok(t); }
     for pre in ["T::Array[", "Array["] {
         if let Some(inner) = strip_wrap(s, pre, "]") { return Ok(Type::list(parse_rbs_type(path, source, line, inner, resolve)?)); }
+    }
+    for pre in ["T::Set[", "Set["] {
+        if let Some(inner) = strip_wrap(s, pre, "]") { return Ok(Type::set(parse_rbs_type(path, source, line, inner, resolve)?)); }
     }
     if let Some(inner) = strip_wrap(s, "[", "]") { return Ok(Type::list(parse_rbs_type(path, source, line, inner, resolve)?)); }
     for pre in ["T::Hash[", "Hash["] {
@@ -334,7 +350,7 @@ pub fn parse_module_node<F: Fn(&str) -> Option<Type>>(path: &str, source: &str, 
     Ok(ParsedModuleDef { name, line, doc, unit_idx, methods })
 }
 fn parse_field<F: Fn(&str) -> Option<Type>>(path: &str, source: &str, dsl: &DslCall<'_>, sname: &str, fields: &[(String, Type)], resolve: &F) -> Result<(String, Type), CompileError> {
-    if dsl.block.is_some() || dsl.pos.len() != 2 || !dsl.kw.is_empty() {
+    if dsl.block.is_some() || dsl.pos.len() != 2 {
         return Err(err_loc(path, source, &dsl.loc, "E-TYPEDEF", format!("expected `field :name, :type` inside struct `{sname}`")));
     }
     let Some(fname) = as_symbol_or_string(&dsl.pos[0]) else {
@@ -346,7 +362,23 @@ fn parse_field<F: Fn(&str) -> Option<Type>>(path: &str, source: &str, dsl: &DslC
     if fields.iter().any(|(f, _)| f == &fname) {
         return Err(err_loc(path, source, &dsl.pos[0].location(), "E-TYPEDEF", format!("duplicate field `{fname}` in struct `{sname}`")));
     }
-    Ok((fname, resolve_field_type(path, source, &dsl.pos[1], resolve, sname)?))
+    let mut ty = resolve_field_type(path, source, &dsl.pos[1], resolve, sname)?;
+    for (k, kloc, val) in &dsl.kw {
+        match k.as_str() {
+            "optional" => {
+                let Some(is_opt) = as_bool(val) else {
+                    return Err(err_loc(path, source, &val.location(), "E-TYPEDEF", format!("`optional:` on field `{fname}` in struct `{sname}` must be a boolean")));
+                };
+                if is_opt && !matches!(ty, Type::Opt(_)) {
+                    ty = Type::opt(ty);
+                }
+            }
+            other => {
+                return Err(err_loc(path, source, kloc, "E-TYPEDEF", format!("unknown option `{other}:` on field `{fname}` in struct `{sname}`; supported: `optional:`")));
+            }
+        }
+    }
+    Ok((fname, ty))
 }
 pub fn parse_struct_call_with_methods<F: Fn(&str) -> Option<Type>>(path: &str, source: &str, unit_idx: usize, call: &ruby_prism::CallNode<'_>, resolve: F) -> Result<(StructSpec, Vec<ParsedMethodDef>), CompileError> {
     let index = LineIndex::new(source);
@@ -470,5 +502,17 @@ mod tests {
         let spec = crate::type_def_reader::parse_struct_call("p.rb", plain, &call, no_resolve).unwrap();
         assert_eq!(spec.name, "Point");
         assert_eq!(spec.fields.len(), 2);
+    }
+    #[test]
+    fn field_optional_kw_and_validation() {
+        let src = "struct :Node do\n  field :op, :UnaryOp, optional: true\n  field :flag, :bool, optional: false\n  field :tag, :\"string?\", optional: true\nend\n";
+        let (spec, _) = parse_struct(src).unwrap();
+        assert_eq!(spec.fields[0], ("op".into(), Type::opt(Type::Struct("UnaryOp".into()))));
+        assert_eq!(spec.fields[1], ("flag".into(), Type::bool()));
+        assert_eq!(spec.fields[2], ("tag".into(), Type::opt(Type::string())));
+        let bad_kw = parse_struct("struct :Node do\n  field :x, :i64, bogus: true\nend\n").unwrap_err();
+        assert_eq!(bad_kw.diagnostics[0].code.as_deref(), Some("E-TYPEDEF"));
+        let bad_val = parse_struct("struct :Node do\n  field :x, :i64, optional: \"yes\"\nend\n").unwrap_err();
+        assert_eq!(bad_val.diagnostics[0].code.as_deref(), Some("E-TYPEDEF"));
     }
 }

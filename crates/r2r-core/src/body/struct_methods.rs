@@ -104,6 +104,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             used_struct_methods: BTreeSet::new(),
             self_mutated: false,
             mutated_params: BTreeSet::new(),
+            borrow_only_params: BTreeSet::new(),
             inferred_calls: Vec::new(),
         }
     }
@@ -177,10 +178,12 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
 
     fn pass_call_arg(&self, expr: &LoweredExpr, ty: &Type, _is_mut: bool) -> String {
         match ty {
+            Type::Opaque(n) if n == "Vec<u8>" => format!("&*{}", expr.wrap()),
             Type::Struct(_)
             | Type::TaggedEnum(_)
             | Type::Opaque(_)
             | Type::Map(_)
+            | Type::Set(_)
             | Type::Result(_, _)
             | Type::Newtype { inner: ScalarType::String, .. }
             | Type::Secret(_) => {
@@ -219,9 +222,10 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         }
         let mut parts = Vec::with_capacity(sig.params.len());
         for ((pname, pty), node) in sig.params.iter().zip(pos_nodes.iter()) {
+            let _ = pname;
+            if *pty == Type::string() { if let Some(s) = self.try_lower_fs_entry_str_ref(node, env)? { parts.push(s); continue; } }
             let expr = self.lower_expr(node, env, Some(pty))?;
             let coerced = self.coerce_expr(&node.location(), expr, pty)?;
-            let _ = pname;
             parts.push(self.pass_call_arg(&coerced, pty, false));
         }
         let mut code = format!("{base}({})", parts.join(", "));

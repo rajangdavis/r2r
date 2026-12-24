@@ -109,6 +109,14 @@ pub struct HyperConfig {
     pub tls: TlsConfig,
     pub fips_strict: bool,
     pub pqc_strict: bool,
+    #[serde(default)]
+    pub http_port: Option<u16>,
+    #[serde(default)]
+    pub https_port: Option<u16>,
+    #[serde(default)]
+    pub tls_domain: Option<String>,
+    #[serde(default)]
+    pub http_idle_timeout_secs: Option<u64>,
 }
 
 impl Default for HyperConfig {
@@ -125,6 +133,10 @@ impl Default for HyperConfig {
             tls: TlsConfig::default(),
             fips_strict: false,
             pqc_strict: false,
+            http_port: None,
+            https_port: None,
+            tls_domain: None,
+            http_idle_timeout_secs: None,
         }
     }
 }
@@ -154,4 +166,32 @@ impl HyperIr {
     pub fn tls_profile(&self) -> TlsProfile {
         self.config.tls_profile()
     }
+}
+
+/// Validate a strict TLS hostname (no scheme, port, path, whitespace, `..`, or edge `-`/`.`).
+pub fn is_valid_tls_domain(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 253 {
+        return false;
+    }
+    if raw.starts_with('.') || raw.ends_with('.') || raw.starts_with('-') || raw.ends_with('-') {
+        return false;
+    }
+    if raw.contains("..") {
+        return false;
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    for label in raw.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+    }
+    true
 }

@@ -169,7 +169,7 @@ fn emit_c_abi_shim(out: &mut String, crate_name: &str, f: &LawsFnIr) {
 }
 
 fn needs_rebind(ty: &Type) -> bool {
-    matches!(ty, Type::Scalar(ScalarType::String) | Type::List(_) | Type::Map(_) | Type::Struct(_) | Type::Opaque(_) | Type::Secret(_) | Type::Result(_, _) | Type::TaggedEnum(_) | Type::Newtype { inner: ScalarType::String, .. } | Type::Enum { scalar: ScalarType::String, .. })
+    matches!(ty, Type::Scalar(ScalarType::String) | Type::List(_) | Type::Map(_) | Type::Set(_) | Type::Struct(_) | Type::Opaque(_) | Type::Secret(_) | Type::Result(_, _) | Type::TaggedEnum(_) | Type::Newtype { inner: ScalarType::String, .. } | Type::Enum { scalar: ScalarType::String, .. })
         || matches!(ty, Type::Opt(inner) if needs_rebind(inner))
 }
 
@@ -178,11 +178,13 @@ fn param_rebind(name: &str, ty: &Type, needs_mut: bool) -> Option<String> {
     match ty {
         Type::Scalar(ScalarType::String) | Type::Enum { scalar: ScalarType::String, .. } => Some(format!("    let {m}{name} = {name}.to_string();")),
         Type::List(_) => Some(format!("    let {m}{name} = {name}.to_vec();")),
-        Type::Map(_) | Type::Struct(_) | Type::Opaque(_) | Type::Secret(_) | Type::Result(_, _) | Type::TaggedEnum(_) | Type::Newtype { inner: ScalarType::String, .. } => Some(format!("    let {m}{name} = {name}.clone();")),
+        Type::Opaque(n) if n == "Vec<u8>" => Some(format!("    let {m}{name} = {name}.to_vec();")),
+        Type::Map(_) | Type::Set(_) | Type::Struct(_) | Type::Opaque(_) | Type::Secret(_) | Type::Result(_, _) | Type::TaggedEnum(_) | Type::Newtype { inner: ScalarType::String, .. } => Some(format!("    let {m}{name} = {name}.clone();")),
         Type::Opt(inner) => match inner.as_ref() {
             Type::Scalar(ScalarType::String) => Some(format!("    let {m}{name} = {name}.map(|__v| __v.to_string());")),
             Type::List(_) => Some(format!("    let {m}{name} = {name}.map(|__v| __v.to_vec());")),
-            Type::Map(_) | Type::Struct(_) | Type::Opaque(_) | Type::Secret(_) | Type::Result(_, _) | Type::TaggedEnum(_) | Type::Newtype { inner: ScalarType::String, .. } => Some(format!("    let {m}{name} = {name}.cloned();")),
+            Type::Opaque(n) if n == "Vec<u8>" => Some(format!("    let {m}{name} = {name}.map(|__v| __v.to_vec());")),
+            Type::Map(_) | Type::Set(_) | Type::Struct(_) | Type::Opaque(_) | Type::Secret(_) | Type::Result(_, _) | Type::TaggedEnum(_) | Type::Newtype { inner: ScalarType::String, .. } => Some(format!("    let {m}{name} = {name}.cloned();")),
             _ => None,
         },
         _ => None,

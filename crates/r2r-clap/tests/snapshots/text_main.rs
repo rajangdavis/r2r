@@ -34,14 +34,11 @@ fn checked_add_i64(a: i64, b: i64) -> Result<i64, String> {
 // helper `apply_case` (text.rbst:23)
 fn helper_apply_case(s: &str, mode: &str) -> String {
     let s = s.to_string();
-    let mode = mode.to_string();
     { let __k_owned = mode; let __k: &str = &*__k_owned; if __k == "upper" { s.to_uppercase() } else if __k == "lower" { s.to_lowercase() } else { s } }
 }
 
 // helper `join_words` (text.rbst:31)
 fn helper_join_words(words: &[String], comma: bool, mode: &str) -> String {
-    let words = words.to_vec();
-    let mode = mode.to_string();
     helper_apply_case(&*(if comma { words.join(", ") } else { words.join(" ") }), &*mode)
 }
 

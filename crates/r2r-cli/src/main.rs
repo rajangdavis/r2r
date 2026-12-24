@@ -39,15 +39,12 @@ fn helper_default_dir(dir: &str) -> String {
 
 // helper `valid_identifier` (cli.rbst:35)
 fn helper_valid_identifier(s: &str) -> bool {
-    let s = s.to_string();
     if s.is_empty() { false } else if (s.starts_with("_") || s.starts_with("-")) { false } else if (((s.contains(" ") || s.contains("/")) || s.contains(".")) || s.contains("-")) { false } else { (&*s == &*s.to_lowercase()) }
 }
 
 // helper `format_version_line` (cli.rbst:47), used only by laws
 #[cfg(test)]
 fn helper_format_version_line(ver: &str, mode: &str) -> String {
-    let ver = ver.to_string();
-    let mode = mode.to_string();
     format!("r2r {} ({})", ver, mode)
 }
 

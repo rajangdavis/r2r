@@ -25,11 +25,12 @@ pub fn files(ir: &CliIr) -> BTreeMap<String, String> {
 pub fn cargo_toml(ir: &CliIr) -> String {
     let mut deps: Vec<String> = Vec::new();
     let mut dev_deps: Vec<String> = Vec::new();
-    let any_runtime_re = ir.regexes.iter().any(|r| r.runtime);
+    let any_runtime_re = ir.regexes.iter().any(|r| r.runtime) || ir.stdlib_runtime.contains("runtime_regex");
     if !ir.direct_parser { deps.push("clap = { version = \"4\", features = [\"derive\", \"env\"] }".to_string()); }
     if ir.uses_memchr() && !ir.crates.iter().any(|c| c.name == "memchr") { deps.push("memchr = \"2\"".to_string()); }
+    if ir.uses_aho_corasick() && !ir.crates.iter().any(|c| c.name == "aho-corasick") { deps.push("aho-corasick = \"1\"".to_string()); }
     if any_runtime_re { deps.push("regex = \"1\"".to_string()); }
-    else if !ir.regexes.is_empty() && !ir.uses_http_client { dev_deps.push("regex = \"1\"".to_string()); }
+    else if !ir.uses_http_client && (ir.law_stdlib_runtime.contains("runtime_regex") || !ir.regexes.is_empty()) { dev_deps.push("regex = \"1\"".to_string()); }
     for c in &ir.crates { deps.push(format!("{} = \"{}\"", c.name, c.version)); }
     crate::sql::append_cargo_deps(ir, &mut deps);
     crate::http_client::append_cargo_deps(ir, &mut deps);
@@ -75,9 +76,10 @@ pub fn main_rs(ir: &CliIr) -> String {
 
     if !ir.direct_parser {
         let any_runtime_args = ir.args.iter().any(|a| is_used_by_command(ir, &a.name));
-        if any_runtime_args { o.push("use clap::{Args, Parser, Subcommand};".to_string()); }
-        else if !ir.args.is_empty() { o.extend(["#[cfg(test)]", "use clap::Args;", "use clap::{Parser, Subcommand};"].into_iter().map(str::to_string)); }
-        else { o.push("use clap::{Parser, Subcommand};".to_string()); }
+        let root = ir.root_command.is_some();
+        if any_runtime_args { o.push(if root { "use clap::{Args, Parser};" } else { "use clap::{Args, Parser, Subcommand};" }.to_string()); }
+        else if !ir.args.is_empty() { o.extend(["#[cfg(test)]", "use clap::Args;", if root { "use clap::Parser;" } else { "use clap::{Parser, Subcommand};" }].into_iter().map(str::to_string)); }
+        else { o.push(if root { "use clap::Parser;" } else { "use clap::{Parser, Subcommand};" }.to_string()); }
     }
     o.push("use std::process::ExitCode;".to_string());
 
@@ -146,13 +148,14 @@ pub fn main_rs(ir: &CliIr) -> String {
         o.extend(if ir.direct_parser { crate::direct_cli::struct_lines(a, ir, test_only) } else { struct_lines(a, ir, test_only) });
         o.push(String::new());
     }
-    if ir.direct_parser { crate::direct_cli::emit_cli_and_parser(ir, &mut o); } else { o.extend(cli_lines(ir)); }
-    for c in &ir.commands {
-        o.extend(command_fn(c, ir));
-        o.push(String::new());
+    if ir.direct_parser { crate::direct_cli::emit_cli_and_parser(ir, &mut o); }
+    else if let Some(ref root) = ir.root_command { o.extend(crate::flat_cli::emit_clap_cli_lines(ir, root)); }
+    else { o.extend(cli_lines(ir)); }
+    for c in ir.iter_commands() { o.extend(command_fn(c, ir)); o.push(String::new()); }
+    if ir.direct_parser { crate::direct_cli::emit_main_and_laws(ir, &mut o); } else {
+        o.extend(if let Some(ref root) = ir.root_command { crate::flat_cli::emit_clap_main_fn(ir, root) } else if ir.commands.iter().any(|c| c.returns_unit) { crate::flat_cli::emit_clap_subcommand_main_with_unit(ir) } else { main_fn(ir) });
+        if crate::flat_cli::needs_custom_clap_laws(ir) { crate::flat_cli::emit_clap_laws_mod(ir, &mut o); } else { o.extend(laws::laws_mod(ir)); }
     }
-    if ir.direct_parser { crate::direct_cli::emit_main_and_laws(ir, &mut o); }
-    else { o.extend(main_fn(ir)); o.extend(laws::laws_mod(ir)); }
 
     let mut out = o.join("\n");
     out.push('\n');
@@ -160,9 +163,7 @@ pub fn main_rs(ir: &CliIr) -> String {
 }
 
 fn is_used_by_command(ir: &CliIr, struct_name: &str) -> bool {
-    ir.commands
-        .iter()
-        .any(|c| c.args_struct.as_deref() == Some(struct_name))
+    ir.iter_commands().any(|c| c.args_struct.as_deref() == Some(struct_name))
 }
 
 pub(crate) fn snake_to_camel(s: &str) -> String {
@@ -294,7 +295,7 @@ fn param_is_mutated(body: &str, name: &str) -> bool {
             && (rest.starts_with(" = ")
                 || (rest.starts_with('.')
                     && matches!(&after[..method_len],
-                        "push" | "push_str" | "insert" | "extend" | "clear" | "retain" | "remove"
+                        "push" | "push_str" | "insert" | "extend" | "extend_from_slice" | "clear" | "retain" | "remove"
                         | "truncate" | "sort" | "sort_by" | "dedup" | "reverse" | "append"
                         | "resize" | "splice" | "swap")
                     && after[method_len..].starts_with('(')))
@@ -308,7 +309,8 @@ fn helper_rebind(name: &str, ty: &Type, needs_mut: bool) -> Option<String> {
             Some(format!("    let {m}{name} = {name}.to_string();"))
         }
         Type::List(_) => Some(format!("    let {m}{name} = {name}.to_vec();")),
-        Type::Map(_) | Type::Struct(_) | Type::Opaque(_) | Type::Secret(_) | Type::Result(_, _) | Type::TaggedEnum(_)
+        Type::Opaque(o) if o == "Vec<u8>" => Some(format!("    let {m}{name} = {name}.to_vec();")),
+        Type::Map(_) | Type::Set(_) | Type::Struct(_) | Type::Opaque(_) | Type::Secret(_) | Type::Result(_, _) | Type::TaggedEnum(_)
         | Type::Newtype { inner: ScalarType::String, .. } => {
             Some(format!("    let {m}{name} = {name}.clone();"))
         }
@@ -317,7 +319,8 @@ fn helper_rebind(name: &str, ty: &Type, needs_mut: bool) -> Option<String> {
                 Some(format!("    let {m}{name} = {name}.map(|__v| __v.to_string());"))
             }
             Type::List(_) => Some(format!("    let {m}{name} = {name}.map(|__v| __v.to_vec());")),
-            Type::Map(_) | Type::Struct(_) | Type::Opaque(_) | Type::Secret(_) | Type::Result(_, _)
+            Type::Opaque(o) if o == "Vec<u8>" => Some(format!("    let {m}{name} = {name}.map(|__v| __v.to_vec());")),
+            Type::Map(_) | Type::Set(_) | Type::Struct(_) | Type::Opaque(_) | Type::Secret(_) | Type::Result(_, _)
             | Type::TaggedEnum(_) | Type::Newtype { inner: ScalarType::String, .. } => {
                 Some(format!("    let {m}{name} = {name}.cloned();"))
             }
@@ -355,7 +358,9 @@ fn helper_fn(h: &HelperSpec) -> Vec<String> {
     if mutated.contains(&true) {
         lines.insert(0, "#[allow(unused_mut)]".to_string());
     }
-    lines.extend(all_params.iter().zip(&mutated).filter_map(|((n, t), m)| helper_rebind(n, t, *m)));
+    lines.extend(all_params.iter().zip(&mutated).filter_map(|((n, t), m)| {
+        if !*m && h.body.borrow_only_params.contains(*n) { None } else { helper_rebind(n, t, *m) }
+    }));
     lines.extend(laws::format_body_expr(&h.body.code, "    ", h.body.fallible));
     lines.push("}".to_string());
     lines
@@ -457,28 +462,19 @@ fn value_parser(a: &ArgsStruct, f: &FieldSpec) -> Option<String> {
     None
 }
 
-fn default_attr(val: &DefaultValue) -> String {
-    match val {
+fn default_attr(val: &DefaultValue) -> Option<String> {
+    Some(match val {
         DefaultValue::Str(s) => format!("default_value = {}", rust_string_literal(s)),
         DefaultValue::Int(n) => format!("default_value = \"{n}\""),
         DefaultValue::Float(f) => format!("default_value = \"{}\"", laws::format_f64_bare(*f)),
         DefaultValue::Bool(b) => format!("default_value = \"{b}\""),
-        DefaultValue::StrList(items) => {
-            let parts: Vec<String> = items.iter().map(|s| rust_string_literal(s)).collect();
-            format!("default_values = [{}]", parts.join(", "))
-        }
-        DefaultValue::IntList(items) => {
-            let parts: Vec<String> = items.iter().map(|n| format!("\"{n}\"")).collect();
-            format!("default_values = [{}]", parts.join(", "))
-        }
-        DefaultValue::FloatList(items) => {
-            let parts: Vec<String> = items
-                .iter()
-                .map(|f| format!("\"{}\"", laws::format_f64_bare(*f)))
-                .collect();
-            format!("default_values = [{}]", parts.join(", "))
-        }
-    }
+        DefaultValue::StrList(items) if items.is_empty() => return None,
+        DefaultValue::StrList(items) => format!("default_values = [{}]", items.iter().map(|s| rust_string_literal(s)).collect::<Vec<_>>().join(", ")),
+        DefaultValue::IntList(items) if items.is_empty() => return None,
+        DefaultValue::IntList(items) => format!("default_values = [{}]", items.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ")),
+        DefaultValue::FloatList(items) if items.is_empty() => return None,
+        DefaultValue::FloatList(items) => format!("default_values = [{}]", items.iter().map(|f| format!("\"{}\"", laws::format_f64_bare(*f))).collect::<Vec<_>>().join(", ")),
+    })
 }
 
 pub(crate) fn item_checks(a: &ArgsStruct) -> Vec<String> {
@@ -512,14 +508,7 @@ pub(crate) fn item_checks(a: &ArgsStruct) -> Vec<String> {
 }
 
 fn struct_lines(a: &ArgsStruct, ir: &CliIr, test_only: bool) -> Vec<String> {
-    let mut used_fields: BTreeSet<&str> = BTreeSet::new();
-    for c in &ir.commands {
-        if c.args_struct.as_deref() == Some(a.name.as_str()) {
-            for p in &c.param_names {
-                used_fields.insert(p.as_str());
-            }
-        }
-    }
+    let mut used_fields: BTreeSet<&str> = ir.iter_commands().filter(|c| c.args_struct.as_deref() == Some(a.name.as_str())).flat_map(|c| c.param_names.iter().map(String::as_str)).collect();
     for f in &a.fields {
         if laws::is_list(&f.dsl_type) && (f.min_items.is_some() || f.max_items.is_some()) {
             used_fields.insert(f.name.as_str());
@@ -547,27 +536,16 @@ fn struct_lines(a: &ArgsStruct, ir: &CliIr, test_only: bool) -> Vec<String> {
         if let Some(ref help) = f.help {
             attrs.push(format!("help = {}", rust_string_literal(help)));
         }
+        if f.kind == FieldKind::Flag && f.is_count { attrs.push("action = clap::ArgAction::Count".to_string()); }
         if f.kind != FieldKind::Flag {
-            if let Some(vp) = value_parser(a, f) {
-                attrs.push(format!("value_parser = {vp}"));
-            }
-            if matches!(
-                f.dsl_type.as_str(),
-                "i32" | "i64" | "f64" | "i64_list" | "f64_list"
-            ) {
-                attrs.push("allow_negative_numbers = true".to_string());
-            }
-            if let Some(ref def) = f.default {
-                attrs.push(default_attr(def));
-            }
+            if let Some(vp) = value_parser(a, f) { attrs.push(format!("value_parser = {vp}")); }
+            if matches!(f.dsl_type.as_str(), "i32" | "i64" | "f64" | "i64_list" | "f64_list") { attrs.push("allow_negative_numbers = true".to_string()); }
+            if let Some(ref def) = f.default { if let Some(da) = default_attr(def) { attrs.push(da); } }
         }
-        if !test_only && !used_fields.contains(f.name.as_str()) {
-            o.push("    #[allow(dead_code)]".to_string());
-        }
-        if !attrs.is_empty() {
-            o.push(format!("    #[arg({})]", attrs.join(", ")));
-        }
-        o.push(format!("    {}: {},", f.name, f.ty.rust_type()));
+        if !test_only && !used_fields.contains(f.name.as_str()) { o.push("    #[allow(dead_code)]".to_string()); }
+        if !attrs.is_empty() { o.push(format!("    #[arg({})]", attrs.join(", "))); }
+        let fty = if f.kind == FieldKind::Flag && f.is_count { "u8".to_string() } else { f.ty.rust_type() };
+        o.push(format!("    {}: {fty},", f.name));
     }
     o.push("}".to_string());
 
@@ -619,28 +597,19 @@ fn cli_lines(ir: &CliIr) -> Vec<String> {
         "#[derive(Subcommand, Debug)]".to_string(),
         "enum Command {".to_string(),
     ];
-    for c in &ir.commands {
-        if let Some(ref about) = c.about {
-            o.push(format!("    /// {about}"));
-        }
-        crate::emit_modules::push_command_attrs(&mut o, c);
-        let variant = snake_to_camel(&c.name);
-        match &c.args_struct {
-            Some(a) => o.push(format!("    {variant}({a}),")),
-            None => o.push(format!("    {variant},")),
-        }
-    }
+    for c in &ir.commands { crate::flat_cli::push_clap_subcommand_variant(&mut o, ir, c); }
     o.push("}".to_string());
     o.push(String::new());
     o
 }
 
 fn command_fn(c: &CommandSpec, ir: &CliIr) -> Vec<String> {
-    let lets: Vec<String> = c
-        .param_names
-        .iter()
-        .map(|n| format!("    let {n} = args.{n}.clone();"))
-        .collect();
+    let args_ref = c.args_struct.as_deref().and_then(|n| ir.args.iter().find(|a| a.name == n));
+    let lets: Vec<String> = c.param_names.iter().map(|n| {
+        if !ir.direct_parser && args_ref.is_some_and(|a| a.fields.iter().any(|f| f.name == *n && f.is_count)) {
+            format!("    let {n}: i64 = i64::from(args.{n});")
+        } else { format!("    let {n} = args.{n}.clone();") }
+    }).collect();
     let has_db = crate::sql::has_db(ir);
     let db_arg = if !has_db { "" } else if c.body.code.contains("db::") { "db: &db::DbHandle" } else { "_db: &db::DbHandle" };
     let sig = match (&c.args_struct, has_db) {
@@ -649,10 +618,8 @@ fn command_fn(c: &CommandSpec, ir: &CliIr) -> Vec<String> {
         (None, false) => String::new(),
         (None, true) => db_arg.to_string(),
     };
-    let mut out = vec![
-        format!("// command `{}` ({}:{})", c.name, ir.source, c.line),
-        format!("fn cmd_{}({sig}) -> Result<String, String> {{", c.name),
-    ];
+    let ret = if c.returns_unit { "()" } else { "String" };
+    let mut out = vec![format!("// command `{}` ({}:{})", c.name, ir.source, c.line), format!("fn cmd_{}({sig}) -> Result<{ret}, String> {{", c.name)];
     out.extend(lets);
     out.extend(laws::format_body_expr(&c.body.code, "    ", true));
     out.push("}".to_string());
@@ -672,10 +639,11 @@ fn main_fn(ir: &CliIr) -> Vec<String> {
         let variant = format!("Command::{}", snake_to_camel(&c.name));
         let call_a = if has_db { format!("cmd_{}(&__db, a)", c.name) } else { format!("cmd_{}(a)", c.name) };
         let call_0 = if has_db { format!("cmd_{}(&__db)", c.name) } else { format!("cmd_{}()", c.name) };
+        let pat = if crate::flat_cli::cmd_claims_short_h(ir, c) { format!("{variant} {{ args: a, .. }}") } else { format!("{variant}(a)") };
         match &c.args_struct {
             None => format!("        {variant} => {call_0}.map_err(|e| (1, e)),"),
-            Some(n) if checked_struct(ir, n) => format!("        {variant}(a) => match a.check() {{ Err(e) => Err((2, e)), Ok(()) => {call_a}.map_err(|e| (1, e)) }},"),
-            Some(_) => format!("        {variant}(a) => {call_a}.map_err(|e| (1, e)),"),
+            Some(n) if checked_struct(ir, n) => format!("        {pat} => match a.check() {{ Err(e) => Err((2, e)), Ok(()) => {call_a}.map_err(|e| (1, e)) }},"),
+            Some(_) => format!("        {pat} => {call_a}.map_err(|e| (1, e)),"),
         }
     }).collect();
 

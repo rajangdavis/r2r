@@ -26,7 +26,7 @@ use std::path::Path;
 
 const CLI_CALLS: &[&str] = &[
     "set", "use_dsl", "embed_file", "args", "enum", "newtype", "struct", "budget", "resource_budget",
-    "command", "helper", "law", "database", "schema", "migrations", "table", "record", "query",
+    "command", "run", "helper", "law", "database", "schema", "migrations", "table", "record", "query",
     "execute", "rust_crate", "rust_item", "rust_fn", "use_bindings",
 ];
 const ARGS_CALLS: &[&str] = &["arg", "option", "flag"];
@@ -38,11 +38,12 @@ const OPTION_KW: &[&str] = &[
     "help", "optional", "default", "min", "max", "min_length", "max_length", "pattern", "enum",
     "min_items", "max_items", "short", "env",
 ];
-const FLAG_KW: &[&str] = &["short", "help"];
+const FLAG_KW: &[&str] = &["short", "help", "count"];
 const HELPER_TYPE_NAMES: &[&str] = &[
     "string", "i32", "i64", "f64", "bool", "string_list", "i64_list", "f64_list", "string?",
     "i32?", "i64?", "f64?", "bool?", "string_list?", "i64_list?", "f64_list?",
-    "json", "json_list", "json?",
+    "json", "json_list", "json?", "regexp", "regexp?", "fs_stat", "fs_stat?", "fs_entry", "fs_entry?",
+    "bytes", "bytes?", "Bytes", "Bytes?", "string_matcher", "string_matcher?", "StringMatcher", "StringMatcher?",
 ];
 const EXTERN_ARG_TYPES: &[&str] = &[
     "string", "i32", "i64", "f64", "bool", "string_list", "i64_list", "f64_list",
@@ -79,7 +80,7 @@ pub fn read_profiled(
     profiler.time_counted("read_and_lower", || {
         let res = reader.read_program(&loaded, &parsed_units, use_dsls);
         let count = match &res {
-            Ok(ir) => (ir.commands.len() + ir.helpers.len() + ir.laws.len()) as u64,
+            Ok(ir) => (ir.commands.len() + usize::from(ir.root_command.is_some()) + ir.helpers.len() + ir.laws.len()) as u64,
             Err(_) => 0,
         };
         (res, count)
@@ -236,6 +237,7 @@ impl<'a> Reader<'a> {
         let mut args_structs: Vec<ArgsStruct> = Vec::new();
         let mut pending_helpers: Vec<PendingHelper<'a>> = Vec::new();
         let mut pending_commands: Vec<PendingCommand<'a>> = Vec::new();
+        let mut pending_root: Option<PendingCommand<'a>> = None;
         let mut pending_laws: Vec<PendingLaw<'a>> = Vec::new();
         let mut crates: Vec<RustCrate> = Vec::new();
         let mut rust_items: Vec<String> = Vec::new();
@@ -267,6 +269,12 @@ impl<'a> Reader<'a> {
                     c.unit_idx = entry.unit_idx;
                     pending_commands.push(c);
                 }
+                "run" => {
+                    if pending_root.is_some() { return Err(ur.bad_loc(&child.loc, "E-CLI-DUPLICATE-ROOT-RUN", "duplicate top-level `run`; a cli can have at most one top-level `run`")); }
+                    let mut c = ur.read_root_run_header(DslCall::from_call(&entry.raw, ur.index, ur.path, ur.source)?, &args_structs)?;
+                    c.unit_idx = entry.unit_idx;
+                    pending_root = Some(c);
+                }
                 "law" => {
                     let mut l = ur.read_law_header(DslCall::from_call(&entry.raw, ur.index, ur.path, ur.source)?, &args_structs, &pending_laws)?;
                     l.unit_idx = entry.unit_idx;
@@ -285,6 +293,7 @@ impl<'a> Reader<'a> {
                 other => return Err(ur.bad_suggest(&child.loc, "E-READER", format!("unknown DSL call `{other}` (valid in `cli`: {})", CLI_CALLS.join(", ")), other, CLI_CALLS.iter().copied())),
             }
         }
+        lang2.normalize_decls();
 
         for (unit_idx, node) in &module_entries {
             let ur = Reader::for_unit(&parsed_units[*unit_idx]);
@@ -295,7 +304,10 @@ impl<'a> Reader<'a> {
         let embedded_map: BTreeMap<String, String> = embedded_files.iter().map(|e| (e.as_name.clone(), embedded_file_const(&e.as_name))).collect();
         let shared_helpers: BTreeSet<String> = pending_helpers.iter().filter(|h| h.from_shared).map(|h| h.name.clone()).collect();
         lang2.validate_against_args(self.path, self.source, self.index, &args_structs)?;
-        if pending_commands.is_empty() {
+        if pending_root.is_some() && !pending_commands.is_empty() {
+            return Err(self.bad_loc(&cli_call.loc, "E-CLI-MIXED-ROOT-AND-SUBCOMMAND", "a cli cannot mix top-level `run` with `command` subcommands"));
+        }
+        if pending_root.is_none() && pending_commands.is_empty() {
             return Err(self.bad_loc(&cli_call.loc, "E-CLI-NO-COMMAND", "a cli needs at least one `command`"));
         }
 
@@ -344,12 +356,8 @@ impl<'a> Reader<'a> {
             })
             .collect();
 
-        let wiring = self.wire_all(
-            parsed_units, &struct_fields_map, &lang2,
-            &pending_helpers, &pending_commands, &pending_laws,
-            &mut helper_sigs, &extern_sigs, &embedded_map,
-            sql_surface.as_ref(), &mut regexes,
-        )?;
+        let probe_cmds: &[PendingCommand<'_>] = pending_root.as_ref().map(std::slice::from_ref).unwrap_or(&pending_commands);
+        let wiring = self.wire_all(parsed_units, &struct_fields_map, &lang2, &pending_helpers, probe_cmds, &pending_laws, &mut helper_sigs, &extern_sigs, &embedded_map, sql_surface.as_ref(), &mut regexes)?;
         let (method_ctx, modules, struct_impls, methods_uses_http_client) = (wiring.ctx, wiring.modules, wiring.struct_impls, wiring.uses_http_client);
 
         let mut helper_bodies: Vec<(LoweredBody, bool)> = Vec::with_capacity(pending_helpers.len());
@@ -390,17 +398,14 @@ impl<'a> Reader<'a> {
             })
             .collect();
 
-        // Pass 2b: Lower command run bodies.
+        // Pass 2b: Lower command run bodies (supporting both String and void `Type::Unit` streaming runs).
+        let root_command: Option<CommandSpec> = match pending_root {
+            Some(c) => Some(Reader::for_unit(&parsed_units[c.unit_idx]).lower_pending_command(c, &helper_sigs, &extern_sigs, &struct_fields_map, &lang2, &embedded_map, sql_surface.as_ref(), &method_ctx, &mut regexes)?),
+            None => None,
+        };
         let mut commands: Vec<CommandSpec> = Vec::with_capacity(pending_commands.len());
         for c in pending_commands {
-            let (mut body, uses_http_client) = Reader::for_unit(&parsed_units[c.unit_idx]).lower_body_block(
-                &c.block, c.param_types, Type::string(), &helper_sigs, &extern_sigs, &struct_fields_map, &lang2, &embedded_map, sql_surface.as_ref(), BodyKind::Command, &method_ctx,
-            )?;
-            remap_body_regexes(&mut body, &mut regexes);
-            commands.push(CommandSpec {
-                name: c.name, cli_name: c.cli_name, aliases: c.aliases, line: c.line, args_struct: c.args_struct, about: c.about,
-                param_names: c.param_names, body, declared_effects: c.declared_effects, uses_http_client,
-            });
+            commands.push(Reader::for_unit(&parsed_units[c.unit_idx]).lower_pending_command(c, &helper_sigs, &extern_sigs, &struct_fields_map, &lang2, &embedded_map, sql_surface.as_ref(), &method_ctx, &mut regexes)?);
         }
 
         // Pass 2c: Lower law bodies.
@@ -415,15 +420,16 @@ impl<'a> Reader<'a> {
         }
 
         // Pass 3: Reachability, unused-helper refusal, checked_ops & stdlib runtime splitting.
+        let reach_cmds: &[CommandSpec] = root_command.as_ref().map(std::slice::from_ref).unwrap_or(&commands);
         let (checked_ops, law_checked_ops, mut stdlib_runtime, law_stdlib_runtime, uses_sqlite_runtime, mut uses_http_client) =
-            self.compute_reachability(&args_structs, &commands, &mut helpers, &laws, &mut regexes, &shared_helpers, &modules, &struct_impls)?;
+            self.compute_reachability(&args_structs, reach_cmds, &mut helpers, &laws, &mut regexes, &shared_helpers, &modules, &struct_impls)?;
         uses_http_client |= methods_uses_http_client;
-        if lang2.structs.iter().any(|s| s.fields.iter().any(|(_, t)| type_uses_r2r_json(t))) { stdlib_runtime.insert("json_read".to_string()); }
+        for s in &lang2.structs { for (_, t) in &s.fields { collect_opaque_runtime_tags(t, &mut stdlib_runtime); } }
         helpers.retain(|h| h.used_in_runtime || h.used_in_laws);
 
         Ok(CliIr {
             source: source_name, name: cli_name, version, about, pure_dsl, fips_strict, pqc_strict, compact_profile, direct_parser,
-            args: args_structs, commands, helpers, laws, crates, rust_items, externs,
+            args: args_structs, root_command, commands, helpers, laws, crates, rust_items, externs,
             checked_ops, law_checked_ops, regexes,
             tagged_enums: lang2.tagged_enums, newtypes: lang2.newtypes, structs: lang2.structs,
             modules, struct_impls,
@@ -476,25 +482,23 @@ impl<'a> Reader<'a> {
             self.forbid_block(&child)?;
             let fline = self.loc_line(&child.loc);
 
+            let mut is_count = false;
             let (fname, dsl_type) = match kind {
                 FieldKind::Flag => {
-                    self.check_pos_count(&child, 1, "flag(name, [short:], [help:])")?;
+                    self.check_pos_count(&child, 1, "flag(name, [short:], [help:], [count:])")?;
                     self.check_allowed_kw(&child, FLAG_KW)?;
-                    (self.expect_snake(&child.pos[0])?, "bool".to_string())
+                    if let Some(cn) = child.kw_get("count") { is_count = self.expect_bool(cn)?; }
+                    (self.expect_snake(&child.pos[0])?, if is_count { "i64" } else { "bool" }.to_string())
                 }
                 FieldKind::Arg => {
                     self.check_pos_count(&child, 2, "arg(name, type, ...)")?;
                     self.check_allowed_kw(&child, VALUE_KW)?;
-                    let n = self.expect_snake(&child.pos[0])?;
-                    let t = self.expect_symbol_in(&child.pos[1], ARG_TYPES)?;
-                    (n, t)
+                    (self.expect_snake(&child.pos[0])?, self.expect_symbol_in(&child.pos[1], ARG_TYPES)?)
                 }
                 FieldKind::Option => {
                     self.check_pos_count(&child, 2, "option(name, type, ...)")?;
                     self.check_allowed_kw(&child, OPTION_KW)?;
-                    let n = self.expect_snake(&child.pos[0])?;
-                    let t = self.expect_symbol_in(&child.pos[1], ARG_TYPES)?;
-                    (n, t)
+                    (self.expect_snake(&child.pos[0])?, self.expect_symbol_in(&child.pos[1], ARG_TYPES)?)
                 }
             };
 
@@ -530,11 +534,11 @@ impl<'a> Reader<'a> {
                         ));
                     }
                     let ch = chars[0];
-                    if ch == 'h' || ch == 'V' {
+                    if ch == 'V' {
                         return Err(self.bad_loc(
                             &child.loc,
                             "E-CLI-SHORT-RESERVED",
-                            "`-h` and `-V` are clap's help and version flags",
+                            "`-V` is clap's version flag",
                         ));
                     }
                     if fields.iter().any(|f| f.short == Some(ch)) {
@@ -559,25 +563,10 @@ impl<'a> Reader<'a> {
             })?;
 
             let mut field = FieldSpec {
-                kind,
-                name: fname,
-                ty: base_ty.clone(),
-                dsl_type,
-                line: fline,
-                help,
-                short,
-                env,
-                optional: false,
-                default: None,
-                min: None,
-                max: None,
-                min_length: None,
-                max_length: None,
-                pattern: None,
-                pattern_regex_id: None,
-                enum_values: None,
-                min_items: None,
-                max_items: None,
+                kind, name: fname, ty: base_ty.clone(), dsl_type, line: fline, help, short, env,
+                optional: false, default: if is_count { Some(DefaultValue::Int(0)) } else { None },
+                min: None, max: None, min_length: None, max_length: None,
+                pattern: None, pattern_regex_id: None, enum_values: None, min_items: None, max_items: None, is_count,
             };
 
             if kind != FieldKind::Flag {
@@ -590,30 +579,17 @@ impl<'a> Reader<'a> {
             fields.push(field);
         }
 
-        let positionals: Vec<&FieldSpec> = fields
-            .iter()
-            .filter(|f| f.kind == FieldKind::Arg)
-            .collect();
+        let positionals: Vec<&FieldSpec> = fields.iter().filter(|f| f.kind == FieldKind::Arg).collect();
         if positionals.len() >= 2 {
-            for f in &positionals[..positionals.len() - 1] {
-                let what = if LIST_TYPES.contains(&f.dsl_type.as_str()) {
-                    Some("a list")
-                } else if f.optional {
-                    Some("optional")
-                } else if f.default.is_some() {
-                    Some("defaulted")
-                } else {
-                    None
-                };
+            for (idx, f) in positionals[..positionals.len() - 1].iter().enumerate() {
+                let has_later_req = positionals[idx + 1..].iter().any(|g| !g.optional && g.default.is_none() && !LIST_TYPES.contains(&g.dsl_type.as_str()));
+                let what = if LIST_TYPES.contains(&f.dsl_type.as_str()) { Some("a list") }
+                    else if f.optional && has_later_req { Some("optional") }
+                    else if f.default.is_some() && has_later_req { Some("defaulted") }
+                    else { None };
                 if let Some(reason) = what {
-                    return Err(self.bad_at_span(
-                        self.index.whole_line_span(self.source, f.line),
-                        "E-CLI-POSITIONAL-ORDER",
-                        format!(
-                            "positional `{}` is {reason}, so it must be the last positional argument; make it an `option`",
-                            f.name
-                        ),
-                    ));
+                    return Err(self.bad_at_span(self.index.whole_line_span(self.source, f.line), "E-CLI-POSITIONAL-ORDER",
+                        format!("positional `{}` is {reason}, so it must be the last positional argument; make it an `option`", f.name)));
                 }
             }
         }
@@ -1455,52 +1431,43 @@ impl<'a> Reader<'a> {
             ));
         }
         let run_block = runs.pop().unwrap();
-        let parsed_params = self.parse_block_params(&run_block)?;
-        if !parsed_params.kw.is_empty() {
-            return Err(self.bad_loc(
-                &parsed_params.kw[0].loc,
-                "E-READER",
-                "`run` block takes only plain positional parameters",
-            ));
-        }
+        let (param_names, param_types) = self.bind_run_params(&run_block, resolved_struct, &format!("command `{name}`"))?;
+        Ok(PendingCommand { unit_idx: 0, name, cli_name, aliases, line, args_struct, about, param_names, param_types, block: run_block, declared_effects })
+    }
 
-        let mut param_names = Vec::new();
-        let mut param_types = Vec::new();
+    fn read_root_run_header(&self, mut call: DslCall<'a>, args_structs: &[ArgsStruct]) -> Result<PendingCommand<'a>, CompileError> {
+        self.check_pos_count(&call, 0, "run([args:], [about:], [effects:])")?;
+        self.check_allowed_kw(&call, &["args", "about", "effects"])?;
+        let declared_effects = crate::lang2::parse_optional_effects(self.path, self.source, &call)?;
+        let line = self.loc_line(&call.loc);
+        let args_struct = match call.kw_get("args") { Some(n) => Some(self.expect_camel(n)?), None => None };
+        let resolved_struct = match &args_struct { Some(sname) => Some(self.find_args(&call.loc, sname, args_structs)?), None => None };
+        let about = match call.kw_get("about") { Some(n) => Some(self.expect_str(n)?), None => None };
+        let run_block = self.take_body_block(&mut call)?;
+        let (param_names, param_types) = self.bind_run_params(&run_block, resolved_struct, "top-level `run`")?;
+        Ok(PendingCommand { unit_idx: 0, name: "root".to_string(), cli_name: None, aliases: Vec::new(), line, args_struct, about, param_names, param_types, block: run_block, declared_effects })
+    }
+
+    fn bind_run_params(&self, run_block: &ruby_prism::BlockNode<'a>, resolved_struct: Option<&ArgsStruct>, owner: &str) -> Result<(Vec<String>, Vec<(String, Type)>), CompileError> {
+        let parsed_params = self.parse_block_params(run_block)?;
+        if !parsed_params.kw.is_empty() { return Err(self.bad_loc(&parsed_params.kw[0].loc, "E-READER", "`run` block takes only plain positional parameters")); }
+        let (mut param_names, mut param_types) = (Vec::new(), Vec::new());
         match resolved_struct {
             Some(s) => {
-                let field_names: Vec<&str> = s.fields.iter().map(|f| f.name.as_str()).collect();
+                let fnames: Vec<&str> = s.fields.iter().map(|f| f.name.as_str()).collect();
                 for (pname, ploc) in parsed_params.pos {
                     let Some(field) = s.fields.iter().find(|f| f.name == pname) else {
-                        return Err(self.bad_suggest(
-                            &ploc,
-                            "E-READER",
-                            format!(
-                                "`{pname}` is not a field of {} (fields: {})",
-                                s.name,
-                                field_names.join(", ")
-                            ),
-                            &pname,
-                            field_names.iter().copied(),
-                        ));
+                        return Err(self.bad_suggest(&ploc, "E-READER", format!("`{pname}` is not a field of {} (fields: {})", s.name, fnames.join(", ")), &pname, fnames.iter().copied()));
                     };
                     param_names.push(pname.clone());
                     param_types.push((pname, field.ty.clone()));
                 }
             }
-            None => {
-                if let Some((pname, ploc)) = parsed_params.pos.first() {
-                    return Err(self.bad_loc(
-                        ploc,
-                        "E-READER",
-                        format!(
-                            "command `{name}` declares no `args:` struct, so `run` cannot take parameter `{pname}`"
-                        ),
-                    ));
-                }
-            }
+            None => if let Some((pname, ploc)) = parsed_params.pos.first() {
+                return Err(self.bad_loc(ploc, "E-READER", format!("{owner} declares no `args:` struct, so `run` cannot take parameter `{pname}`")));
+            },
         }
-
-        Ok(PendingCommand { unit_idx: 0, name, cli_name, aliases, line, args_struct, about, param_names, param_types, block: run_block, declared_effects })
+        Ok((param_names, param_types))
     }
 
     fn read_law_header(
@@ -1832,6 +1799,19 @@ impl<'a> Reader<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn lower_pending_command(&self, c: PendingCommand<'a>, helpers: &BTreeMap<String, HelperSig>, externs: &BTreeMap<String, ExternSig>, structs: &BTreeMap<String, Vec<(String, Type)>>, lang2: &Lang2Decls, embedded: &BTreeMap<String, String>, sql: Option<&SqlSurface>, ctx: &MethodCompileCtx, regexes: &mut Vec<RegexSpec>) -> Result<CommandSpec, CompileError> {
+        let (mut body, uses_http_client, returns_unit) = match self.lower_body_block(&c.block, c.param_types.clone(), Type::string(), helpers, externs, structs, lang2, embedded, sql, BodyKind::Command, ctx) {
+            Ok((b, h)) => (b, h, false),
+            Err(orig) => match self.lower_body_block(&c.block, c.param_types, Type::Unit, helpers, externs, structs, lang2, embedded, sql, BodyKind::Command, ctx) {
+                Ok((b, h)) if b.ty == Type::Unit => (b, h, true),
+                _ => return Err(orig),
+            },
+        };
+        remap_body_regexes(&mut body, regexes);
+        Ok(CommandSpec { name: c.name, cli_name: c.cli_name, aliases: c.aliases, line: c.line, args_struct: c.args_struct, about: c.about, param_names: c.param_names, body, declared_effects: c.declared_effects, uses_http_client, returns_unit })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn lower_body_block(
         &self,
         block: &ruby_prism::BlockNode<'a>,
@@ -2012,12 +1992,13 @@ impl<'a> Reader<'a> {
         }
         for h in helpers.iter().filter(|h| h.used_in_runtime) {
             stdlib_runtime.extend(h.body.stdlib_runtime.iter().cloned());
-            if helper_uses_r2r_json(h) { stdlib_runtime.insert("json_read".to_string()); }
+            collect_helper_opaque_tags(h, &mut stdlib_runtime);
             uses_sqlite_runtime |= h.body.uses_sqlite_runtime; uses_http_client |= h.uses_http_client;
         }
         for m in &method_bodies {
             stdlib_runtime.extend(m.stdlib_runtime.iter().cloned());
-            if type_uses_r2r_json(&m.returns) || m.params.iter().any(|(_, t)| type_uses_r2r_json(t)) { stdlib_runtime.insert("json_read".to_string()); }
+            collect_opaque_runtime_tags(&m.returns, &mut stdlib_runtime);
+            for (_, t) in &m.params { collect_opaque_runtime_tags(t, &mut stdlib_runtime); }
             uses_sqlite_runtime |= m.uses_sqlite_runtime;
         }
         for l in laws {
@@ -2030,7 +2011,9 @@ impl<'a> Reader<'a> {
             for tag in &h.body.stdlib_runtime {
                 if !stdlib_runtime.contains(tag) { law_stdlib_runtime.insert(tag.clone()); }
             }
-            if helper_uses_r2r_json(h) && !stdlib_runtime.contains("json_read") { law_stdlib_runtime.insert("json_read".to_string()); }
+            let mut sig_tags = BTreeSet::new();
+            collect_helper_opaque_tags(h, &mut sig_tags);
+            for tag in sig_tags { if !stdlib_runtime.contains(&tag) { law_stdlib_runtime.insert(tag); } }
             uses_sqlite_runtime |= h.body.uses_sqlite_runtime; uses_http_client |= h.uses_http_client;
         }
 
@@ -2698,15 +2681,23 @@ fn reword_body_error(mut err: CompileError, kind: BodyKind) -> CompileError {
     err
 }
 
-fn type_uses_r2r_json(ty: &Type) -> bool {
+fn collect_opaque_runtime_tags(ty: &Type, out: &mut BTreeSet<String>) {
     match ty {
-        Type::Opaque(n) => n == "R2rJson",
-        Type::Opt(inner) | Type::List(inner) | Type::Map(inner) => type_uses_r2r_json(inner),
-        Type::Result(ok, err) => type_uses_r2r_json(ok) || type_uses_r2r_json(err),
-        _ => false,
+        Type::Opaque(n) => match n.as_str() {
+            "R2rJson" => { out.insert("json_read".to_string()); }
+            "R2rStringMatcher" => { out.insert("aho_corasick".to_string()); }
+            "R2rRegex" => { out.insert("runtime_regex".to_string()); }
+            "R2rFsStat" | "R2rFsEntry" => { out.insert("fs_dir".to_string()); }
+            _ => {}
+        },
+        Type::Opt(inner) | Type::List(inner) | Type::Map(inner) | Type::Set(inner) => collect_opaque_runtime_tags(inner, out),
+        Type::Result(ok, err) => { collect_opaque_runtime_tags(ok, out); collect_opaque_runtime_tags(err, out); }
+        _ => {}
     }
 }
 
-fn helper_uses_r2r_json(h: &HelperSpec) -> bool {
-    type_uses_r2r_json(&h.returns) || h.params.iter().any(|(_, t)| type_uses_r2r_json(t)) || h.kw.iter().any(|k| type_uses_r2r_json(&k.ty))
+fn collect_helper_opaque_tags(h: &HelperSpec, out: &mut BTreeSet<String>) {
+    collect_opaque_runtime_tags(&h.returns, out);
+    for (_, t) in &h.params { collect_opaque_runtime_tags(t, out); }
+    for k in &h.kw { collect_opaque_runtime_tags(&k.ty, out); }
 }

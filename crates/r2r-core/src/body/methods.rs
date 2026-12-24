@@ -10,7 +10,7 @@ const STRING_METHODS: &[&str] = &[
     "to_s", "length", "size", "empty?", "upcase", "downcase", "strip", "lstrip", "rstrip",
     "chomp", "start_with?", "end_with?", "include?", "split", "chars", "lines", "replace",
     "gsub", "sub", "match?", "to_i", "to_f", "[]", "index", "delete_prefix", "delete_suffix",
-    "bytesize", "tr",
+    "bytesize", "tr", "getbyte", "to_bytes", "find_byte", "find_byte2", "find_byte3", "count_byte", "memmem", "nth_field", "split_upto",
 ];
 
 const NUM_METHODS: &[&str] = &[
@@ -80,12 +80,18 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             Type::Scalar(ScalarType::Bool) => self.lower_bool_method(call, name, recv, pos_args),
             Type::List(elem) => self.lower_list_method(call, name, recv, *elem, pos_args, env),
             Type::Map(val) => self.lower_map_method(call, name, recv, *val, pos_args, env),
+            Type::Set(elem) => self.lower_set_method(call, name, recv, *elem, pos_args, env),
             Type::Opt(inner) => self.lower_opt_method(call, name, recv, *inner, pos_args, env),
             Type::Result(ok, err) => self.lower_result_method(call, name, recv, *ok, *err, pos_args, env),
             Type::Newtype { name: nt, inner } => self.lower_newtype_method(call, name, recv, nt, inner, pos_args),
             Type::Secret(_) => self.lower_secret_method(call, name, recv, pos_args),
             Type::Opaque(ref n) if n == "R2rProcOutput" => self.lower_proc_output_method(call, name, recv, pos_args),
             Type::Opaque(ref n) if n == "R2rJson" => self.lower_json_value_method(call, name, recv, pos_args, env),
+            Type::Opaque(ref n) if n == "R2rRegex" => self.lower_regexp_method(call, name, recv, pos_args, env),
+            Type::Opaque(ref n) if n == "Vec<u8>" => self.lower_bytes_method(call, name, recv, pos_args, env),
+            Type::Opaque(ref n) if n == "R2rStringMatcher" => self.lower_string_matcher_method(call, name, recv, pos_args, env),
+            Type::Opaque(ref n) if n == "R2rFsStat" => self.lower_fs_stat_method(call, name, recv, pos_args),
+            Type::Opaque(ref n) if n == "R2rFsEntry" => self.lower_fs_entry_method(call, name, recv, pos_args),
             Type::Opaque(ref n) if n == "R2rJsonSlots" => self.lower_json_slots_method(call, name, recv, pos_args, env),
             Type::Opaque(ref n) if n == crate::duration::DURATION_TYPE => {
                 self.lower_duration_method(call, name, recv, pos_args)
@@ -142,6 +148,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         let r = recv.wrap();
 
         match name {
+            "getbyte" | "to_bytes" | "find_byte" | "find_byte2" | "find_byte3" | "count_byte" | "memmem" | "nth_field" | "split_upto" => self.lower_string_scan_method(call, name, &recv, args, env),
             "to_s" => {
                 self.require_arity(&loc, name, args, 0)?;
                 Ok(LoweredExpr::new(format!("{r}.to_string()"), Type::string(), true))
@@ -291,15 +298,20 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             }
             "match?" => {
                 self.require_arity(&loc, name, args, 1)?;
-                let Some(re) = args[0].as_regular_expression_node() else {
-                    return Err(self.bad(&args[0].location(), "`match?` expects a regex literal"));
-                };
-                let re_id = self.register_regex(&re)?;
-                Ok(LoweredExpr::new(
-                    format!("{re_id}.is_match(&*{r})"),
-                    Type::bool(),
-                    true,
-                ))
+                if let Some(re) = args[0].as_regular_expression_node() {
+                    let re_id = self.register_regex(&re)?;
+                    return Ok(LoweredExpr::new(format!("{re_id}.is_match(&*{r})"), Type::bool(), true));
+                }
+                let arg = self.lower_expr(&args[0], env, None)?;
+                if matches!(&arg.ty, Type::Opaque(n) if n == "R2rRegex") {
+                    self.require_runtime("runtime_regex");
+                    return Ok(LoweredExpr::new(
+                        format!("{}.is_match({})", arg.wrap(), recv.as_str_ref()),
+                        Type::bool(),
+                        true,
+                    ));
+                }
+                Err(self.bad(&args[0].location(), "`match?` expects a regex literal or `Regexp` value"))
             }
             "to_i" => {
                 self.require_arity(&loc, name, args, 0)?;

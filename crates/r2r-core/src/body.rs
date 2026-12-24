@@ -1,3 +1,4 @@
+mod borrow_params;
 mod calls;
 mod collections;
 mod control;
@@ -11,16 +12,23 @@ mod methods;
 mod narrow;
 #[cfg(test)]
 mod niceties_tests;
+mod regexp_ops;
 mod result_enum;
 mod ruby_ergonomics;
 mod ruby_niceties;
 mod secret;
+mod set_ops;
 mod stdlib;
+mod stdlib_bytes;
+mod stdlib_bytes_runtime;
 mod stdlib_cli_runtime;
+mod stdlib_dir;
+mod stdlib_dir_runtime;
 mod stdlib_proc_json;
 mod stdlib_json_fast;
 mod stdlib_json_runtime;
 mod stdlib_json_scan;
+mod stdlib_json_stream;
 mod stdlib_par;
 mod stdlib_runtime;
 mod stdlib_sqlite;
@@ -187,6 +195,7 @@ pub struct LoweredBody {
     pub used_struct_methods: BTreeSet<(String, String)>,
     pub self_mutated: bool,
     pub mutated_params: BTreeSet<String>,
+    pub borrow_only_params: BTreeSet<String>,
     pub inferred_calls: Vec<InferredCallSite>,
 }
 
@@ -387,6 +396,10 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         let mut inferred_effects = self.inferred_effects;
         if self.fallible { inferred_effects = inferred_effects.union(r2r_zero::EffectMask::FALLIBLE); }
         if self.uses_async { inferred_effects = inferred_effects.union(r2r_zero::EffectMask::ASYNC); }
+        let borrow_only_params = borrow_params::find_borrow_only_params(
+            stmts, &self.config.params, &self.mut_locals, &self.method_state.mutated_params,
+            &self.config.helpers, &self.config.externs, &self.config.structs, &self.config.method_ctx,
+        );
         let raw_code = format_block_parts(&lets, &tail.code);
         let code = if self.fallible || self.config.wrap_return_ok { raw_code.replace("__R2R_RET_OPEN__", "Ok(").replace("__R2R_RET_CLOSE__", ")") } else { raw_code.replace("__R2R_RET_OPEN__", "").replace("__R2R_RET_CLOSE__", "") };
         Ok(LoweredBody {
@@ -401,6 +414,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             used_struct_methods: self.method_state.used_struct_methods.clone(),
             self_mutated: self.method_state.self_mutated,
             mutated_params: self.method_state.mutated_params.clone(),
+            borrow_only_params,
             inferred_calls: self.method_state.inferred_calls.clone(),
         })
     }

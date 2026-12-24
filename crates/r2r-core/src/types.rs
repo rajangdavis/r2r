@@ -90,6 +90,7 @@ pub enum Type {
     List(Box<Type>),
     Opt(Box<Type>),
     Map(Box<Type>),
+    Set(Box<Type>),
     Struct(String),
     Enum {
         scalar: ScalarType,
@@ -143,6 +144,7 @@ impl Type {
     }
 
     pub fn map(val: Type) -> Self { Type::Map(Box::new(val)) }
+    pub fn set(elem: Type) -> Self { Type::Set(Box::new(elem)) }
     pub fn result(ok: Type, err: Type) -> Self { Type::Result(Box::new(ok), Box::new(err)) }
     pub fn tagged_enum(name: impl Into<String>) -> Self { Type::TaggedEnum(name.into()) }
     pub fn newtype(name: impl Into<String>, inner: ScalarType) -> Self {
@@ -235,12 +237,13 @@ impl Type {
             return Some(Type::map(Type::from_dsl(inner)?));
         }
         if let Some(inner) = s.strip_prefix("map(").and_then(|r| r.strip_suffix(')')) {
-            let val = if is_camel(inner) {
-                Type::Struct(inner.to_string())
-            } else {
-                Type::from_dsl(inner)?
-            };
+            let val = if is_camel(inner) { Type::Struct(inner.to_string()) } else { Type::from_dsl(inner)? };
             return Some(Type::map(val));
+        }
+        if let Some(inner) = s.strip_prefix("set<").and_then(|r| r.strip_suffix('>')) { return Some(Type::set(Type::from_dsl(inner)?)); }
+        if let Some(inner) = s.strip_prefix("set(").and_then(|r| r.strip_suffix(')')) {
+            let elem = if is_camel(inner) { Type::Struct(inner.to_string()) } else { Type::from_dsl(inner)? };
+            return Some(Type::set(elem));
         }
         if let Some(inner) = s.strip_prefix("result<").and_then(|r| r.strip_suffix('>')) {
             let (ok_s, err_s) = split_top_level_comma(inner)?;
@@ -271,6 +274,7 @@ impl Type {
             Type::List(inner) => format!("Vec<{}>", inner.rust_type()),
             Type::Opt(inner) => format!("Option<{}>", inner.rust_type()),
             Type::Map(val) => format!("std::collections::BTreeMap<String, {}>", val.rust_type()),
+            Type::Set(elem) => format!("std::collections::BTreeSet<{}>", elem.rust_type()),
             Type::Result(ok, err) => format!("Result<{}, {}>", ok.rust_type(), err.rust_type()),
             Type::Struct(name) | Type::Opaque(name) | Type::TaggedEnum(name) | Type::Newtype { name, .. } => name.clone(),
             Type::Secret(k) => k.rust_type().to_string(),
@@ -289,14 +293,18 @@ impl Type {
                 Type::Scalar(ScalarType::String) => "Option<&str>".to_string(),
                 Type::List(el) => format!("Option<&[{}]>", el.rust_type()),
                 Type::Map(v) => format!("Option<&std::collections::BTreeMap<String, {}>>", v.rust_type()),
+                Type::Set(e) => format!("Option<&std::collections::BTreeSet<{}>>", e.rust_type()),
                 Type::Result(ok, err) => format!("Option<&Result<{}, {}>>", ok.rust_type(), err.rust_type()),
+                Type::Opaque(n) if n == "Vec<u8>" => "Option<&[u8]>".to_string(),
                 Type::Struct(name) | Type::Opaque(name) | Type::TaggedEnum(name) => format!("Option<&{name}>"),
                 Type::Newtype { name, inner: ScalarType::String } => format!("Option<&{name}>"),
                 Type::Secret(k) => format!("Option<&{}>", k.rust_type()),
                 other => format!("Option<{}>", other.rust_type()),
             },
             Type::Map(val) => format!("&std::collections::BTreeMap<String, {}>", val.rust_type()),
+            Type::Set(elem) => format!("&std::collections::BTreeSet<{}>", elem.rust_type()),
             Type::Result(ok, err) => format!("&Result<{}, {}>", ok.rust_type(), err.rust_type()),
+            Type::Opaque(n) if n == "Vec<u8>" => "&[u8]".to_string(),
             Type::Struct(name) | Type::Opaque(name) | Type::TaggedEnum(name) => format!("&{name}"),
             Type::Newtype { name, inner } => if *inner == ScalarType::String { format!("&{name}") } else { name.clone() },
             Type::Secret(k) => format!("&{}", k.rust_type()),
@@ -320,15 +328,18 @@ impl HelperType {
     }
 
     fn parse_non_opt(s: &str) -> Option<Type> {
-        if let Some(scalar) = ScalarType::from_dsl(s) {
-            return Some(Type::Scalar(scalar));
-        }
+        if let Some(scalar) = ScalarType::from_dsl(s) { return Some(Type::Scalar(scalar)); }
         match s {
             "string_list" => Some(Type::list(Type::string())),
             "i64_list" => Some(Type::list(Type::i64())),
             "f64_list" => Some(Type::list(Type::f64())),
             "json" => Some(Type::Opaque("R2rJson".to_string())),
             "json_list" => Some(Type::list(Type::Opaque("R2rJson".to_string()))),
+            "regexp" | "Regexp" => Some(Type::Opaque("R2rRegex".to_string())),
+            "Bytes" | "bytes" => Some(Type::Opaque("Vec<u8>".to_string())),
+            "StringMatcher" | "string_matcher" => Some(Type::Opaque("R2rStringMatcher".to_string())),
+            "fs_stat" | "FsStat" => Some(Type::Opaque("R2rFsStat".to_string())),
+            "fs_entry" | "FsEntry" => Some(Type::Opaque("R2rFsEntry".to_string())),
             "secret_string" | "SecretString" => Some(Type::secret_string()),
             "secret_bytes" | "SecretBytes" => Some(Type::secret_bytes()),
             _ => None,

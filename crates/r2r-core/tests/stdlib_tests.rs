@@ -615,7 +615,7 @@ fn d1_json_read_base64_sleep_and_list_lowerings_and_errors() {
     assert!(compile_err("JSON.parse(raw).bogus", raw_p()).contains("unknown method `bogus` on `R2rJson`"));
     assert!(compile_err("Base64.encode()", vec![]).contains("expects 1 argument(s)"));
     assert!(compile_err("Base64.encode(42)", vec![]).contains("expects a string argument"));
-    assert!(compile_err("Base64.decode(\"Zg==\")", vec![]).contains("unknown method `decode` on `Base64`"));
+    assert!(compile_err("Base64.bogus(\"Zg==\")", vec![]).contains("unknown method `bogus` on `Base64`"));
     assert!(compile_err("Time.sleep_ms()", vec![]).contains("expects 1 argument(s)"));
     assert!(compile_err("Time.sleep_ms(\"10\")", vec![]).contains("expects an integer argument"));
 }

@@ -3,7 +3,7 @@
 use crate::emit::{active_storage, image_variant, opengraph, pg_wiring, send_file, web_runtime};
 use crate::ir::AxumIr;
 use crate::ir_t6::CacheBackend;
-use r2r_hyper::cargo_tls_deps;
+use r2r_hyper::{cargo_tls_deps, cargo_tls_server_deps};
 use r2r_jobs::cargo_jobs_deps;
 use r2r_sql::cargo_sql_deps;
 use r2r_tower::{
@@ -56,7 +56,7 @@ pub(crate) fn collect_cargo_deps_with_superset(ir: &AxumIr, superset: bool) -> B
         vec!["macros", "net", "rt-multi-thread", "signal", "sync", "time", "fs", "io-util"]
     } else {
         let mut feats = vec!["macros", "net", "rt-multi-thread", "signal"];
-        if ir.has_jobs() || ir.has_cache() || ir.has_storage() || ir.has_telemetry() || ir.has_channels() || ir.has_cable() {
+        if ir.has_jobs() || ir.has_cache() || ir.has_storage() || ir.has_telemetry() || ir.has_channels() || ir.has_cable() || ir.has_tls() {
             feats.push("sync");
             feats.push("time");
         } else if uses_opengraph {
@@ -85,6 +85,11 @@ pub(crate) fn collect_cargo_deps_with_superset(ir: &AxumIr, superset: bool) -> B
     }
     for (crate_name, spec) in cargo_tls_deps(ir.hyper.tls_profile()) {
         deps.insert(crate_name.to_string(), spec.to_string());
+    }
+    if ir.has_tls() {
+        for (crate_name, spec) in cargo_tls_server_deps() {
+            deps.insert(crate_name.to_string(), spec.to_string());
+        }
     }
     let needs_r2b_crypto = r2r_sql::model_r2b::sql_has_encrypts(&ir.sql) || r2r_sql::model_r2b::sql_has_token_generators(&ir.sql);
     if ir.needs_web_crypto()
@@ -212,7 +217,7 @@ pub(crate) fn collect_cargo_deps_with_superset(ir: &AxumIr, superset: bool) -> B
         deps.insert("bcrypt".to_string(), "\"0.17\"".to_string());
     }
     if ir.needs_http_client() || ir.proxy_fallback.is_some() {
-        deps.insert("rustls-pki-types".to_string(), "\"1\"".to_string());
+        deps.entry("rustls-pki-types".to_string()).or_insert_with(|| "\"1\"".to_string());
         deps.insert("webpki-roots".to_string(), "\"1.0\"".to_string());
         if ir.hyper.fips_strict {
             for (crate_name, spec) in r2r_core::emit_util::cargo_d10_tls_deps(
@@ -311,7 +316,7 @@ pub(crate) fn emit_cargo_toml(ir: &AxumIr, pkg: &str, deps: &BTreeMap<String, St
     let _ = writeln!(out, "[workspace]");
     let _ = writeln!(out);
     let _ = writeln!(out, "[profile.release]");
-    let _ = writeln!(out, "lto = \"thin\"");
+    let _ = writeln!(out, "lto = \"fat\"");
     let _ = writeln!(out, "codegen-units = 1");
     let _ = writeln!(out);
     let _ = writeln!(out, "[profile.dev]");
@@ -373,7 +378,7 @@ mod tests {
         let ir = minimal_ir();
         let deps = collect_cargo_deps_with_superset(&ir, false);
         let toml = emit_cargo_toml(&ir, "plain", &deps);
-        assert!(toml.contains("[profile.release]\nlto = \"thin\"\ncodegen-units = 1"));
+        assert!(toml.contains("[profile.release]\nlto = \"fat\"\ncodegen-units = 1"));
         assert!(toml.contains("[profile.dev]\ndebug = \"line-tables-only\""));
         assert!(toml.contains("[profile.dev.package.\"*\"]\ndebug = false"));
         assert!(toml.contains("[profile.fast-release]\ninherits = \"release\"\nopt-level = 2\nlto = false\ncodegen-units = 256"));

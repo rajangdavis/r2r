@@ -10,29 +10,13 @@ use r2r_hyper::{parse_tls_profile, TlsConfig, TlsProfile};
 use r2r_jobs::{JobsBackend, MailTransport};
 use std::collections::BTreeSet;
 
-pub fn bad_loc(
-    path: &str,
-    source: &str,
-    loc: &ruby_prism::Location<'_>,
-    code: &str,
-    msg: impl Into<String>,
-) -> CompileError {
+pub fn bad_loc(path: &str, source: &str, loc: &ruby_prism::Location<'_>, code: &str, msg: impl Into<String>) -> CompileError {
     let (s, e) = prism_util::loc_byte_range(source, loc);
     Diagnostic::bad(path, source, s, e, code, msg, None, std::iter::empty::<&str>())
 }
 
-pub fn bad_suggest<'a, I>(
-    path: &str,
-    source: &str,
-    loc: &ruby_prism::Location<'_>,
-    code: &str,
-    msg: impl Into<String>,
-    word: &str,
-    candidates: I,
-) -> CompileError
-where
-    I: IntoIterator<Item = &'a str>,
-{
+pub fn bad_suggest<'a, I>(path: &str, source: &str, loc: &ruby_prism::Location<'_>, code: &str, msg: impl Into<String>, word: &str, candidates: I) -> CompileError
+where I: IntoIterator<Item = &'a str> {
     let (s, e) = prism_util::loc_byte_range(source, loc);
     Diagnostic::bad(path, source, s, e, code, msg, Some(word), candidates)
 }
@@ -82,17 +66,20 @@ pub fn parse_set_call(
             })?;
             ir.hyper.bind = s;
         }
-        "port" => {
-            let n = prism_util::as_i64(val).ok_or_else(|| {
-                bad_loc(path, source, &val.location(), "E-PORT", "`set :port` expects an integer in 1..=65535")
+        "port" => ir.hyper.port = parse_port_val(path, source, val, "port")?,
+        "http_port" => ir.hyper.http_port = Some(parse_port_val(path, source, val, "http_port")?),
+        "https_port" => ir.hyper.https_port = Some(parse_port_val(path, source, val, "https_port")?),
+        "tls_domain" => {
+            let raw = prism_util::as_string(val).map(|s| s.trim().to_string()).filter(|s| r2r_hyper::is_valid_tls_domain(s)).ok_or_else(|| {
+                bad_loc(path, source, &val.location(), "E-SET", "`set :tls_domain` expects a valid hostname without scheme, port, or path")
             })?;
-            if !(1..=65_535).contains(&n) {
-                return Err(bad_loc(
-                    path, source, &val.location(), "E-PORT",
-                    format!("invalid TCP port `{n}`: expected 1..=65535"),
-                ));
-            }
-            ir.hyper.port = n as u16;
+            ir.hyper.tls_domain = Some(raw);
+        }
+        "http_idle_timeout_secs" => {
+            let n = prism_util::as_i64(val).filter(|&n| n >= 0).ok_or_else(|| {
+                bad_loc(path, source, &val.location(), "E-SET", "`set :http_idle_timeout_secs` expects a non-negative integer")
+            })?;
+            ir.hyper.http_idle_timeout_secs = Some(n as u64);
         }
         "http1" => {
             ir.hyper.http1 = prism_util::as_bool(val).ok_or_else(|| {
@@ -129,46 +116,21 @@ pub fn parse_set_call(
             ir.hyper.custom_listener = Some(s);
         }
         "rust" => {
-            let mode = prism_util::as_symbol_or_string(val).ok_or_else(|| {
-                bad_loc(path, source, &val.location(), "E-SET", "`set :rust` expects `:none` or `:allowed`")
-            })?;
-            match mode.as_str() {
-                "none" => {
-                    ir.pure_dsl = true;
-                    ir.sql.pure_dsl = true;
-                    ir.html.options.pure_dsl = true;
-                    ir.jobs.pure_dsl = true;
-                }
-                "allowed" => {
-                    ir.pure_dsl = false;
-                    ir.sql.pure_dsl = false;
-                    ir.html.options.pure_dsl = false;
-                    ir.jobs.pure_dsl = false;
-                }
-                _ => {
-                    return Err(bad_suggest(
-                        path, source, &val.location(), "E-SET",
-                        format!("invalid `:rust` setting `{mode}` (expected `:none` or `:allowed`)"),
-                        &mode, ["none", "allowed"],
-                    ));
-                }
-            }
+            let mode = prism_util::as_symbol_or_string(val).ok_or_else(|| bad_loc(path, source, &val.location(), "E-SET", "`set :rust` expects `:none` or `:allowed`"))?;
+            let pure = match mode.as_str() {
+                "none" => true,
+                "allowed" => false,
+                _ => return Err(bad_suggest(path, source, &val.location(), "E-SET", format!("invalid `:rust` setting `{mode}` (expected `:none` or `:allowed`)"), &mode, ["none", "allowed"])),
+            };
+            ir.pure_dsl = pure; ir.sql.pure_dsl = pure; ir.html.options.pure_dsl = pure; ir.jobs.pure_dsl = pure;
         }
         "fips" | "fips_strict" => {
             let on = parse_strict_flag(path, source, val, "fips")?;
-            ir.fips_strict = on;
-            ir.hyper.fips_strict = on;
-            ir.sql.fips_strict = on;
-            ir.html.options.fips_strict = on;
-            ir.jobs.fips_strict = on;
+            ir.fips_strict = on; ir.hyper.fips_strict = on; ir.sql.fips_strict = on; ir.html.options.fips_strict = on; ir.jobs.fips_strict = on;
         }
         "pqc" | "pqc_strict" => {
             let on = parse_strict_flag(path, source, val, "pqc")?;
-            ir.pqc_strict = on;
-            ir.hyper.pqc_strict = on;
-            ir.sql.pqc_strict = on;
-            ir.html.options.pqc_strict = on;
-            ir.jobs.pqc_strict = on;
+            ir.pqc_strict = on; ir.hyper.pqc_strict = on; ir.sql.pqc_strict = on; ir.html.options.pqc_strict = on; ir.jobs.pqc_strict = on;
         }
         "force_ssl" => {
             ir.force_ssl = prism_util::as_bool(val).ok_or_else(|| {
@@ -220,9 +182,19 @@ pub fn parse_set_call(
         "trust_forwarded_for" => ir.cp5c.trust_forwarded_for = prism_util::as_bool(val).ok_or_else(|| bad_loc(path, source, &val.location(), "E-SET", "`set :trust_forwarded_for` expects a boolean"))?,
         "merge_query_params" => ir.cp5c.merge_query_params = prism_util::as_bool(val).ok_or_else(|| bad_loc(path, source, &val.location(), "E-SET", "`set :merge_query_params` expects a boolean"))?,
         "api_only" => ir.cp5c.routing.api_only = prism_util::as_bool(val).ok_or_else(|| bad_loc(path, source, &val.location(), "E-SET", "`set :api_only` expects a boolean"))?,
-        other => return Err(bad_suggest(path, source, &call.pos[0].location(), "E-SET", format!("unknown `set` key `:{other}`"), other, ["bind", "port", "http1", "http2", "graceful_shutdown_secs", "max_header_bytes", "keep_alive_secs", "listener", "rust", "fips", "pqc", "force_ssl", "views", "layout", "turbo_frame_layout", "locales", "default_locale", "format_extensions", "max_upload_bytes", "jobs_backend", "mail_transport", "trust_forwarded_for", "merge_query_params", "api_only"])),
+        other => return Err(bad_suggest(path, source, &call.pos[0].location(), "E-SET", format!("unknown `set` key `:{other}`"), other, ["bind", "port", "http_port", "https_port", "tls_domain", "http_idle_timeout_secs", "http1", "http2", "graceful_shutdown_secs", "max_header_bytes", "keep_alive_secs", "listener", "rust", "fips", "pqc", "force_ssl", "views", "layout", "turbo_frame_layout", "locales", "default_locale", "format_extensions", "max_upload_bytes", "jobs_backend", "mail_transport", "trust_forwarded_for", "merge_query_params", "api_only"])),
     }
     Ok(())
+}
+
+fn parse_port_val(path: &str, source: &str, val: &ruby_prism::Node<'_>, key: &str) -> Result<u16, CompileError> {
+    let n = prism_util::as_i64(val).ok_or_else(|| {
+        bad_loc(path, source, &val.location(), "E-PORT", format!("`set :{key}` expects an integer in 1..=65535"))
+    })?;
+    if !(1..=65_535).contains(&n) {
+        return Err(bad_loc(path, source, &val.location(), "E-PORT", format!("invalid TCP port `{n}`: expected 1..=65535")));
+    }
+    Ok(n as u16)
 }
 
 pub fn parse_tls_call(

@@ -67,7 +67,7 @@ fn type_contains_f64(ty: &Type) -> bool {
         Type::Scalar(ScalarType::F64)
         | Type::Enum { scalar: ScalarType::F64, .. }
         | Type::Newtype { inner: ScalarType::F64, .. } => true,
-        Type::List(inner) | Type::Opt(inner) | Type::Map(inner) => type_contains_f64(inner),
+        Type::List(inner) | Type::Opt(inner) | Type::Map(inner) | Type::Set(inner) => type_contains_f64(inner),
         Type::Result(ok, err) => type_contains_f64(ok) || type_contains_f64(err),
         _ => false,
     }
@@ -345,17 +345,34 @@ impl StructSpec {
     }
 }
 
-/// Emit a deterministic, `Default`-able Rust `pub struct` for `spec`.
-pub fn emit_struct_rust(spec: &StructSpec) -> String {
-    let mut lines = vec![
-        "#[derive(Clone, Debug, Default, PartialEq)]".to_string(),
-        format!("pub struct {} {{", spec.name),
-    ];
+/// Returns `true` when the Rust representation of `ty` implements `Default`.
+pub fn type_supports_default(ty: &Type) -> bool {
+    if matches!(ty, Type::Opaque(n) if n == "Vec<u8>") { return true; }
+    !matches!(
+        ty,
+        Type::TaggedEnum(_) | Type::Result(_, _) | Type::Opaque(_) | Type::Secret(_)
+    )
+}
+
+/// Emit a deterministic Rust `pub struct` for `spec`, conditionally deriving `Default`.
+pub fn emit_struct_rust_with_default(spec: &StructSpec, derive_default: bool) -> String {
+    let derive = if derive_default {
+        "#[derive(Clone, Debug, Default, PartialEq)]"
+    } else {
+        "#[derive(Clone, Debug, PartialEq)]"
+    };
+    let mut lines = vec![derive.to_string(), format!("pub struct {} {{", spec.name)];
     for (name, ty) in &spec.fields {
         lines.push(format!("    pub {name}: {},", ty.rust_type()));
     }
     lines.push("}".to_string());
     lines.join("\n")
+}
+
+/// Emit a deterministic, `Default`-able Rust `pub struct` for `spec` when all fields support `Default`.
+pub fn emit_struct_rust(spec: &StructSpec) -> String {
+    let derive_default = spec.fields.iter().all(|(_, ty)| type_supports_default(ty));
+    emit_struct_rust_with_default(spec, derive_default)
 }
 
 #[cfg(test)]
@@ -515,5 +532,29 @@ mod tests {
         let m_rs = emit_tagged_enum_rust(&metric);
         assert!(m_rs.starts_with("#[derive(Debug, Clone, PartialEq)]\npub enum Metric {"));
         assert!(m_rs.contains("    Gauge(Option<f64>),"));
+    }
+
+    #[test]
+    fn struct_conditional_default_derive() {
+        assert!(!type_supports_default(&Type::tagged_enum("Op")));
+        assert!(type_supports_default(&Type::opt(Type::tagged_enum("Op"))));
+        assert!(type_supports_default(&Type::list(Type::tagged_enum("Op"))));
+        assert!(!type_supports_default(&Type::result(Type::i64(), Type::string())));
+        assert!(!type_supports_default(&Type::Opaque("Conn".into())));
+        assert!(!type_supports_default(&Type::secret_string()));
+
+        let opt_spec = StructSpec {
+            name: "OptHolder".into(),
+            fields: vec![("op".into(), Type::opt(Type::tagged_enum("Op")))],
+            line: 1,
+        };
+        assert!(emit_struct_rust(&opt_spec).starts_with("#[derive(Clone, Debug, Default, PartialEq)]"));
+
+        let bare_spec = StructSpec {
+            name: "BareHolder".into(),
+            fields: vec![("op".into(), Type::tagged_enum("Op"))],
+            line: 1,
+        };
+        assert!(emit_struct_rust(&bare_spec).starts_with("#[derive(Clone, Debug, PartialEq)]\npub struct BareHolder"));
     }
 }

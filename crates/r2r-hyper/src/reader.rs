@@ -18,6 +18,10 @@ const KNOWN_HTTP_DECLS: &[&str] = &[
 const KNOWN_SET_KEYS: &[&str] = &[
     "bind",
     "port",
+    "http_port",
+    "https_port",
+    "tls_domain",
+    "http_idle_timeout_secs",
     "http1",
     "http2",
     "graceful_shutdown_secs",
@@ -209,19 +213,32 @@ fn parse_set_call(
             config.bind = s;
         }
         "port" => {
-            let n = prism_util::as_i64(val).ok_or_else(|| {
-                bad_loc(path, source, &val.location(), "E-PORT", "`set :port` expects an integer in 1..=65535")
+            config.port = parse_port_val(path, source, val, "port")?;
+        }
+        "http_port" => {
+            config.http_port = Some(parse_port_val(path, source, val, "http_port")?);
+        }
+        "https_port" => {
+            config.https_port = Some(parse_port_val(path, source, val, "https_port")?);
+        }
+        "tls_domain" => {
+            let s = prism_util::as_string(val).ok_or_else(|| {
+                bad_loc(path, source, &val.location(), "E-SET", "`set :tls_domain` expects a string")
             })?;
-            if !(1..=65_535).contains(&n) {
+            let trimmed = s.trim();
+            if !crate::ir::is_valid_tls_domain(trimmed) {
                 return Err(bad_loc(
                     path,
                     source,
                     &val.location(),
-                    "E-PORT",
-                    format!("invalid TCP port `{n}`: expected 1..=65535"),
+                    "E-SET",
+                    "`set :tls_domain` must be a valid hostname (ASCII alphanumeric, `-`, `.`; no scheme, port, path, or whitespace)",
                 ));
             }
-            config.port = n as u16;
+            config.tls_domain = Some(trimmed.to_string());
+        }
+        "http_idle_timeout_secs" => {
+            config.http_idle_timeout_secs = Some(parse_nonneg_u64(path, source, val, "http_idle_timeout_secs")?);
         }
         "http1" => {
             config.http1 = prism_util::as_bool(val).ok_or_else(|| {
@@ -234,25 +251,7 @@ fn parse_set_call(
             })?;
         }
         "graceful_shutdown_secs" => {
-            let n = prism_util::as_i64(val).ok_or_else(|| {
-                bad_loc(
-                    path,
-                    source,
-                    &val.location(),
-                    "E-SET",
-                    "`set :graceful_shutdown_secs` expects a non-negative integer",
-                )
-            })?;
-            if n < 0 {
-                return Err(bad_loc(
-                    path,
-                    source,
-                    &val.location(),
-                    "E-SET",
-                    "`set :graceful_shutdown_secs` must be >= 0",
-                ));
-            }
-            config.graceful_shutdown_secs = n as u64;
+            config.graceful_shutdown_secs = parse_nonneg_u64(path, source, val, "graceful_shutdown_secs")?;
         }
         "max_header_bytes" => {
             let n = prism_util::as_i64(val).ok_or_else(|| {
@@ -276,25 +275,7 @@ fn parse_set_call(
             config.max_header_bytes = n as usize;
         }
         "keep_alive_secs" => {
-            let n = prism_util::as_i64(val).ok_or_else(|| {
-                bad_loc(
-                    path,
-                    source,
-                    &val.location(),
-                    "E-SET",
-                    "`set :keep_alive_secs` expects a non-negative integer",
-                )
-            })?;
-            if n < 0 {
-                return Err(bad_loc(
-                    path,
-                    source,
-                    &val.location(),
-                    "E-SET",
-                    "`set :keep_alive_secs` must be >= 0",
-                ));
-            }
-            config.keep_alive_secs = n as u64;
+            config.keep_alive_secs = parse_nonneg_u64(path, source, val, "keep_alive_secs")?;
         }
         "listener" => {
             let s = prism_util::as_string(val).ok_or_else(|| {
@@ -378,6 +359,60 @@ fn parse_set_call(
         }
     }
     Ok(())
+}
+
+fn parse_port_val(
+    path: &str,
+    source: &str,
+    val: &ruby_prism::Node<'_>,
+    key: &str,
+) -> Result<u16, CompileError> {
+    let n = prism_util::as_i64(val).ok_or_else(|| {
+        bad_loc(
+            path,
+            source,
+            &val.location(),
+            "E-PORT",
+            format!("`set :{key}` expects an integer in 1..=65535"),
+        )
+    })?;
+    if !(1..=65_535).contains(&n) {
+        return Err(bad_loc(
+            path,
+            source,
+            &val.location(),
+            "E-PORT",
+            format!("invalid TCP port `{n}`: expected 1..=65535"),
+        ));
+    }
+    Ok(n as u16)
+}
+
+fn parse_nonneg_u64(
+    path: &str,
+    source: &str,
+    val: &ruby_prism::Node<'_>,
+    key: &str,
+) -> Result<u64, CompileError> {
+    let n = prism_util::as_i64(val).ok_or_else(|| {
+        bad_loc(
+            path,
+            source,
+            &val.location(),
+            "E-SET",
+            format!("`set :{key}` expects a non-negative integer"),
+        )
+    })?;
+    if n < 0 {
+        return Err(bad_loc(
+            path,
+            source,
+            &val.location(),
+            "E-SET",
+            format!("`set :{key}` must be >= 0"),
+        ));
+    }
+    Ok(n as u64)
 }
 
 fn parse_tls_call(

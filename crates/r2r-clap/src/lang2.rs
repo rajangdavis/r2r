@@ -3,12 +3,14 @@ use r2r_core::diagnostic::{CompileError, Diagnostic, LineIndex};
 use r2r_core::prism_util::{as_symbol_or_string, loc_byte_range, node_token_span, DslCall};
 use r2r_core::reflect::{ConstraintSummary, Effect, ReflectField, ReflectType, ReflectionTable};
 use r2r_core::type_def_reader::{
-    parse_effects_value, parse_module_node, parse_newtype_call, parse_resource_budget_call,
-    parse_struct_call_with_methods, parse_tagged_enum_call,
+    normalize_tagged_enum_spec, normalize_type_with, parse_effects_value, parse_module_node,
+    parse_newtype_call, parse_resource_budget_call, parse_struct_call_with_methods,
+    parse_tagged_enum_call,
 };
 use r2r_core::type_defs::{
-    emit_newtype_rust, emit_struct_rust, emit_tagged_enum_rust, EnumPayload, NewtypeSpec,
-    ParsedMethodDef, ParsedModuleDef, StructSpec, TaggedEnumSpec,
+    emit_newtype_rust, emit_struct_rust_with_default, emit_tagged_enum_rust,
+    type_supports_default, EnumPayload, NewtypeSpec, ParsedMethodDef, ParsedModuleDef,
+    StructSpec, TaggedEnumSpec,
 };
 use r2r_core::types::{HelperType, Type};
 use r2r_core::{infer_transitive_effects, normalize_effects, ResourceBudget};
@@ -200,6 +202,43 @@ impl Lang2Decls {
     }
 
     /// Resolves a declared type name, including `?`, `<Name>_list`, and struct forms.
+    /// Normalizes forward-referenced `enum`, `newtype`, and `struct` types across all decls.
+    pub fn normalize_decls(&mut self) {
+        let mut resolved: BTreeMap<String, Type> = BTreeMap::new();
+        for s in &self.structs {
+            resolved.insert(s.name.clone(), Type::Struct(s.name.clone()));
+        }
+        for n in &self.newtypes {
+            resolved.insert(n.name.clone(), n.ty());
+        }
+        for e in &self.tagged_enums {
+            resolved.insert(e.name.clone(), Type::tagged_enum(&e.name));
+        }
+        let resolve = |name: &str| resolved.get(name).cloned();
+        for en in &mut self.tagged_enums {
+            normalize_tagged_enum_spec(en, &resolve);
+        }
+        for st in &mut self.structs {
+            for (_, ty) in &mut st.fields {
+                let prev = std::mem::replace(ty, Type::Unit);
+                *ty = normalize_type_with(prev, &resolve);
+            }
+        }
+        for (_, methods) in &mut self.struct_methods {
+            for m in methods {
+                if let Some(sig) = &mut m.sig {
+                    for (_, ty) in &mut sig.params {
+                        let prev = std::mem::replace(ty, Type::Unit);
+                        *ty = normalize_type_with(prev, &resolve);
+                    }
+                    if let Some(ret) = sig.returns.take() {
+                        sig.returns = Some(normalize_type_with(ret, &resolve));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn resolve_type(&self, raw: &str) -> Option<Type> {
         if let Some(base) = raw.strip_suffix('?') {
             return self.resolve_type(base).map(Type::opt);
@@ -356,8 +395,33 @@ pub fn emit_type_defs(o: &mut Vec<String>, ir: &CliIr) {
         o.push(emit_newtype_rust(nt));
         o.push(String::new());
     }
+    let mut default_ok: BTreeMap<&str, bool> = ir
+        .structs
+        .iter()
+        .map(|st| (st.name.as_str(), st.fields.iter().all(|(_, ty)| type_supports_default(ty))))
+        .collect();
+    loop {
+        let mut changed = false;
+        for st in &ir.structs {
+            if !default_ok.get(st.name.as_str()).copied().unwrap_or(false) {
+                continue;
+            }
+            let still_ok = st.fields.iter().all(|(_, ty)| match ty {
+                Type::Struct(other) => default_ok.get(other.as_str()).copied().unwrap_or(true),
+                other => type_supports_default(other),
+            });
+            if !still_ok {
+                default_ok.insert(st.name.as_str(), false);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     for st in &ir.structs {
-        o.push(emit_struct_rust(st));
+        let derive_default = default_ok.get(st.name.as_str()).copied().unwrap_or(true);
+        o.push(emit_struct_rust_with_default(st, derive_default));
         o.push(String::new());
     }
 }
@@ -365,12 +429,12 @@ pub fn emit_type_defs(o: &mut Vec<String>, ir: &CliIr) {
 /// Builds a [`ReflectionTable`] from [`CliIr`] with Lang-2 enums, newtypes, effects, and budget.
 pub fn build_reflection(ir: &CliIr) -> ReflectionTable {
     let mut table = crate::reflect::build_reflection(ir);
-    let has_inferred = ir.commands.iter().any(|c| !c.body.inferred_effects.is_pure())
+    let has_inferred = ir.commands.iter().chain(ir.root_command.iter()).any(|c| !c.body.inferred_effects.is_pure())
         || ir.helpers.iter().any(|h| !h.body.inferred_effects.is_pure());
     let has_lang2 = !ir.tagged_enums.is_empty()
         || !ir.newtypes.is_empty()
         || ir.resource_budget.is_some()
-        || ir.commands.iter().any(|c| c.declared_effects.is_some())
+        || ir.commands.iter().chain(ir.root_command.iter()).any(|c| c.declared_effects.is_some())
         || ir.helpers.iter().any(|h| h.declared_effects.is_some())
         || ir.externs.iter().any(|e| e.declared_effects.is_some())
         || has_inferred;
@@ -378,7 +442,7 @@ pub fn build_reflection(ir: &CliIr) -> ReflectionTable {
         return table;
     }
     append_reflected_types(ir, &mut table.types);
-    for (ep, c) in table.entrypoints.iter_mut().zip(&ir.commands) {
+    for (ep, c) in table.entrypoints.iter_mut().zip(ir.commands.iter().chain(ir.root_command.iter())) {
         ep.declared_effects = c.declared_effects.clone();
     }
     for (rh, h) in table.helpers.iter_mut().zip(&ir.helpers) {
@@ -397,6 +461,7 @@ fn format_dsl_type(ty: &Type) -> String {
         Type::List(i) => format!("list<{}>", format_dsl_type(i)),
         Type::Opt(i) => format!("opt<{}>", format_dsl_type(i)),
         Type::Map(v) => format!("map<{}>", format_dsl_type(v)),
+        Type::Set(e) => format!("set<{}>", format_dsl_type(e)),
         Type::Result(o, e) => format!("result<{}, {}>", format_dsl_type(o), format_dsl_type(e)),
         Type::Struct(n) | Type::Opaque(n) | Type::TaggedEnum(n) => n.clone(),
         Type::Secret(k) => k.as_dsl().to_string(),
@@ -468,7 +533,7 @@ fn recompute_effects_with_extern_decls(ir: &CliIr, table: &mut ReflectionTable) 
     for (rh, h) in table.helpers.iter_mut().zip(&ir.helpers) {
         rh.effects = helper_effects.get(&h.name).cloned().unwrap_or_else(|| vec![Effect::Pure]);
     }
-    for (ep, c) in table.entrypoints.iter_mut().zip(&ir.commands) {
+    for (ep, c) in table.entrypoints.iter_mut().zip(ir.commands.iter().chain(ir.root_command.iter())) {
         let mut effs = Vec::new();
         if !c.body.inferred_effects.is_pure() { effs.extend(r2r_core::mask_to_effects(c.body.inferred_effects)); }
         if c.body.fallible { effs.push(Effect::Fallible); }

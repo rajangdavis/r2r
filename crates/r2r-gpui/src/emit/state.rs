@@ -365,6 +365,7 @@ pub(crate) fn default_value_rust(ty: &Type, expr: Option<&str>) -> String {
         Type::Opt(_) => "None".into(),
         Type::List(_) => "Vec::new()".into(),
         Type::Map(_) => "std::collections::BTreeMap::new()".into(),
+        Type::Set(_) => "std::collections::BTreeSet::new()".into(),
         Type::Unit | Type::Nil => "()".into(),
         _ => "Default::default()".into(),
     }

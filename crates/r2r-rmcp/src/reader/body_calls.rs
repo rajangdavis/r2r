@@ -620,7 +620,7 @@ pub(super) fn pass_arg(expr: &LExpr, expected_ty: &Type) -> String {
         Type::Scalar(ScalarType::String) if expr.ty.is_secret() => format!("{}.as_str()", expr.wrap()),
         Type::Scalar(ScalarType::String) => expr.as_str_ref(),
         Type::List(_) => format!("&*{}", expr.wrap()),
-        Type::Struct(_) | Type::Opaque(_) | Type::Map(_) | Type::Secret(_) => format!("&{}", expr.wrap()),
+        Type::Struct(_) | Type::Opaque(_) | Type::Map(_) | Type::Set(_) | Type::Secret(_) => format!("&{}", expr.wrap()),
         Type::Opt(inner) => match inner.as_ref() {
             Type::Scalar(ScalarType::String) | Type::List(_) => format!("{}.as_deref()", expr.wrap()),
             Type::Secret(_) => format!("{}.as_ref()", expr.wrap()),

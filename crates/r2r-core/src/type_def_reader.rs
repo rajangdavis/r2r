@@ -61,14 +61,21 @@ fn parse_type_str(raw: &str) -> Option<Type> {
     if let Some(ty) = Type::from_dsl(s) { return Some(ty); }
     if s == "String" { return Some(Type::string()); }
     if s == "()" { return Some(Type::Unit); }
-    if let Some(inner) = s.strip_prefix("Option<").and_then(|r| r.strip_suffix('>')) {
+    if let Some(inner) = s.strip_suffix('?') {
         let parsed = parse_type_str(inner)?;
         return (!matches!(parsed, Type::Opt(_))).then(|| Type::opt(parsed));
     }
-    if let Some(inner) = s.strip_prefix("Vec<").and_then(|r| r.strip_suffix('>')) {
+    if let Some(inner) = s.strip_prefix("Option<").or_else(|| s.strip_prefix("opt<")).and_then(|r| r.strip_suffix('>')) {
+        let parsed = parse_type_str(inner)?;
+        return (!matches!(parsed, Type::Opt(_))).then(|| Type::opt(parsed));
+    }
+    if let Some(inner) = s.strip_prefix("Vec<").or_else(|| s.strip_prefix("list<")).and_then(|r| r.strip_suffix('>')) {
         return Some(Type::list(parse_type_str(inner)?));
     }
-    if let Some(inner) = s.strip_prefix("Result<").and_then(|r| r.strip_suffix('>')) {
+    if let Some(inner) = s.strip_prefix("map<").and_then(|r| r.strip_suffix('>')) {
+        return Some(Type::map(parse_type_str(inner)?));
+    }
+    if let Some(inner) = s.strip_prefix("Result<").or_else(|| s.strip_prefix("result<")).and_then(|r| r.strip_suffix('>')) {
         let (ok_s, err_s) = split_top_comma(inner)?;
         return Some(Type::result(parse_type_str(ok_s)?, parse_type_str(err_s)?));
     }
@@ -118,6 +125,46 @@ fn parse_fields_hash(path: &str, source: &str, hash: &ruby_prism::HashNode<'_>, 
 }
 
 
+fn resolve_field_type_str<F: Fn(&str) -> Option<Type>>(
+    path: &str,
+    source: &str,
+    loc: &ruby_prism::Location<'_>,
+    raw: &str,
+    resolve: &F,
+    sname: &str,
+) -> Result<Type, CompileError> {
+    if let Some(ty) = Type::from_dsl(raw).or_else(|| resolve(raw)) {
+        return Ok(ty);
+    }
+    if let Some(inner) = raw.strip_suffix('?').or_else(|| raw.strip_prefix("opt<").and_then(|r| r.strip_suffix('>'))) {
+        let ity = resolve_field_type_str(path, source, loc, inner, resolve, sname)?;
+        if matches!(ity, Type::Opt(_)) {
+            return Err(err_loc(path, source, loc, "E-TYPEDEF", format!("nested optional type `{raw}` is not supported in struct `{sname}`")));
+        }
+        return Ok(Type::opt(ity));
+    }
+    if let Some(inner) = raw.strip_prefix("list<").and_then(|r| r.strip_suffix('>')).or_else(|| raw.strip_prefix("list(").and_then(|r| r.strip_suffix(')'))) {
+        let ity = if let Some(ty) = Type::from_dsl(inner).or_else(|| resolve(inner)) {
+            ty
+        } else if is_camel(inner) && !is_rust_kw(inner) {
+            Type::Struct(inner.to_string())
+        } else {
+            return Err(err_suggest(path, source, loc, "E-TYPEDEF", format!("unknown list element type `{inner}`"), inner, VALID_SCALARS));
+        };
+        return Ok(Type::list(ity));
+    }
+    if let Some(inner) = raw.strip_prefix("set<").and_then(|r| r.strip_suffix('>')).or_else(|| raw.strip_prefix("set(").and_then(|r| r.strip_suffix(')'))) {
+        let ity = if let Some(ty) = Type::from_dsl(inner).or_else(|| resolve(inner)) { ty } else if is_camel(inner) && !is_rust_kw(inner) { Type::Struct(inner.to_string()) } else {
+            return Err(err_suggest(path, source, loc, "E-TYPEDEF", format!("unknown set element type `{inner}`"), inner, VALID_SCALARS));
+        };
+        return Ok(Type::set(ity));
+    }
+    if is_camel(raw) && !is_rust_kw(raw) {
+        return Ok(Type::Struct(raw.to_string()));
+    }
+    Err(err_suggest(path, source, loc, "E-TYPEDEF", format!("unknown or unsupported type `{raw}`"), raw, VALID_SCALARS))
+}
+
 pub(crate) fn resolve_field_type<F>(
     path: &str,
     source: &str,
@@ -138,19 +185,41 @@ where
     let Some(raw) = as_symbol_or_string(node) else {
         return Err(err_loc(path, source, &node.location(), "E-TYPEDEF", format!("struct `{sname}` field type must be a symbol or string such as `:string`")));
     };
-    if let Some(ty) = Type::from_dsl(&raw).or_else(|| resolve(&raw)) {
-        return Ok(ty);
+    resolve_field_type_str(path, source, &node.location(), &raw, resolve, sname)
+}
+
+/// Recursively resolves `Type::Struct(name)` nodes across composite types using `resolve`.
+pub fn normalize_type_with<F: Fn(&str) -> Option<Type>>(ty: Type, resolve: &F) -> Type {
+    match ty {
+        Type::Struct(ref n) => resolve(n).unwrap_or(ty),
+        Type::List(i) => Type::list(normalize_type_with(*i, resolve)),
+        Type::Opt(i) => Type::opt(normalize_type_with(*i, resolve)),
+        Type::Map(i) => Type::map(normalize_type_with(*i, resolve)),
+        Type::Set(i) => Type::set(normalize_type_with(*i, resolve)),
+        Type::Result(o, e) => Type::result(normalize_type_with(*o, resolve), normalize_type_with(*e, resolve)),
+        other => other,
     }
-    if let Some(inner) = raw.strip_prefix("list<").and_then(|r| r.strip_suffix('>')).or_else(|| raw.strip_prefix("list(").and_then(|r| r.strip_suffix(')'))) {
-        let ity = if is_camel(inner) { Type::Struct(inner.to_string()) } else if let Some(ty) = Type::from_dsl(inner).or_else(|| resolve(inner)) { ty } else {
-            return Err(err_suggest(path, source, &node.location(), "E-TYPEDEF", format!("unknown list element type `{inner}`"), inner, VALID_SCALARS));
-        };
-        return Ok(Type::list(ity));
+}
+
+/// Normalizes all payload field types of a [`TaggedEnumSpec`] using `resolve`.
+pub fn normalize_tagged_enum_spec<F: Fn(&str) -> Option<Type>>(spec: &mut TaggedEnumSpec, resolve: &F) {
+    for variant in &mut spec.variants {
+        match &mut variant.payload {
+            crate::type_defs::EnumPayload::Unit => {}
+            crate::type_defs::EnumPayload::Tuple(fields) => {
+                for ty in fields.iter_mut() {
+                    let prev = std::mem::replace(ty, Type::Unit);
+                    *ty = normalize_type_with(prev, resolve);
+                }
+            }
+            crate::type_defs::EnumPayload::Struct(fields) => {
+                for (_, ty) in fields.iter_mut() {
+                    let prev = std::mem::replace(ty, Type::Unit);
+                    *ty = normalize_type_with(prev, resolve);
+                }
+            }
+        }
     }
-    if is_camel(&raw) && !is_rust_kw(&raw) {
-        return Ok(Type::Struct(raw));
-    }
-    Err(err_suggest(path, source, &node.location(), "E-TYPEDEF", format!("unknown or unsupported type `{raw}`"), &raw, VALID_SCALARS))
 }
 
 /// Parses `struct :Name do field :name, :type ... end` into a [`StructSpec`].

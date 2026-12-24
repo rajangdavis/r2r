@@ -498,6 +498,7 @@ pub fn lower_modules_and_methods<'u, E: BodyExtension>(
                 stdlib_runtime: body.stdlib_runtime.clone(),
                 uses_sqlite_runtime: body.uses_sqlite_runtime,
                 mutated_params: state.mutated_params.clone(),
+                borrow_only_params: body.borrow_only_params.clone(),
             },
         );
     }

@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 fn is_secret_type(ty: &Type) -> bool {
     match ty {
         Type::Secret(_) => true,
-        Type::Opt(inner) | Type::List(inner) | Type::Map(inner) => is_secret_type(inner),
+        Type::Opt(inner) | Type::List(inner) | Type::Map(inner) | Type::Set(inner) => is_secret_type(inner),
         Type::Result(ok, err) => is_secret_type(ok) || is_secret_type(err),
         _ => false,
     }

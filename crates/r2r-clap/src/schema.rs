@@ -162,6 +162,7 @@ pub struct CliIr {
     #[serde(default)]
     pub direct_parser: bool,
     pub args: Vec<ArgsStruct>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub root_command: Option<CommandSpec>,
     pub commands: Vec<CommandSpec>,
     pub helpers: Vec<HelperSpec>,
     pub laws: Vec<LawSpec>,
@@ -221,8 +222,17 @@ pub struct CliIr {
 impl CliIr {
     /// Whether any runtime or law stdlib tag benefits from vetted SIMD `memchr = "2"`.
     pub fn uses_memchr(&self) -> bool {
-        const MEMCHR_TAGS: &[&str] = &["json_read", "json_fast", "json_scan", "stream_line", "par_line", "memchr"];
+        const MEMCHR_TAGS: &[&str] = &["json_read", "json_fast", "json_scan", "json_stream", "stream_line", "par_line", "memchr", "bytes_scan", "str_fields"];
         MEMCHR_TAGS.iter().any(|t| self.stdlib_runtime.contains(*t) || self.law_stdlib_runtime.contains(*t))
+    }
+    pub fn uses_aho_corasick(&self) -> bool { self.stdlib_runtime.contains("aho_corasick") || self.law_stdlib_runtime.contains("aho_corasick") }
+    /// Whether runtime or law stdlib tags require the `regex` crate dynamically (`Regex.compile!`).
+    pub fn uses_runtime_regex(&self) -> bool {
+        self.stdlib_runtime.contains("runtime_regex") || self.law_stdlib_runtime.contains("runtime_regex")
+    }
+    /// Iterate over all command entrypoints (either the flat root command or all subcommands).
+    pub fn iter_commands(&self) -> impl Iterator<Item = &CommandSpec> {
+        self.root_command.iter().chain(self.commands.iter())
     }
 }
 
@@ -348,6 +358,7 @@ pub struct FieldSpec {
     pub enum_values: Option<Vec<String>>,
     pub min_items: Option<usize>,
     pub max_items: Option<usize>,
+    #[serde(default)] pub is_count: bool,
 }
 
 /// One `command :name do run do |...| ... end end` declaration.
@@ -368,6 +379,7 @@ pub struct CommandSpec {
     pub declared_effects: Option<Vec<Effect>>,
     #[serde(default)]
     pub uses_http_client: bool,
+    #[serde(default)] pub returns_unit: bool,
 }
 
 /// One `helper :name, args: [...], returns: ... do |...| ... end` declaration.
@@ -480,6 +492,8 @@ mod lowered_body_serde {
         self_mutated: bool,
         #[serde(default)]
         mutated_params: BTreeSet<String>,
+        #[serde(default)]
+        borrow_only_params: BTreeSet<String>,
     }
 
     pub fn serialize<S: Serializer>(body: &LoweredBody, serializer: S) -> Result<S::Ok, S::Error> {
@@ -502,6 +516,7 @@ mod lowered_body_serde {
             used_struct_methods: body.used_struct_methods.clone(),
             self_mutated: body.self_mutated,
             mutated_params: body.mutated_params.clone(),
+            borrow_only_params: body.borrow_only_params.clone(),
         };
         repr.serialize(serializer)
     }
@@ -527,6 +542,7 @@ mod lowered_body_serde {
             used_struct_methods: repr.used_struct_methods,
             self_mutated: repr.self_mutated,
             mutated_params: repr.mutated_params,
+            borrow_only_params: repr.borrow_only_params,
             inferred_calls: Vec::new(),
         })
     }

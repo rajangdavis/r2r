@@ -81,3 +81,5 @@ mod rails_sql_web_tests;
 mod response_cache_singleflight_tests;
 mod t6_runtime_tests;
 mod t7b_otel_tests;
+#[forbid(unsafe_code)]
+mod thruster_edge_e2e_tests;

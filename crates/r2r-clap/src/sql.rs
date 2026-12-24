@@ -422,9 +422,9 @@ pub fn emit_preamble(o: &mut Vec<String>, ir: &CliIr) {
     if !ir.law_stdlib_runtime.is_empty() {
         let mut law_tags = ir.law_stdlib_runtime.clone();
         let main_has_find = runtime_memchr
-            || ["json_read", "json_fast", "json_scan", "stream_line", "par_line", "memchr"]
+            || ["json_read", "json_fast", "json_scan", "json_stream", "stream_line", "par_line", "memchr", "bytes_scan", "str_fields"]
                 .iter().any(|t| ir.stdlib_runtime.contains(*t));
-        let main_has_io_buf = ["io_buffered", "par_line", "json_fast", "json_scan"]
+        let main_has_io_buf = ["io_buffered", "par_line", "json_fast", "json_scan", "json_stream"]
             .iter().any(|t| ir.stdlib_runtime.contains(*t));
         if main_has_find { law_tags.insert("no_find_byte".to_string()); }
         else if ir.uses_memchr() { law_tags.insert("memchr".to_string()); }

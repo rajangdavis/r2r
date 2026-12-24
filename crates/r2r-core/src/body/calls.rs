@@ -82,6 +82,9 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         if let Some(res) = self.try_lower_hash_new(call, &name, &recv_node, expected)? {
             return Ok(res);
         }
+        if let Some(res) = self.try_lower_set_new(call, &name, &recv_node, env, expected)? {
+            return Ok(res);
+        }
         if let Some(res) = self.try_lower_const_call(call, &name, &recv_node, env)? {
             return Ok(res);
         }
@@ -90,11 +93,31 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 return Ok(res);
             }
         }
-        let recv = self.lower_expr(&recv_node, env, None)?;
         let raw_args: Vec<_> = call
             .arguments()
             .map(|a| a.arguments().iter().collect())
             .unwrap_or_default();
+        if call.block().is_none() {
+            if raw_args.is_empty() && matches!(name.as_str(), "to_f" | "to_i") {
+                if let Some(borrowed) = self.try_lower_nth_field_borrowed(&recv_node, env)? {
+                    let (code, ty) = if name == "to_f" {
+                        (format!("{borrowed}.trim().parse::<f64>().unwrap_or(0.0)"), Type::f64())
+                    } else {
+                        (format!("{borrowed}.trim().parse::<i64>().unwrap_or(0)"), Type::i64())
+                    };
+                    return Ok(LoweredExpr::new(code, ty, true));
+                }
+            }
+            if raw_args.len() == 1 && matches!(name.as_str(), "==" | "!=") {
+                if let Some(borrowed) = self.try_lower_nth_field_borrowed(&recv_node, env)? {
+                    let rhs = self.lower_expr(&raw_args[0], env, Some(&Type::string()))?;
+                    if rhs.ty == Type::string() || matches!(rhs.ty, Type::Enum { scalar: ScalarType::String, .. }) {
+                        return Ok(LoweredExpr::new(format!("{borrowed} {name} {}", rhs.as_str_ref()), Type::bool(), false));
+                    }
+                }
+            }
+        }
+        let recv = self.lower_expr(&recv_node, env, None)?;
 
         // Unary operators
         if raw_args.is_empty() && call.block().is_none() {
@@ -122,7 +145,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         }
 
         // Binary operators
-        if raw_args.len() == 1 && call.block().is_none() {
+        if raw_args.len() == 1 && call.block().is_none() && !(name == "<<" && matches!(recv.ty, Type::Set(_))) {
             if matches!(
                 name.as_str(),
                 "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
@@ -133,6 +156,11 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 } else {
                     Some(&recv.ty)
                 };
+                if matches!(name.as_str(), "==" | "!=") && (recv.ty == Type::string() || matches!(recv.ty, Type::Enum { scalar: ScalarType::String, .. })) {
+                    if let Some(borrowed) = self.try_lower_nth_field_borrowed(&raw_args[0], env)? {
+                        return Ok(LoweredExpr::new(format!("{} {name} {borrowed}", recv.as_str_ref()), Type::bool(), false));
+                    }
+                }
                 let rhs = self.lower_expr(&raw_args[0], env, rhs_expected)?;
                 return self.lower_binary_op(&loc, &name, recv, rhs);
             }
@@ -230,6 +258,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
 
         let mut parts = Vec::with_capacity(sig.args.len() + sig.kw.len());
         for (arg_node, expected_ty) in pos_nodes.iter().zip(sig.args.iter()) {
+            if *expected_ty == Type::string() { if let Some(s) = self.try_lower_fs_entry_str_ref(arg_node, env)? { parts.push(s); continue; } }
             let expr = self.lower_expr(arg_node, env, Some(expected_ty))?;
             let coerced = self.coerce_expr(&arg_node.location(), expr, expected_ty)?;
             parts.push(pass_param_expr(&coerced, expected_ty));
@@ -313,6 +342,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         }
         let mut parts = Vec::with_capacity(sig.args.len());
         for (arg_node, expected_ty) in pos_nodes.iter().zip(sig.args.iter()) {
+            if *expected_ty == Type::string() { if let Some(s) = self.try_lower_fs_entry_str_ref(arg_node, env)? { parts.push(s); continue; } }
             let expr = self.lower_expr(arg_node, env, Some(expected_ty))?;
             let coerced = self.coerce_expr(&arg_node.location(), expr, expected_ty)?;
             parts.push(pass_param_expr(&coerced, expected_ty));
@@ -488,7 +518,9 @@ pub(super) fn pass_param_expr(expr: &LoweredExpr, param_ty: &Type) -> String {
             ..
         } => expr.as_str_ref(),
         Type::List(_) => format!("&*{}", expr.wrap()),
+        Type::Opaque(n) if n == "Vec<u8>" => format!("&*{}", expr.wrap()),
         Type::Map(_)
+        | Type::Set(_)
         | Type::Struct(_)
         | Type::Opaque(_)
         | Type::Result(_, _)
@@ -497,7 +529,9 @@ pub(super) fn pass_param_expr(expr: &LoweredExpr, param_ty: &Type) -> String {
         | Type::Secret(_) => format!("&{}", expr.wrap()),
         Type::Opt(inner) => match inner.as_ref() {
             Type::Scalar(ScalarType::String) | Type::List(_) => format!("{}.as_deref()", expr.wrap()),
+            Type::Opaque(n) if n == "Vec<u8>" => format!("{}.as_deref()", expr.wrap()),
             Type::Map(_)
+            | Type::Set(_)
             | Type::Struct(_)
             | Type::Opaque(_)
             | Type::Result(_, _)

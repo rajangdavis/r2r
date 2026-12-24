@@ -63,8 +63,11 @@ fn cached_hmac_key(secret: &[u8], salt: &[u8], sha256: bool) -> std::sync::Arc<r
 
 fn hex_nib_char(nib: u8, upper: bool) -> char {
     let lo = nib & 0x0f;
-    let alpha = (9u8.wrapping_sub(lo)) >> 7;
-    (b'0' + lo + alpha * if upper { 7 } else { 39 }) as char
+    let diff = core::hint::black_box(9u8).wrapping_sub(lo);
+    let mask = core::hint::black_box((diff >> 7).wrapping_neg());
+    let delta = if upper { 7u8 } else { 39u8 };
+    let byte = b'0'.wrapping_add(lo).wrapping_add(mask & delta);
+    (byte & 0x7f) as char
 }
 
 fn hex_encode_lower(bytes: &[u8]) -> String {

@@ -1,6 +1,7 @@
 pub mod http_client;
 pub mod listener;
 pub mod tls;
+pub mod tls_server;
 
 pub use http_client::{
     cargo_http_client_deps, cargo_http_client_deps_with_fips, emit_http_client_rs,
@@ -8,6 +9,7 @@ pub use http_client::{
 };
 pub use listener::emit_listener_rs;
 pub use tls::{cargo_tls_deps, emit_tls_rs};
+pub use tls_server::{cargo_tls_server_deps, emit_tls_server_rs};
 
 use crate::ir::HyperIr;
 use r2r_core::type_defs::{emit_newtype_rust, emit_tagged_enum_rust};

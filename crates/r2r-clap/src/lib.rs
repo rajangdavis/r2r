@@ -1,6 +1,7 @@
 pub mod direct_cli;
 pub mod emit;
 pub mod emit_modules;
+pub mod flat_cli;
 pub mod fragments;
 pub mod lang2;
 pub mod laws;
@@ -270,7 +271,7 @@ mod tests {
                 "optional_positional_not_last.rbst" => "last positional",
                 "pattern_and_enum.rbst" => "cannot be combined",
                 "run_not_string.rbst" => "string",
-                "short_h.rbst" => "-h",
+                "short_v.rbst" => "-v",
                 "unknown_call.rbst" => "unknown dsl call",
                 "unused_helper.rbst" => "never used",
                 other => panic!("unexpected refusal fixture {other}"),

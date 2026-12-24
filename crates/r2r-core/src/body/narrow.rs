@@ -123,7 +123,7 @@ impl<'s, 'pr> Visit<'pr> for VarScan<'s> {
                 }
                 let s = String::from_utf8_lossy(cname);
                 let setter = s.ends_with('=') && !matches!(s.as_ref(), "==" | "!=" | ">=" | "<=");
-                if setter || s == "push" || s == "<<" { self.written = true; }
+                if setter || matches!(s.as_ref(), "push" | "<<" | "pop" | "delete" | "add" | "add?" | "insert" | "remove" | "clear") { self.written = true; }
             }
         }
         ruby_prism::visit_call_node(self, node);
@@ -134,6 +134,9 @@ impl<'s, 'pr> Visit<'pr> for VarScan<'s> {
         else if let Some(w) = node.as_local_variable_and_write_node() { self.check_write(w.name().as_slice()); }
         else if let Some(w) = node.as_local_variable_or_write_node() { self.check_write(w.name().as_slice()); }
         else if let Some(w) = node.as_call_operator_write_node() {
+            if w.receiver().as_ref().and_then(extract_var_name).as_deref() == Some(self.target) { self.written = true; }
+        }
+        else if let Some(w) = node.as_index_operator_write_node() {
             if w.receiver().as_ref().and_then(extract_var_name).as_deref() == Some(self.target) { self.written = true; }
         }
     }

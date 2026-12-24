@@ -73,12 +73,22 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                 return Ok(LoweredExpr::new("()".to_string(), Type::Unit, true));
             }
         }
+        if let Some(idx_op) = last.as_index_operator_write_node() {
+            if let Some(stmt) = self.try_lower_hash_index_op_write(&idx_op, env)? {
+                lets.push(stmt);
+                return Ok(LoweredExpr::new("()".to_string(), Type::Unit, true));
+            }
+        }
         if let Some(call) = last.as_call_node() {
             if let Some(stmt) = self.try_lower_struct_field_write(&call, env)? {
                 lets.push(stmt);
                 return Ok(LoweredExpr::new("()".to_string(), Type::Unit, true));
             }
             if let Some(stmt) = self.try_lower_list_push_stmt(&call, env)? {
+                lets.push(stmt);
+                return Ok(LoweredExpr::new("()".to_string(), Type::Unit, true));
+            }
+            if let Some(stmt) = self.try_lower_set_add_stmt(&call, env)? {
                 lets.push(stmt);
                 return Ok(LoweredExpr::new("()".to_string(), Type::Unit, true));
             }
@@ -100,6 +110,11 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
                         return Ok(LoweredExpr::new(format!("{}.clone()", crate::types::rust_local_ident(&name)), ty.clone(), true).with_source_var(name));
                     }
                 }
+            }
+        }
+        if expected == Some(&Type::Unit) {
+            if let Some(cm) = last.as_case_match_node() {
+                return Ok(LoweredExpr::new(self.lower_case_match_stmt(&cm, env)?, Type::Unit, true));
             }
         }
         self.lower_expr(last, env, expected)
@@ -217,6 +232,9 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             if let Some(stmt) = self.try_lower_list_push_stmt(&call, env)? {
                 return Ok(stmt);
             }
+            if let Some(stmt) = self.try_lower_set_add_stmt(&call, env)? {
+                return Ok(stmt);
+            }
             if let Some(stmt) = self.try_lower_hash_index_write(&call, env)? {
                 return Ok(stmt);
             }
@@ -224,6 +242,11 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
 
         if let Some(op_call) = node.as_call_operator_write_node() {
             if let Some(stmt) = self.try_lower_struct_op_write(&op_call, env)? {
+                return Ok(stmt);
+            }
+        }
+        if let Some(idx_op) = node.as_index_operator_write_node() {
+            if let Some(stmt) = self.try_lower_hash_index_op_write(&idx_op, env)? {
                 return Ok(stmt);
             }
         }
@@ -243,6 +266,9 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
         }
         if let Some(case_node) = node.as_case_node() {
             return self.lower_case_stmt(&case_node, env);
+        }
+        if let Some(cm) = node.as_case_match_node() {
+            return self.lower_case_match_stmt(&cm, env);
         }
 
         if let Some(call) = node.as_call_node() {
@@ -328,6 +354,10 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
             if crate::body::hash_ops::is_empty_hash_node(&args[0]) {
                 self.escape_count += 1;
                 return Ok(LoweredExpr::never("return __R2R_RET_OPEN__std::collections::BTreeMap::new()__R2R_RET_CLOSE__".to_string()));
+            }
+            if crate::body::set_ops::is_empty_set_node(&args[0]) {
+                self.escape_count += 1;
+                return Ok(LoweredExpr::never("return __R2R_RET_OPEN__std::collections::BTreeSet::new()__R2R_RET_CLOSE__".to_string()));
             }
         }
         let mut val = self.lower_expr(&args[0], env, expected.as_ref())?;

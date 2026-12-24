@@ -62,7 +62,7 @@ fn field_has_direct_constraints(f: &FieldSpec) -> bool {
 fn nested_struct_name(ty: &Type) -> Option<&str> {
     match ty {
         Type::Struct(n) => Some(n.as_str()),
-        Type::List(inner) | Type::Map(inner) | Type::Opt(inner) => nested_struct_name(inner),
+        Type::List(inner) | Type::Map(inner) | Type::Set(inner) | Type::Opt(inner) => nested_struct_name(inner),
         _ => None,
     }
 }
@@ -347,7 +347,7 @@ fn emit_field_checks(out: &mut String, struct_name: &str, f: &FieldSpec, ir: &Mc
         if let Some(inner) = ir.find_params(nested) {
             if params_is_checked(inner, ir) {
                 match &f.ty {
-                    Type::List(_) => {
+                    Type::List(_) | Type::Set(_) => {
                         tests.push(
                             "for item in v.iter() { item.check()?; }".to_string(),
                         );
@@ -480,6 +480,7 @@ fn param_sig_type(ty: &Type) -> String {
         Type::Struct(n) => format!("&{n}"),
         Type::Opaque(n) => format!("&{n}"),
         Type::Map(v) => format!("&std::collections::BTreeMap<String, {}>", v.rust_type()),
+        Type::Set(e) => format!("&std::collections::BTreeSet<{}>", e.rust_type()),
         Type::Secret(k) => format!("&{}", k.rust_type()),
         Type::Opt(inner) => match inner.as_ref() {
             Type::Scalar(ScalarType::String) => "Option<&str>".to_string(),
@@ -499,7 +500,7 @@ fn emit_owned_rebind(out: &mut String, name: &str, ty: &Type) {
         Type::List(_) => {
             let _ = writeln!(out, "    let {name} = {name}.to_vec();");
         }
-        Type::Struct(_) | Type::Map(_) | Type::Secret(_) => {
+        Type::Struct(_) | Type::Map(_) | Type::Set(_) | Type::Secret(_) => {
             let _ = writeln!(out, "    let {name} = {name}.clone();");
         }
         Type::Opt(inner) => match inner.as_ref() {

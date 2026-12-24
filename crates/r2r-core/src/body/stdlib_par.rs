@@ -9,7 +9,7 @@ use crate::types::{rust_local_ident, Type};
 use r2r_zero::EffectMask;
 use std::collections::BTreeMap;
 
-const PAR_METHODS: &[&str] = &["each_line!"];
+const PAR_METHODS: &[&str] = &["each_line!", "walk!", "walk_entries!"];
 
 pub(super) const PAR_LINE_RUNTIME: &str = r#"
 #[allow(dead_code)]
@@ -40,7 +40,7 @@ fn r2r_par_read_wave(
         return Ok(0);
     }
     if !eof {
-        if let Some(nl) = wave[..filled].iter().rposition(|&b| b == b'\n') {
+        if let Some(nl) = r2r_rfind_byte(&wave[..filled], b'\n') {
             carry.extend_from_slice(&wave[nl + 1..filled]);
             filled = nl + 1;
         } else {
@@ -162,6 +162,8 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
     ) -> Result<LoweredExpr, CompileError> {
         match name {
             "each_line!" => self.lower_par_each_line(call, env),
+            "walk!" => self.lower_par_walk(call, env),
+            "walk_entries!" => self.lower_par_walk_entries(call, env),
             _ => Err(self.bad_suggest(
                 &call.location(),
                 format!("unknown method `{name}` on `Par`"),

@@ -61,17 +61,20 @@ pub fn compute_signature_hex(secret: &str, timestamp: u64, raw_body: &[u8]) -> S
     to_hex(ring::hmac::sign(&key, &signed).as_ref())
 }
 
-fn hex_nib_char(nib: u8) -> char {
+#[inline(never)]
+fn hex_nib_byte(nib: u8) -> u8 {
     let lo = nib & 0x0f;
-    let alpha = (9u8.wrapping_sub(lo)) >> 7;
-    (b'0' + lo + alpha * 39) as char
+    let diff = core::hint::black_box(9u8).wrapping_sub(lo);
+    let mask = core::hint::black_box((diff >> 7).wrapping_neg());
+    b'0'.wrapping_add(lo).wrapping_add(mask & 39)
 }
 
+#[inline(never)]
 fn to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
-        out.push(hex_nib_char(byte >> 4));
-        out.push(hex_nib_char(byte));
+        out.push((hex_nib_byte(byte >> 4) & 0x7f) as char);
+        out.push((hex_nib_byte(byte) & 0x7f) as char);
     }
     out
 }

@@ -72,6 +72,8 @@ pub struct LoweredMethod {
     pub uses_sqlite_runtime: bool,
     #[serde(default)]
     pub mutated_params: BTreeSet<String>,
+    #[serde(default)]
+    pub borrow_only_params: BTreeSet<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructImplSpec {
@@ -117,7 +119,7 @@ fn is_mutation_suffix(rest: &str) -> bool {
         if rest.starts_with(op) { return true; }
     }
     const CALLS: &[&str] = &[
-        ".push(", ".push_str(", ".insert(", ".extend(", ".retain(", ".truncate(", ".clear(",
+        ".push(", ".push_str(", ".insert(", ".extend(", ".extend_from_slice(", ".retain(", ".truncate(", ".clear(",
         ".pop(", ".remove(", ".sort(", ".sort_by(", ".sort_unstable(", ".dedup(", ".dedup_by(",
         ".reverse(", ".swap(", ".append(", ".drain(", ".fill(", ".rotate_left(", ".rotate_right(",
         ".splice(", ".resize(",
@@ -133,7 +135,7 @@ fn field_mutation_suffix(rest: &str) -> bool {
     let Some(after) = tail.strip_prefix('.') else { return false };
     let method_len = after.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
     matches!(&after[..method_len],
-        "push" | "push_str" | "insert" | "extend" | "clear" | "retain" | "remove"
+        "push" | "push_str" | "insert" | "extend" | "extend_from_slice" | "clear" | "retain" | "remove"
         | "truncate" | "sort" | "sort_by" | "dedup" | "reverse" | "append" | "resize"
         | "splice" | "swap")
         && after[method_len..].starts_with('(')
@@ -309,10 +311,12 @@ fn rebind_stmt(ty: &Type, ident: &str, needs_mut: bool) -> Option<String> {
             Type::Scalar(ScalarType::String) | Type::Enum { scalar: ScalarType::String, .. } =>
                 Some(format!("let {m}{ident} = {ident}.map(str::to_string);")),
             Type::List(_) => Some(format!("let {m}{ident} = {ident}.map(|v| v.to_vec());")),
+            Type::Opaque(n) if n == "Vec<u8>" => Some(format!("let {m}{ident} = {ident}.map(|v| v.to_vec());")),
             t if t.is_copy_value() => None,
             _ => Some(format!("let {m}{ident} = {ident}.cloned();")),
         },
-        Type::Map(_) | Type::Struct(_) | Type::TaggedEnum(_) | Type::Opaque(_) | Type::Result(_, _) =>
+        Type::Opaque(n) if n == "Vec<u8>" => Some(format!("let {m}{ident} = {ident}.to_vec();")),
+        Type::Map(_) | Type::Set(_) | Type::Struct(_) | Type::TaggedEnum(_) | Type::Opaque(_) | Type::Result(_, _) =>
             Some(format!("let {m}{ident} = {ident}.clone();")),
         Type::Newtype { inner: ScalarType::String, .. } => Some(format!("let {m}{ident} = {ident}.clone();")),
         _ => None,
@@ -345,6 +349,7 @@ fn push_method_body(out: &mut Vec<String>, m: &LoweredMethod, indent: &str, is_s
     out.push(sig);
     for (pname, pty) in &m.params {
         let mutated = m.mutated_params.contains(pname) || method_param_is_mutated(&m.body_code, pname);
+        if !mutated && m.borrow_only_params.contains(pname) { continue; }
         let ident = rust_local_ident(pname);
         if let Some(stmt) = rebind_stmt(pty, &ident, mutated) {
             out.push(format!("{indent}    {stmt}"));
@@ -380,6 +385,7 @@ fn type_dsl(ty: &Type) -> String {
         Type::List(i) => format!("list<{}>", type_dsl(i)),
         Type::Opt(i) => format!("opt<{}>", type_dsl(i)),
         Type::Map(v) => format!("map<{}>", type_dsl(v)),
+        Type::Set(e) => format!("set<{}>", type_dsl(e)),
         Type::Struct(n) | Type::Opaque(n) | Type::TaggedEnum(n) => n.clone(),
         Type::Enum { scalar, .. } => scalar.as_dsl().to_string(),
         Type::Result(a, b) => format!("result<{}, {}>", type_dsl(a), type_dsl(b)),
@@ -436,7 +442,7 @@ mod tests {
             used_externs: BTreeSet::new(), used_modules: BTreeSet::new(),
             used_struct_methods: BTreeSet::new(), inferred_effects: r2r_zero::EffectMask::EMPTY,
             stdlib_runtime: BTreeSet::new(), uses_sqlite_runtime: false,
-            mutated_params: BTreeSet::new(),
+            mutated_params: BTreeSet::new(), borrow_only_params: BTreeSet::new(),
         }
     }
     fn inventory() -> StructImplSpec {

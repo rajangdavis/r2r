@@ -13,6 +13,7 @@ pub fn format_dsl_type(ty: &Type) -> String {
         Type::List(inner) => format!("list<{}>", format_dsl_type(inner)),
         Type::Opt(inner) => format!("opt<{}>", format_dsl_type(inner)),
         Type::Map(val) => format!("map<{}>", format_dsl_type(val)),
+        Type::Set(elem) => format!("set<{}>", format_dsl_type(elem)),
         Type::Result(ok, err) => {
             format!("result<{}, {}>", format_dsl_type(ok), format_dsl_type(err))
         }

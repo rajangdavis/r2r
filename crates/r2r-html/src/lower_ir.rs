@@ -81,6 +81,7 @@ fn lower_type(ty: &Type) -> IrType {
         Type::List(inner) => IrType::Vec(Box::new(lower_type(inner))),
         Type::Opt(inner) => IrType::Option(Box::new(lower_type(inner))),
         Type::Map(value) => IrType::Map(Box::new(IrType::Str), Box::new(lower_type(value))),
+        Type::Set(elem) => IrType::Vec(Box::new(lower_type(elem))),
         Type::Result(ok, err) => IrType::Result { ok: Box::new(lower_type(ok)), err: Box::new(lower_type(err)) },
         Type::Struct(name) | Type::TaggedEnum(name) | Type::Opaque(name) => IrType::Named(name.clone()),
         Type::Secret(k) => IrType::Named(k.rust_type().to_string()),

@@ -129,7 +129,10 @@ pub fn pin(ir: &CliIr) -> Option<String> {
     if ir.uses_memchr() && !ir.crates.iter().any(|c| c.name == "memchr") {
         root_dep_names.push(("memchr".to_string(), None));
     }
-    if !ir.regexes.is_empty() {
+    if ir.uses_aho_corasick() && !ir.crates.iter().any(|c| c.name == "aho-corasick") {
+        root_dep_names.push(("aho-corasick".to_string(), None));
+    }
+    if !ir.regexes.is_empty() || ir.uses_runtime_regex() {
         root_dep_names.push(("regex".to_string(), None));
     }
     if laws::needs_proptest(ir) {

@@ -8,6 +8,7 @@ mod emit_security;
 pub mod emit_trace;
 pub mod ir;
 pub mod reader;
+mod reader_front;
 pub mod reflect;
 
 pub use emit::{

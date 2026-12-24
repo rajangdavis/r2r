@@ -128,7 +128,7 @@ impl<'a, E: BodyExtension> BodyCompiler<'a, E> {
 
     fn branch_expected_hint(ty: &Type) -> Option<&Type> {
         match ty {
-            Type::List(el) | Type::Map(el) if !matches!(el.as_ref(), Type::Nil | Type::Unit) => Some(ty),
+            Type::List(el) | Type::Map(el) | Type::Set(el) if !matches!(el.as_ref(), Type::Nil | Type::Unit) => Some(ty),
             Type::Enum { .. } => Some(ty),
             _ => None,
         }

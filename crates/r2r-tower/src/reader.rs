@@ -13,6 +13,7 @@ const KNOWN_LAYER_OPTIONS: &[&str] = &[
     "origins", "csp", "hsts_secs", "header", "cookie", "effects",
     "host", "status", "skip_paths", "secret_env",
     "etag", "vary_accept", "preload", "refresh_cookies", "session_cookie", "except", "version", "revision", "gzip_level",
+    "max_request_body", "sendfile_root",
 ];
 
 /// Parse a single layer declaration (`use_layer :kind, ...` or shorthand `kind ...`).
@@ -222,28 +223,13 @@ fn parse_layer_option(
             let b = prism_util::as_bool(vnode).ok_or_else(|| bad_loc(path, source, &vnode.location(), "E-LAYER-OPT", "`security_headers:` expects a boolean"))?;
             options.insert(key.to_string(), b.to_string());
         }
-        "cache_mb" => {
-            require_kind(path, source, kloc, key, kind, &[LayerKind::Front])?;
-            let n = parse_bounded_int(path, source, vnode, key, 0)?;
-            options.insert(key.to_string(), n.to_string());
+        "cache_mb" | "enabled" | "max_request_body" | "sendfile_root" => {
+            crate::reader_front::parse_front_option(path, source, kind, key, kloc, vnode, options)?;
         }
         "gzip_level" => {
             require_kind(path, source, kloc, key, kind, &[LayerKind::Front, LayerKind::Compression])?;
             let n = prism_util::as_i64(vnode).filter(|&v| (0..=9).contains(&v)).ok_or_else(|| bad_loc(path, source, &vnode.location(), "E-LAYER-OPT", "`gzip_level:` expects an integer between 0 and 9"))?;
             options.insert(key.to_string(), n.to_string());
-        }
-        "enabled" => {
-            require_kind(path, source, kloc, key, kind, &[LayerKind::Front])?;
-            let value = match prism_util::as_bool(vnode) {
-                Some(flag) => flag.to_string(),
-                None => {
-                    let name = prism_util::as_symbol_or_string(vnode)
-                        .filter(|raw| !raw.trim().is_empty())
-                        .ok_or_else(|| bad_loc(path, source, &vnode.location(), "E-LAYER-OPT", "`enabled:` expects a boolean or a setting symbol such as `:front`"))?;
-                    format!("setting:{}", name.trim())
-                }
-            };
-            options.insert(key.to_string(), value);
         }
         "secs" => {
             require_kind(path, source, kloc, key, kind, &[LayerKind::Timeout])?;
@@ -333,7 +319,7 @@ fn parse_layer_option(
     Ok(())
 }
 
-fn require_kind(
+pub(crate) fn require_kind(
     path: &str,
     source: &str,
     kloc: &ruby_prism::Location<'_>,
@@ -348,7 +334,7 @@ fn require_kind(
     }
 }
 
-fn parse_bounded_int(
+pub(crate) fn parse_bounded_int(
     path: &str,
     source: &str,
     vnode: &ruby_prism::Node<'_>,
@@ -523,6 +509,9 @@ fn validate_layer_bounds(path: &str, layer: &TowerLayerSpec) -> Result<(), Compi
             validate_skip_paths(path, layer.line, "E-LAYER-OPT", layer.kind.as_dsl(), skip_raw)?;
         }
     }
+    if layer.kind == LayerKind::Front {
+        crate::reader_front::validate_front_bounds(path, layer)?;
+    }
     if layer.kind == LayerKind::Csrf {
         if let Some(env_name) = layer.options.get("secret_env") {
             if env_name.trim().is_empty() {
@@ -557,7 +546,7 @@ fn collect_block_call_nodes<'a>(
     Ok(out)
 }
 
-fn err_at_line(path: &str, line: usize, code: &str, msg: impl Into<String>) -> CompileError {
+pub(crate) fn err_at_line(path: &str, line: usize, code: &str, msg: impl Into<String>) -> CompileError {
     let l = line.max(1);
     CompileError::from_diagnostic(Diagnostic::at(
         path,
@@ -567,7 +556,7 @@ fn err_at_line(path: &str, line: usize, code: &str, msg: impl Into<String>) -> C
     ))
 }
 
-fn bad_loc(
+pub(crate) fn bad_loc(
     path: &str,
     source: &str,
     loc: &ruby_prism::Location<'_>,

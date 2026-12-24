@@ -7,7 +7,7 @@ export RUSTFLAGS
 
 R2R_FEATURES ?= full
 
-.PHONY: test test-fast check check-fast assemble-check loc-check scrub-check ct-verify alive2-zero image image-fips rust-check rust-check-web rust-gates-fast rust-test rust-test-laws rust-test-pkg rust-test-axum-unit rust-test-fast rust-build rust-build-web rust-build-cli
+.PHONY: test test-fast check check-fast assemble-check loc-check scrub-check ct-verify alive2-zero image image-fips rust-check rust-check-web rust-gates-fast rust-test rust-test-laws rust-test-pkg rust-test-axum-unit rust-test-clap-cli-selfhost rust-test-fast rust-build rust-build-web rust-build-cli
 
 test-fast:
 	cargo test -p r2r-cli --locked --test repo_hygiene_tests --test packaging_tests
@@ -58,6 +58,9 @@ rust-test-lib-%:
 
 rust-test-axum-unit:
 	cargo test --lib -p r2r-axum --locked $(if $(TEST),$(TEST))
+
+rust-test-clap-cli-selfhost:
+	cargo test -p r2r-clap -p r2r-cli --locked --test integration --test repo_hygiene_tests
 
 rust-test-record-password:
 	cargo test -p r2r-record --locked --test integration -- password_guardrail_record_tests

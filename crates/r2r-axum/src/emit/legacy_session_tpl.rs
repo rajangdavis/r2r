@@ -80,8 +80,10 @@ fn hex_decode(input: &str) -> Option<Vec<u8>> {
 
 fn hex_nib_char(nib: u8) -> char {
     let lo = nib & 0x0f;
-    let alpha = (9u8.wrapping_sub(lo)) >> 7;
-    (b'0' + lo + alpha * 39) as char
+    let diff = core::hint::black_box(9u8).wrapping_sub(lo);
+    let mask = core::hint::black_box((diff >> 7).wrapping_neg());
+    let byte = b'0'.wrapping_add(lo).wrapping_add(mask & 39);
+    (byte & 0x7f) as char
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

@@ -1,6 +1,9 @@
 #[path = "clap_tests.rs"]
 mod clap_tests;
 
+#[path = "phase_a_systems_cli_tests.rs"]
+mod phase_a_systems_cli_tests;
+
 #[path = "fips_manifest_tests.rs"]
 mod fips_manifest_tests;
 
@@ -36,3 +39,18 @@ mod t12_stdlib_tests;
 
 #[path = "r5a_cli_stdlib_tests.rs"]
 mod r5a_cli_stdlib_tests;
+
+#[path = "lang2_ergonomics_tests.rs"]
+mod lang2_ergonomics_tests;
+
+#[path = "borrow_params_tests.rs"]
+mod borrow_params_tests;
+
+#[path = "flat_root_cli_tests.rs"]
+mod flat_root_cli_tests;
+
+#[path = "short_h_tests.rs"]
+mod short_h_tests;
+
+#[path = "phase_b_systems_cli_tests.rs"]
+mod phase_b_systems_cli_tests;
