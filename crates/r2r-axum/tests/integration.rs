@@ -42,6 +42,8 @@ mod ct4c_secret_sinks_tests;
 mod digests_axum_tests;
 #[path = "dx_duration_web_tests.rs"]
 mod dx_duration_web_tests;
+#[forbid(unsafe_code)]
+mod ir_body_scan_e2e_tests;
 mod legacy_session_tests;
 mod lower_ir_tests;
 #[forbid(unsafe_code)]

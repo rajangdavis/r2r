@@ -53,7 +53,7 @@ pub fn validate_api_only(path: &str, ir: &AxumIr) -> Result<(), CompileError> {
     if let Some(ref fl) = ir.flash {
         return Err(line_err(path, fl.line, "E-API-ONLY-FLASH", "`set :api_only, true` forbids `flash` declarations"));
     }
-    if let Some(r) = ir.routes.iter().find(|r| r.body_source.contains("flash[") || r.body_source.contains("take_flash") || r.body_source.contains("flash_now(")) {
+    if let Some(r) = ir.routes.iter().find(|r| crate::ir_body_scan::body_uses_flash(&r.body_source)) {
         return Err(line_err(path, r.line, "E-API-ONLY-FLASH", "`set :api_only, true` forbids `flash` usage in routes"));
     }
     Ok(())

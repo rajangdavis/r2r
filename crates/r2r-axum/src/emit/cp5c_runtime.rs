@@ -312,8 +312,8 @@ pub fn emit_law_tests(ir: &AxumIr) -> String {
     if ir.needs_web_crypto() {
         out.push_str("    fn init_web_keys_for_laws() {\n        static INIT: std::sync::Once = std::sync::Once::new();\n        INIT.call_once(|| {\n            if std::env::var(\"SECRET_KEY_BASE\").is_err() { std::env::set_var(\"SECRET_KEY_BASE\", \"0123456789abcdef0123456789abcdef\"); }\n            let _ = web_runtime::init_web_keys();\n        });\n    }\n\n");
     }
-    out.push_str("    #[derive(Debug, Clone)]\n    pub struct LawResponse { pub status: u16, pub headers: axum::http::HeaderMap, pub body: String }\n\n");
-    out.push_str("    impl LawResponse {\n        pub fn header(&self, name: &str) -> Option<String> { self.headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string) }\n    }\n\n");
+    out.push_str("    #[allow(dead_code)]\n    #[derive(Debug, Clone)]\n    pub struct LawResponse { pub status: u16, pub headers: axum::http::HeaderMap, pub body: String }\n\n");
+    out.push_str("    #[allow(dead_code)]\n    impl LawResponse {\n        pub fn header(&self, name: &str) -> Option<String> { self.headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string) }\n    }\n\n");
     out.push_str("    async fn respond(method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> LawResponse {\n");
     if ir.needs_web_crypto() {
         out.push_str("        init_web_keys_for_laws();\n");
@@ -346,7 +346,7 @@ pub fn emit_law_tests(ir: &AxumIr) -> String {
     out.push_str("        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap_or_default();\n");
     out.push_str("        LawResponse { status, headers, body: String::from_utf8_lossy(&bytes).into_owned() }\n    }\n");
     for law in &ir.cp5c.laws {
-        let _ = writeln!(out, "\n    #[tokio::test]\n    async fn law_{}() {{\n        let _law_guard = LAW_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());", law.name);
+        let _ = writeln!(out, "\n    #[tokio::test]\n    #[allow(unused_variables)]\n    async fn law_{}() {{\n        let _law_guard = LAW_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());", law.name);
         for step in &law.steps {
             match step {
                 LawStep::Respond { var, method, path, headers, body, .. } => {

@@ -433,12 +433,12 @@ fn extract_etag(path: &str, line: usize, body: &str) -> Result<(String, Option<S
 fn decorate_route(path: &str, route: &mut crate::ir::RouteSpec, notice: &BTreeMap<String, String>, alert: &BTreeMap<String, String>, etags: &mut BTreeMap<String, String>, has_web_push: bool) -> Result<(), CompileError> {
     let mut body = route.body_source.clone();
     if !notice.is_empty() || !alert.is_empty() { body = resolve_flash_symbols(path, route.line, &body, notice, alert)?; }
-    body = body.replace("params.expect(", "expect_params(").replace("params.expect ", "expect_params ");
+    body = crate::ir_body_scan::rewrite_params_expect_calls(&body);
     let (body, etag) = extract_etag(path, route.line, &body)?;
     if let Some(tag) = etag {
         etags.insert(crate::ir_cp5c::Cp5cConfig::route_key(route.method, &route.path), tag);
     }
-    if !has_web_push && body.contains("web_push(") {
+    if !has_web_push && crate::ir_body_scan::body_uses_web_push(&body) {
         return Err(line_err(path, route.line, "E-CP5C-WEBPUSH", "`web_push(...)` requires a top-level `web_push subject: ...` declaration"));
     }
     route.body_source = body;

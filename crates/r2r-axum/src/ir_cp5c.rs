@@ -183,10 +183,5 @@ impl Cp5cConfig {
 
 /// True when a body source calls a CP5c route helper that needs `src/cp5c_rt.rs`.
 pub fn body_uses_cp5c_runtime(body: &str) -> bool {
-    body.contains("rate_limited?")
-        || body.contains("flash_now(")
-        || body.contains("webhook_post(")
-        || body.contains("web_push(")
-        || body.contains("params.expect(")
-        || body.contains("etag(")
+    crate::ir_body_scan::body_uses_cp5c_runtime(body)
 }

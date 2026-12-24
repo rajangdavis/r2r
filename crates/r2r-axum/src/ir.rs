@@ -496,8 +496,7 @@ impl AxumIr {
 
     pub fn route_uses_format_ext(&self, r: &RouteSpec) -> bool {
         self.format_extensions
-            || r.body_source.contains("request_format")
-            || r.body_source.contains("respond_to")
+            || crate::ir_body_scan::body_uses_format_ext(&r.body_source)
     }
 
     pub fn resolved_secret_env(&self) -> (&str, Option<&str>) {
@@ -533,27 +532,18 @@ impl AxumIr {
     /// True when the emitted crate needs `src/cp5c_rt.rs`.
     pub fn needs_cp5c_runtime(&self) -> bool { self.cp5c.needs_runtime() || self.cp5c_body_helpers() || !self.cp5c.etags.is_empty() }
     /// True when the emitted crate needs the `reqwest` HTTP client for `webhook_post`.
-    pub fn cp5c_needs_reqwest(&self) -> bool { self.routes.iter().any(|r| r.body_source.contains("webhook_post(")) || self.not_found.as_ref().is_some_and(|r| r.body_source.contains("webhook_post(")) }
+    pub fn cp5c_needs_reqwest(&self) -> bool {
+        self.routes.iter().any(|r| crate::ir_body_scan::body_uses_webhook_post(&r.body_source))
+            || self.not_found.as_ref().is_some_and(|r| crate::ir_body_scan::body_uses_webhook_post(&r.body_source))
+    }
 }
 
-/// Heuristic scan detecting cookie, session, or flash usage in a route body.
+/// AST-based scan detecting cookie, session, or flash usage in a route body.
 pub fn body_uses_web_crypto(body: &str) -> bool {
-    body.contains("cookie(")
-        || body.contains("set_cookie")
-        || body.contains("delete_cookie")
-        || body.contains("encrypted_cookie")
-        || body.contains("session[")
-        || body.contains("session.delete")
-        || body.contains("reset_session")
-        || body.contains("flash[")
-        || body.contains("take_flash")
-        || (body.contains("redirect_to") && (body.contains("notice:") || body.contains("alert:")))
+    crate::ir_body_scan::body_uses_web_crypto(body)
 }
 
-/// Heuristic scan detecting any web-runtime primitive in a route body.
+/// AST-based scan detecting any web-runtime primitive in a route body.
 pub fn body_uses_web_runtime(body: &str) -> bool {
-    body_uses_web_crypto(body)
-        || body.contains("request_upload")
-        || body.contains("request_format")
-        || body.contains("respond_to")
+    crate::ir_body_scan::body_uses_web_runtime(body)
 }

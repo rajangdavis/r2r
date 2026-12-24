@@ -3,6 +3,7 @@
 pub mod emit;
 pub mod ir;
 pub mod ir_assets;
+mod ir_body_scan;
 pub mod lint;
 pub mod ir_port;
 pub mod ir_controllers;

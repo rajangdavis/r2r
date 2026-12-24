@@ -5,6 +5,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
+#[path = "dev_port.rs"]
+mod dev_port;
+
 const WATCH_SKIP_DIRS: &[&str] = &[
     "target", "build", ".r2r-build", ".git", ".hg", ".svn",
     "node_modules", "vendor", "tmp", "storage", "log",
@@ -173,20 +176,6 @@ fn absolutize_bin(bin: &Path) -> PathBuf {
         .unwrap_or_else(|_| bin.to_path_buf())
 }
 
-fn dev_listen_addr() -> (String, String) {
-    let bind = std::env::var("BIND")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "127.0.0.1".to_string());
-    let port = std::env::var("PORT")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "3000".to_string());
-    (bind, port)
-}
-
 fn is_static_in_place_edit(
     watch_root: &Path,
     prev: &[(PathBuf, Option<SystemTime>, u64)],
@@ -211,7 +200,12 @@ fn is_static_in_place_edit(
     any_changed
 }
 
-fn build_dev_child_command(bin: &Path, run_dir: &Path, emit_dir: &Path) -> Command {
+fn build_dev_child_command(
+    bin: &Path,
+    run_dir: &Path,
+    emit_dir: &Path,
+    port_override: Option<u16>,
+) -> Command {
     let abs_bin = absolutize_bin(bin);
     let mut cmd = Command::new(&abs_bin);
     cmd.current_dir(run_dir)
@@ -220,14 +214,36 @@ fn build_dev_child_command(bin: &Path, run_dir: &Path, emit_dir: &Path) -> Comma
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    if let Some(p) = port_override {
+        cmd.env("PORT", p.to_string()).env_remove("HTTP_PORT");
+    }
     cmd
 }
 
-fn spawn_dev_child(bin: &Path, run_dir: &Path, emit_dir: &Path) -> Result<Child, String> {
-    let mut cmd = build_dev_child_command(bin, run_dir, emit_dir);
+fn spawn_dev_child(
+    bin: &Path,
+    run_dir: &Path,
+    emit_dir: &Path,
+    port_override: Option<u16>,
+) -> Result<Child, String> {
+    let mut cmd = build_dev_child_command(bin, run_dir, emit_dir, port_override);
     let prog = cmd.get_program().to_string_lossy().into_owned();
     cmd.spawn()
         .map_err(|e| format!("failed to spawn `{prog}`: {e}"))
+}
+
+fn log_port_fallback(listen: Option<&dev_port::DevListen>) {
+    if let Some(declared) = listen.and_then(|l| l.fallback_from) {
+        let l = listen.expect("fallback_from implies listen");
+        eprintln!("r2r dev: port {declared} is in use on {}; falling back to port {}", l.bind, l.port);
+    }
+}
+
+fn log_dev_running(pkg_name: &str, watch_root: &Path, listen: Option<&dev_port::DevListen>) {
+    match listen {
+        Some(l) => eprintln!("r2r dev: running {pkg_name} on http://{}:{} (watching {}; live public/ reload enabled)", l.bind, l.port, watch_root.display()),
+        None => eprintln!("r2r dev: running {pkg_name} (watching {})", watch_root.display()),
+    }
 }
 
 pub(crate) fn run_dev(file: &str, out: &str, release: bool) -> Result<String, String> {
@@ -238,10 +254,7 @@ pub(crate) fn run_dev(file: &str, out: &str, release: bool) -> Result<String, St
 
     let manifest_path = build_dir.join("Cargo.toml");
     if !manifest_path.is_file() {
-        return Err(format!(
-            "`r2r dev` requires a Cargo-emitting domain; {file} emitted artifacts only (see {})",
-            build_dir.display()
-        ));
+        return Err(format!("`r2r dev` requires a Cargo-emitting domain; {file} emitted artifacts only (see {})", build_dir.display()));
     }
     let cargo_toml = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
@@ -260,12 +273,11 @@ pub(crate) fn run_dev(file: &str, out: &str, release: bool) -> Result<String, St
     let entry_path = Path::new(file);
     let watch_root = resolve_watch_root(entry_path);
     let mut snapshot = snapshot_watch_tree(watch_root, entry_path, &build_dir);
-    let mut child: Option<Child> = Some(spawn_dev_child(&bin, watch_root, &build_dir)?);
-    let (bind, port) = dev_listen_addr();
-    eprintln!(
-        "r2r dev: running {pkg_name} on http://{bind}:{port} (watching {}; live public/ reload enabled)",
-        watch_root.display()
-    );
+    let listen = dev_port::resolve_from_env(&build_dir);
+    log_port_fallback(listen.as_ref());
+    let port_override = listen.as_ref().and_then(|l| l.env_override.then_some(l.port));
+    let mut child: Option<Child> = Some(spawn_dev_child(&bin, watch_root, &build_dir, port_override)?);
+    log_dev_running(&pkg_name, watch_root, listen.as_ref());
 
     loop {
         std::thread::sleep(Duration::from_millis(300));
@@ -297,14 +309,13 @@ pub(crate) fn run_dev(file: &str, out: &str, release: bool) -> Result<String, St
                         let _ = prev.kill();
                         let _ = prev.wait();
                     }
-                    match spawn_dev_child(&bin, watch_root, &build_dir) {
+                    let listen = dev_port::resolve_from_env(&build_dir);
+                    log_port_fallback(listen.as_ref());
+                    let port_override = listen.as_ref().and_then(|l| l.env_override.then_some(l.port));
+                    match spawn_dev_child(&bin, watch_root, &build_dir, port_override) {
                         Ok(c) => {
                             child = Some(c);
-                            let (bind, port) = dev_listen_addr();
-                            eprintln!(
-                                "r2r dev: running {pkg_name} on http://{bind}:{port} (watching {}; live public/ reload enabled)",
-                                watch_root.display()
-                            );
+                            log_dev_running(&pkg_name, watch_root, listen.as_ref());
                         }
                         Err(e) => eprintln!("r2r dev: {e}"),
                     }
@@ -401,6 +412,7 @@ mod tests {
             Path::new("rel/bin"),
             Path::new("app"),
             Path::new("rel/build/dev"),
+            None,
         );
         assert_eq!(cmd.get_current_dir(), Some(Path::new("app")));
         let emit_dir = cmd
@@ -478,5 +490,12 @@ mod tests {
             "run_dev must not force R2R_DEV_FEATURE_SUPERSET on"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_dev_child_command_applies_port_override() {
+        let cmd = build_dev_child_command(Path::new("rel/bin"), Path::new("app"), Path::new("rel/build/dev"), Some(8099));
+        assert_eq!(cmd.get_envs().find(|(k, _)| *k == OsStr::new("PORT")).and_then(|(_, v)| v), Some(OsStr::new("8099")));
+        assert_eq!(cmd.get_envs().find(|(k, _)| *k == OsStr::new("HTTP_PORT")), Some((OsStr::new("HTTP_PORT"), None)));
     }
 }
