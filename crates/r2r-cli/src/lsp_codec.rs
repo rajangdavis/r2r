@@ -195,7 +195,14 @@ pub struct SemanticToken {
 /// Sort, filter zero-length/overlapping tokens, and emit LSP 5-tuple delta data.
 pub fn encode_semantic_tokens(tokens: &[SemanticToken]) -> Vec<u32> {
     let mut sorted: Vec<SemanticToken> = tokens.iter().copied().filter(|t| t.len_utf16 > 0).collect();
-    sorted.sort_by_key(|t| (t.line, t.start_utf16, t.len_utf16, t.token_type, t.modifiers));
+    let token_key = |t: &SemanticToken| (t.line, t.start_utf16, t.len_utf16, t.token_type, t.modifiers);
+    if sorted.len() == 2 {
+        if token_key(&sorted[1]) < token_key(&sorted[0]) {
+            sorted.swap(0, 1);
+        }
+    } else if sorted.len() > 2 {
+        sorted.sort_by_key(|t| token_key(t));
+    }
 
     let mut data = Vec::with_capacity(sorted.len() * 5);
     let mut prev_line = 0u32;

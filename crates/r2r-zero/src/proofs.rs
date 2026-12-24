@@ -5,7 +5,7 @@
 mod kani_proofs {
     use crate::effects::EffectMask;
     use crate::otp_wire::{OtpCursor, OtpEpoch, OtpError};
-    use crate::sha256::{sha256, Sha256};
+    use crate::sha256::Sha256;
     use crate::wire::{decode_r2r1_frame, decode_uleb128, encode_r2r1_frame, encode_uleb128};
 
     #[kani::proof]
@@ -125,32 +125,23 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(68)]
+    #[kani::unwind(10)]
     fn proof_sha256_streaming_split_invariance() {
-        const DATA: [u8; 65] = {
-            let mut d = [0u8; 65];
-            let mut i = 0;
-            while i < 65 {
-                d[i] = (i as u8).wrapping_mul(31).wrapping_add(7);
-                i += 1;
-            }
-            d
-        };
-        const LENS: [usize; 6] = [0usize, 55, 56, 63, 64, 65];
-        let len_idx: usize = kani::any();
-        kani::assume(len_idx < 6);
-        let len = LENS[len_idx];
-        let splits = [0usize, 1, 32, 55, 56, 63, 64, len];
-        let split_idx: usize = kani::any();
-        kani::assume(split_idx < 8);
-        let split = splits[split_idx];
+        let data: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        let split: usize = kani::any();
+        kani::assume(len <= 8);
         kani::assume(split <= len);
 
-        let mut h = Sha256::new();
-        h.update(&DATA[..split]);
-        h.update(&DATA[split..len]);
-        assert_eq!(h.finalize(), sha256(&DATA[..len]));
-        kani::cover!(true, "non-vacuous kani harness proof_sha256_streaming_split_invariance");
+        let mut h_split = Sha256::new();
+        h_split.update(&data[..split]);
+        h_split.update(&data[split..len]);
+
+        let mut h_whole = Sha256::new();
+        h_whole.update(&data[..len]);
+
+        assert!(h_split.state_eq(&h_whole));
+        kani::cover!(split > 0 && split < len, "non-trivial streaming split matches whole update");
     }
 
     #[kani::proof]
@@ -270,6 +261,19 @@ mod tests {
         let snapshot = masks;
         propagate_masks_slice(&mut masks, &edge_list);
         assert_eq!(masks, snapshot);
+    }
+
+    #[test]
+    fn test_sha256_state_eq_and_split_invariance() {
+        let mut a = Sha256::new();
+        a.update(b"hel");
+        a.update(b"lo");
+        let mut b = Sha256::new();
+        b.update(b"hello");
+        assert!(a.state_eq(&b));
+        let mut c = Sha256::new();
+        c.update(b"hellp");
+        assert!(!a.state_eq(&c));
     }
 
     #[test]

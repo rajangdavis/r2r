@@ -112,6 +112,18 @@ impl Sha256 {
     }
 }
 
+impl Sha256 {
+    /// Exact internal-state equality (two hashers with identical state, buffered
+    /// prefix bytes, and byte count are guaranteed to produce identical digests).
+    #[cfg(any(test, kani))]
+    pub(crate) fn state_eq(&self, other: &Self) -> bool {
+        self.state == other.state
+            && self.buf_len == other.buf_len
+            && self.total_bytes == other.total_bytes
+            && self.buf[..self.buf_len] == other.buf[..other.buf_len]
+    }
+}
+
 impl Default for Sha256 {
     fn default() -> Self {
         Self::new()
