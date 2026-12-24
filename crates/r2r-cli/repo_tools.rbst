@@ -1,7 +1,7 @@
 # typed: true
 # Zero-Ruby repository hygiene and release packaging CLI compiled by r2r-clap.
 
-cli "r2r-repo", version: "0.2.0", about: "Zero-Ruby r2r repository hygiene and release packaging CLI" do
+cli "r2r-repo", version: "0.2.1", about: "Zero-Ruby r2r repository hygiene and release packaging CLI" do
   set :rust, :none
 
   args :RenderPackagesArgs do

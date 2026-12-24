@@ -1,7 +1,7 @@
 # typed: true
 # Self-hosted r2r CLI specification compiled by r2r-clap.
 
-cli "r2r", version: "0.2.0", about: "Ruby* (.rbst) to Rust compiler toolchain" do
+cli "r2r", version: "0.2.1", about: "Ruby* (.rbst) to Rust compiler toolchain" do
   rust_item "mod ct_verify_cmd;\nmod doctor_provenance;\nmod inspect_expand;\nmod lock_cmd;\nmod lsp;\nmod proof_cache;\nmod regressions;\nmod report;\nmod runner;\nmod runtime;\nmod sim_cmd;\nmod superpowers;\nmod templates;\nmod tier0;\nmod tier0_web;\nuse ct_verify_cmd::*;\nuse inspect_expand::*;\nuse lock_cmd::*;\nuse report::*;\nuse runner::*;\nuse runtime::*;\nuse sim_cmd::*;\nuse superpowers::*;\nuse tier0::*;\nuse tier0_web::*;"
 
   rust_fn :run_check, args: %i[string string bool bool bool bool], returns: :string, fallible: true

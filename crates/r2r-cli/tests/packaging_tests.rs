@@ -426,7 +426,7 @@ fn verify_cli_version_matches_repo_and_rejects_mismatch() {
     let root = repo_root();
     let root_s = root.to_str().unwrap();
 
-    for v in ["0.2.0", "v0.2.0"] {
+    for v in ["0.2.1", "v0.2.1"] {
         let (code, out, err) = run_r2r_repo(&[
             "render-packages",
             "--version", v,
@@ -434,7 +434,7 @@ fn verify_cli_version_matches_repo_and_rejects_mismatch() {
             "--repo-root", root_s,
         ]);
         assert_eq!(code, 0, "--verify-cli-version {v} failed: out={out} err={err}");
-        assert!(out.contains("0.2.0 verified"), "out={out}");
+        assert!(out.contains("0.2.1 verified"), "out={out}");
     }
 
     let (code, _out, err) = run_r2r_repo(&[
@@ -445,9 +445,9 @@ fn verify_cli_version_matches_repo_and_rejects_mismatch() {
     ]);
     assert_ne!(code, 0, "expected --verify-cli-version 9.9.9 to fail");
     assert!(err.contains("CLI version drift"), "err={err}");
-    assert!(err.contains("crates/r2r-cli/Cargo.toml=0.2.0"), "err={err}");
-    assert!(err.contains("crates/r2r-cli/cli.rbst=0.2.0"), "err={err}");
-    assert!(err.contains("crates/r2r-cli/src/main.rs=0.2.0"), "err={err}");
+    assert!(err.contains("crates/r2r-cli/Cargo.toml=0.2.1"), "err={err}");
+    assert!(err.contains("crates/r2r-cli/cli.rbst=0.2.1"), "err={err}");
+    assert!(err.contains("crates/r2r-cli/src/main.rs=0.2.1"), "err={err}");
 
     // Without --version, --verify-cli-version auto-reads Cargo.toml and verifies cli.rbst + main.rs.
     let (code, out, err) = run_r2r_repo(&[
@@ -456,7 +456,7 @@ fn verify_cli_version_matches_repo_and_rejects_mismatch() {
         "--repo-root", root_s,
     ]);
     assert_eq!(code, 0, "--verify-cli-version without --version failed: out={out} err={err}");
-    assert!(out.contains("0.2.0 verified"), "out={out}");
+    assert!(out.contains("0.2.1 verified"), "out={out}");
 
     // Without --version and without --verify-cli-version, render-packages must fail closed.
     let (code, _out, err) = run_r2r_repo(&[
@@ -469,7 +469,7 @@ fn verify_cli_version_matches_repo_and_rejects_mismatch() {
     // With --checksums and --verify-cli-version, --version is still required fail-closed.
     let tmp = temp_dir("verify-cli-needs-ver-with-sums");
     let sums_file = tmp.join("SHA256SUMS");
-    write_valid_checksums(&sums_file, "0.2.0", true);
+    write_valid_checksums(&sums_file, "0.2.1", true);
     let (code, _out, err) = run_r2r_repo(&[
         "render-packages",
         "--verify-cli-version",

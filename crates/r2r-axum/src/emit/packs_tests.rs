@@ -85,6 +85,8 @@ end
 
     assert!(main_rs.contains("mod services;"));
     assert!(services_rs.contains("pub struct ServiceError"));
+    assert!(services_rs.contains("if input.account_id <= 0i64 {"));
+    assert!(!services_rs.contains("if (input.account_id <= 0i64)"));
     assert!(services_rs.contains("pub struct CreateInvoiceInput"));
     assert!(services_rs.contains("pub async fn create_invoice(state: &AppState, input: CreateInvoiceInput) -> Result<String, ServiceError>"));
     assert!(services_rs.contains("pub async fn charge_card(_state: &AppState, input: ChargeCardInput) -> Result<String, ServiceError>"));
@@ -459,4 +461,36 @@ end
 }"));
     assert!(services_rs.contains("crate::db::insert_invoice(&state.db, &crate::db::InsertInvoiceParams { amount_cents: input.amount_cents }).await"));
     assert!(files["src/routes.rs"].contains("crate::services::AppState::new(db.clone())"));
+}
+
+#[test]
+fn strip_outer_parens_handles_single_nested_and_multi_group_safely() {
+    use crate::emit::services::strip_outer_parens;
+    assert_eq!(strip_outer_parens("(a <= 0)"), "a <= 0");
+    assert_eq!(strip_outer_parens("((a <= 0))"), "a <= 0");
+    assert_eq!(strip_outer_parens("(a <= 0) || (b > 5)"), "(a <= 0) || (b > 5)");
+    assert_eq!(strip_outer_parens("((a <= 0) || (b > 5))"), "(a <= 0) || (b > 5)");
+    assert_eq!(strip_outer_parens("(s == \")\")"), "s == \")\"");
+
+    let src = r#"
+application "paren_check" do
+  pack :ops do
+    exports [:CheckPair]
+    service :CheckPair do
+      input :a, :i64
+      input :b, :i64
+      output :string
+      call do
+        fail! :bad_pair, "invalid" if (a <= 0) || (b > 5)
+        "ok"
+      end
+    end
+  end
+end
+"#;
+    let ir = compile("paren_check.rbst", src).expect("paren_check should compile");
+    let files = emit_files(&ir);
+    let services_rs = files.get("src/services.rs").expect("services.rs should be emitted");
+    assert!(services_rs.contains("if ((input.a <= 0i64)) || ((input.b > 5i64)) {") || services_rs.contains("if (input.a <= 0i64) || (input.b > 5i64) {"));
+    assert!(!services_rs.contains("if ((input.a <= 0i64) || (input.b > 5i64))"));
 }

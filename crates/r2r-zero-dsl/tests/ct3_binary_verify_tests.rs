@@ -58,7 +58,7 @@ const TARGET_A_LOCK: &str = r#"version = 4
 
 [[package]]
 name = "r2r-zero"
-version = "0.2.0"
+version = "{{R2R_ZERO_VERSION}}"
 
 [[package]]
 name = "sokuryu_auth"
@@ -342,7 +342,8 @@ name = \"target_a\"
 path = \"src/bin/target_a.rs\"
 ");
     std::fs::write(dir.0.join("Cargo.toml"), &cargo_toml).expect("write Cargo.toml");
-    std::fs::write(dir.0.join("Cargo.lock"), TARGET_A_LOCK).expect("write Cargo.lock");
+    let target_a_lock = TARGET_A_LOCK.replace("{{R2R_ZERO_VERSION}}", env!("CARGO_PKG_VERSION"));
+    std::fs::write(dir.0.join("Cargo.lock"), target_a_lock).expect("write Cargo.lock");
 
     let clean_lib_rs = expose_crypto_internals_for_bin(&files["src/lib.rs"]);
     std::fs::write(dir.0.join("src/lib.rs"), &clean_lib_rs).expect("write src/lib.rs");

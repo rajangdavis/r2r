@@ -286,10 +286,10 @@ fn native_doctor_packs_new_domains_and_version() {
     // Version
     let (code, out, err) = run_r2r(&["version"], &no_rb, &[]);
     assert_eq!(code, 0, "stderr={err}");
-    assert_eq!(out, "r2r 0.2.0 (native)\n");
+    assert_eq!(out, "r2r 0.2.1 (native)\n");
     let (code, flag_out, flag_err) = run_r2r(&["--version"], &no_rb, &[]);
     assert_eq!(code, 0, "stderr={flag_err}");
-    assert!(flag_out.contains("0.2.0"), "flag_out={flag_out}");
+    assert!(flag_out.contains("0.2.1"), "flag_out={flag_out}");
 }
 
 #[test]
@@ -507,7 +507,7 @@ fn lsp_stdio_flag_handshake_and_version() {
     }
     assert_eq!(frames.len(), 2, "expected init + shutdown frames: {frames:?}");
     assert_eq!(frames[0]["result"]["serverInfo"]["name"], "r2r-lsp");
-    assert_eq!(frames[0]["result"]["serverInfo"]["version"], "0.2.0");
+    assert_eq!(frames[0]["result"]["serverInfo"]["version"], "0.2.1");
     assert_eq!(frames[1]["id"], 2);
 }
 

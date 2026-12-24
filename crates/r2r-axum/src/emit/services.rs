@@ -279,6 +279,7 @@ fn lower_svc_stmt(
     }
     if let Some(if_n) = node.as_if_node() {
         let (cond, _) = lower_svc_expr(ctx, &if_n.predicate())?;
+        let cond = strip_outer_parens(&cond);
         let _ = writeln!(out, "{pad}if {cond} {{");
         if let Some(stmts) = if_n.statements() {
             for s in stmts.body().iter() {
@@ -302,6 +303,7 @@ fn lower_svc_stmt(
     }
     if let Some(un_n) = node.as_unless_node() {
         let (cond, _) = lower_svc_expr(ctx, &un_n.predicate())?;
+        let cond = strip_outer_parens(&cond);
         let _ = writeln!(out, "{pad}if !({cond}) {{");
         if let Some(stmts) = un_n.statements() {
             for s in stmts.body().iter() {
@@ -314,6 +316,32 @@ fn lower_svc_stmt(
     let (expr, _) = lower_svc_expr(ctx, node)?;
     let _ = writeln!(out, "{pad}let _ = {expr};");
     Some(())
+}
+
+pub(crate) fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let bytes = s.as_bytes();
+        if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+            return s;
+        }
+        let (mut depth, mut in_str, mut escaped, mut wraps_all) = (0usize, false, false, true);
+        for (i, &b) in bytes.iter().enumerate() {
+            if in_str {
+                if escaped { escaped = false; } else if b == b'\\' { escaped = true; } else if b == b'"' { in_str = false; }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < bytes.len() { wraps_all = false; break; }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 { s = &s[1..s.len() - 1]; } else { return s; }
+    }
 }
 
 fn try_lower_fail_stmt(ctx: &mut SvcLowerCtx<'_>, node: &ruby_prism::Node<'_>, indent: usize) -> Option<String> {

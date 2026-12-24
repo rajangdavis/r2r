@@ -456,7 +456,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "r2r-audio"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -466,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-axum"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "r2r-html",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-clap"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "r2r-hyper",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "proptest",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-compose"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "r2r-ir",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-laws",
  "r2r-zero",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-dsp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-fframes"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "r2r-glsl",
@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-glsl"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-gpui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-html"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "r2r-i18n",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-hyper"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-i18n"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "serde",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-ir"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-zero",
  "serde",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-jiff"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "r2r-ir",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-jobs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-laws"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-zero",
  "serde",
@@ -661,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-midir"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-nsh"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-otel"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "r2r-zero",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-ratatui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-record"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "ruby-prism",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-rmcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "r2r-ir",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-slm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "r2r-glsl",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-sql"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "r2r-record",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "r2r-tower"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "r2r-jiff",
@@ -760,14 +760,14 @@ dependencies = [
 
 [[package]]
 name = "r2r-zero"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "loom",
 ]
 
 [[package]]
 name = "r2r-zero-dsl"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "r2r-core",
  "r2r-ir",
