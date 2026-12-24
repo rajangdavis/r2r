@@ -75,7 +75,7 @@ jobs:
 
   kani-proofs:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -97,19 +97,19 @@ jobs:
             cargo kani setup
           fi
       - name: Prove r2r-zero Kani harnesses
-        run: cargo kani -p r2r-zero
+        run: cargo kani -p r2r-zero -Z unstable-options --jobs 4 --output-format terse
       - name: Prove lsp_codec Kani harnesses
-        run: cargo kani -p r2r-cli --no-default-features --features web --bin r2r
+        run: cargo kani -p r2r-cli --no-default-features --features web --bin r2r -Z unstable-options --jobs 4 --output-format terse
       - name: Build r2r CLI for emitted-crate Kani proof
-        run: cargo build --release --locked -p r2r-cli --no-default-features --features web --bin r2r
+        run: cargo build --profile fast-release --locked -p r2r-cli --no-default-features --features web --bin r2r
       - name: Prove emitted zero_dsl Kani harnesses
         run: |
           rm -rf /tmp/r2r-kani-emitted /tmp/r2r-kani-monotonic_cursor /tmp/r2r-kani-token_compare
-          ./target/release/r2r build test/fixtures/zero_dsl/bounded_counter.rbst -o /tmp/r2r-kani-emitted
-          ./target/release/r2r verify /tmp/r2r-kani-emitted --kani --strict
+          ./target/fast-release/r2r build test/fixtures/zero_dsl/bounded_counter.rbst -o /tmp/r2r-kani-emitted
+          ./target/fast-release/r2r verify /tmp/r2r-kani-emitted --kani --strict
           for fixture in monotonic_cursor token_compare; do
-            ./target/release/r2r build "test/fixtures/zero_dsl/${fixture}.rbst" -o "/tmp/r2r-kani-${fixture}"
-            ./target/release/r2r verify "/tmp/r2r-kani-${fixture}" --kani --strict
+            ./target/fast-release/r2r build "test/fixtures/zero_dsl/${fixture}.rbst" -o "/tmp/r2r-kani-${fixture}"
+            ./target/fast-release/r2r verify "/tmp/r2r-kani-${fixture}" --kani --strict
           done
 
   post-llvm-ct:

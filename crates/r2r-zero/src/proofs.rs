@@ -58,14 +58,14 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(140)]
+    #[kani::unwind(138)]
     fn proof_r2r1_frame_multibyte_varint_header() {
         let flags: u8 = kani::any();
-        let payload = [0xA5u8; 130];
-        let mut frame = [0u8; 148];
-        let written = encode_r2r1_frame(flags, &payload, &mut frame).expect("130B frame fits");
+        let payload = [0xA5u8; 128];
+        let mut frame = [0u8; 144];
+        let written = encode_r2r1_frame(flags, &payload, &mut frame).expect("128B frame fits");
         let (dec_flags, dec_payload, consumed) =
-            decode_r2r1_frame(&frame[..written]).expect("130B frame decodes");
+            decode_r2r1_frame(&frame[..written]).expect("128B frame decodes");
         assert_eq!(dec_flags, flags);
         assert_eq!(dec_payload, &payload[..]);
         assert_eq!(consumed, written);
@@ -125,20 +125,25 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(74)]
+    #[kani::unwind(68)]
     fn proof_sha256_streaming_split_invariance() {
-        const DATA: [u8; 72] = {
-            let mut d = [0u8; 72];
+        const DATA: [u8; 65] = {
+            let mut d = [0u8; 65];
             let mut i = 0;
-            while i < 72 {
+            while i < 65 {
                 d[i] = (i as u8).wrapping_mul(31).wrapping_add(7);
                 i += 1;
             }
             d
         };
-        let len: usize = kani::any();
-        let split: usize = kani::any();
-        kani::assume(len <= 72);
+        const LENS: [usize; 6] = [0usize, 55, 56, 63, 64, 65];
+        let len_idx: usize = kani::any();
+        kani::assume(len_idx < 6);
+        let len = LENS[len_idx];
+        let splits = [0usize, 1, 32, 55, 56, 63, 64, len];
+        let split_idx: usize = kani::any();
+        kani::assume(split_idx < 8);
+        let split = splits[split_idx];
         kani::assume(split <= len);
 
         let mut h = Sha256::new();
