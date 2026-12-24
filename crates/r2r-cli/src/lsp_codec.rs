@@ -270,7 +270,7 @@ pub fn decode_delta_tuple(prev_line: &mut u32, prev_start: &mut u32, chunk: [u32
 }
 
 /// Inverse decoder for LSP `semanticTokens/full` 5-tuple delta arrays.
-#[cfg(any(test, kani))]
+#[cfg(test)]
 pub fn decode_semantic_tokens(data: &[u32]) -> Vec<SemanticToken> {
     let mut out = Vec::with_capacity(data.len() / 5);
     let mut prev_line = 0u32;
@@ -304,6 +304,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(32)]
     fn kani_lifecycle_exit_code_iff_shutdown() {
         let start_init: bool = kani::any();
         let do_shutdown: bool = kani::any();
@@ -348,6 +349,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(32)]
     fn kani_lifecycle_rejects_pre_init_requests() {
         let choice: u8 = kani::any();
         kani::assume(choice < 4);

@@ -289,7 +289,7 @@ pub(super) fn execute_kani_harness(
         p
     };
     if harness_names.len() <= 1 {
-        let (status, msg) = run_single_kani_cmd(&work_dir, &[]);
+        let (status, msg) = run_single_kani_cmd(&work_dir, &["--default-unwind", "40"]);
         if status != KaniRunStatus::Proved {
             return (status, msg);
         }
@@ -303,11 +303,9 @@ pub(super) fn execute_kani_harness(
         }
         return (KaniRunStatus::Proved, note);
     }
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(uncached.len())
-        .max(1);
+    // Run Kani harnesses sequentially within a shared work_dir to avoid Cargo
+    // target-dir lock contention and multi-process CBMC OOMs on CI runners.
+    let workers = 1usize;
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let failure: std::sync::Mutex<Option<(KaniRunStatus, String)>> = std::sync::Mutex::new(None);
     std::thread::scope(|scope| {
@@ -321,7 +319,7 @@ pub(super) fn execute_kani_harness(
                     break;
                 }
                 let (ref name, ref key) = uncached[pos];
-                let (status, msg) = run_single_kani_cmd(&work_dir, &["--harness", name]);
+                let (status, msg) = run_single_kani_cmd(&work_dir, &["--default-unwind", "40", "--harness", name]);
                 if status == KaniRunStatus::Proved {
                     if !no_cache {
                         let note = format!("[kani] status=proved; harness={name}");
