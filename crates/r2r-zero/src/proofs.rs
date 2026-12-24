@@ -125,7 +125,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(66)]
     fn proof_sha256_streaming_split_invariance() {
         let data: [u8; 8] = kani::any();
         let len: usize = kani::any();

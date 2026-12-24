@@ -194,14 +194,24 @@ pub struct SemanticToken {
 
 /// Sort, filter zero-length/overlapping tokens, and emit LSP 5-tuple delta data.
 pub fn encode_semantic_tokens(tokens: &[SemanticToken]) -> Vec<u32> {
-    let mut sorted: Vec<SemanticToken> = tokens.iter().copied().filter(|t| t.len_utf16 > 0).collect();
-    let token_key = |t: &SemanticToken| (t.line, t.start_utf16, t.len_utf16, t.token_type, t.modifiers);
-    if tokens.len() <= 2 {
-        if sorted.len() == 2 && token_key(&sorted[1]) < token_key(&sorted[0]) {
-            sorted.swap(0, 1);
+    let mut sorted: Vec<SemanticToken> = Vec::with_capacity(tokens.len());
+    for &t in tokens {
+        if t.len_utf16 > 0 {
+            sorted.push(t);
         }
-    } else {
-        sorted.sort_by_key(|t| token_key(t));
+    }
+    let token_key = |t: &SemanticToken| (t.line, t.start_utf16, t.len_utf16, t.token_type, t.modifiers);
+    let mut i = 1;
+    while i < sorted.len() {
+        let cur = sorted[i];
+        let cur_key = token_key(&cur);
+        let mut j = i;
+        while j > 0 && token_key(&sorted[j - 1]) > cur_key {
+            sorted[j] = sorted[j - 1];
+            j -= 1;
+        }
+        sorted[j] = cur;
+        i += 1;
     }
 
     let mut data = Vec::with_capacity(sorted.len() * 5);
@@ -344,7 +354,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(6)]
     fn kani_semantic_token_delta_roundtrip_two_tokens() {
         let l1: u32 = kani::any();
         let s1: u32 = kani::any();
