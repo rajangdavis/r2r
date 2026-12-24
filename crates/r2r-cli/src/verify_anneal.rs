@@ -379,9 +379,16 @@ pub(super) fn build_pcc_ledger(
     }
 }
 
+fn has_unsatisfiable_cover_property(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.contains("UNSATISFIABLE") && !trimmed.starts_with("SAT checker:")
+    })
+}
+
 pub(super) fn parse_kani_output_vacuity(stdout: &str, stderr: &str) -> Result<(), String> {
     let combined = format!("{stdout}\n{stderr}");
-    if combined.contains("UNSATISFIABLE") {
+    if has_unsatisfiable_cover_property(&combined) {
         return Err("cargo-kani reported UNSATISFIABLE cover property (vacuous proof)".to_string());
     }
     if has_zero_cover_properties(&combined) {
@@ -447,6 +454,8 @@ mod tests {
 
     #[test]
     fn kani_output_rejects_unsatisfiable_zero_cover_and_zero_harnesses() {
+        let cbmc_sat_ok = "Running CBMC...\nSAT checker: instance is UNSATISFIABLE\n ** 1 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n";
+        assert!(parse_kani_output_vacuity(cbmc_sat_ok, "").is_ok());
         let unsat = "Checking harness kani_vac...\nStatus: UNSATISFIABLE\nVERIFICATION:- SUCCESSFUL\n";
         assert!(parse_kani_output_vacuity(unsat, "").is_err());
 

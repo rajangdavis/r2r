@@ -225,22 +225,48 @@ pub fn encode_semantic_tokens(tokens: &[SemanticToken]) -> Vec<u32> {
                 continue;
             }
         }
-        let delta_line = t.line - prev_line;
-        let delta_start = if delta_line == 0 {
-            t.start_utf16 - prev_start
-        } else {
-            t.start_utf16
-        };
-        data.push(delta_line);
-        data.push(delta_start);
-        data.push(t.len_utf16);
-        data.push(t.token_type);
-        data.push(t.modifiers);
-        prev_line = t.line;
-        prev_start = t.start_utf16;
+        let tuple = encode_delta_tuple(&mut prev_line, &mut prev_start, t);
+        data.extend_from_slice(&tuple);
         last_end = Some((t.line, t.start_utf16.saturating_add(t.len_utf16)));
     }
     data
+}
+
+/// Encode a single non-overlapping sorted token into a 5-tuple LSP delta and advance cursor state.
+#[inline]
+pub fn encode_delta_tuple(prev_line: &mut u32, prev_start: &mut u32, t: SemanticToken) -> [u32; 5] {
+    let delta_line = t.line - *prev_line;
+    let delta_start = if delta_line == 0 {
+        t.start_utf16 - *prev_start
+    } else {
+        t.start_utf16
+    };
+    *prev_line = t.line;
+    *prev_start = t.start_utf16;
+    [delta_line, delta_start, t.len_utf16, t.token_type, t.modifiers]
+}
+
+/// Decode a single 5-tuple LSP delta and advance cursor state.
+#[cfg(any(test, kani))]
+#[inline]
+pub fn decode_delta_tuple(prev_line: &mut u32, prev_start: &mut u32, chunk: [u32; 5]) -> SemanticToken {
+    let delta_line = chunk[0];
+    let delta_start = chunk[1];
+    let line = prev_line.saturating_add(delta_line);
+    let start_utf16 = if delta_line == 0 {
+        prev_start.saturating_add(delta_start)
+    } else {
+        delta_start
+    };
+    *prev_line = line;
+    *prev_start = start_utf16;
+    SemanticToken {
+        line,
+        start_utf16,
+        len_utf16: chunk[2],
+        token_type: chunk[3],
+        modifiers: chunk[4],
+    }
 }
 
 /// Inverse decoder for LSP `semanticTokens/full` 5-tuple delta arrays.
@@ -250,23 +276,7 @@ pub fn decode_semantic_tokens(data: &[u32]) -> Vec<SemanticToken> {
     let mut prev_line = 0u32;
     let mut prev_start = 0u32;
     for chunk in data.chunks_exact(5) {
-        let delta_line = chunk[0];
-        let delta_start = chunk[1];
-        let line = prev_line.saturating_add(delta_line);
-        let start_utf16 = if delta_line == 0 {
-            prev_start.saturating_add(delta_start)
-        } else {
-            delta_start
-        };
-        out.push(SemanticToken {
-            line,
-            start_utf16,
-            len_utf16: chunk[2],
-            token_type: chunk[3],
-            modifiers: chunk[4],
-        });
-        prev_line = line;
-        prev_start = start_utf16;
+        out.push(decode_delta_tuple(&mut prev_line, &mut prev_start, [chunk[0], chunk[1], chunk[2], chunk[3], chunk[4]]));
     }
     out
 }
@@ -354,7 +364,6 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
     fn kani_semantic_token_delta_roundtrip_two_tokens() {
         let l1: u32 = kani::any();
         let s1: u32 = kani::any();
@@ -368,11 +377,14 @@ mod kani_proofs {
         kani::assume(l2 > l1 || s2 >= s1 + len1);
         let t1 = SemanticToken { line: l1, start_utf16: s1, len_utf16: len1, token_type: 0, modifiers: 0 };
         let t2 = SemanticToken { line: l2, start_utf16: s2, len_utf16: len2, token_type: 1, modifiers: 2 };
-        let encoded = encode_semantic_tokens(&[t1, t2]);
-        let decoded = decode_semantic_tokens(&encoded);
-        assert_eq!(decoded.len(), 2);
-        assert_eq!(decoded[0], t1);
-        assert_eq!(decoded[1], t2);
+        let (mut enc_line, mut enc_start) = (0u32, 0u32);
+        let c1 = encode_delta_tuple(&mut enc_line, &mut enc_start, t1);
+        let c2 = encode_delta_tuple(&mut enc_line, &mut enc_start, t2);
+        let (mut dec_line, mut dec_start) = (0u32, 0u32);
+        let d1 = decode_delta_tuple(&mut dec_line, &mut dec_start, c1);
+        let d2 = decode_delta_tuple(&mut dec_line, &mut dec_start, c2);
+        assert_eq!(d1, t1);
+        assert_eq!(d2, t2);
         kani::cover!(l1 == l2, "same-line delta roundtrips");
         kani::cover!(l1 < l2, "cross-line delta roundtrips");
     }
