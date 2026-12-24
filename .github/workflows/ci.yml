@@ -97,9 +97,7 @@ jobs:
             cargo kani setup
           fi
       - name: Prove r2r-zero Kani harnesses
-        run: cargo kani -p r2r-zero -Z unstable-options --jobs 4 --output-format terse
-      - name: Prove lsp_codec Kani harnesses
-        run: cargo kani -p r2r-cli --no-default-features --features web --bin r2r -Z unstable-options --jobs 4 --output-format terse
+        run: cargo kani -p r2r-zero --output-format terse
       - name: Build r2r CLI for emitted-crate Kani proof
         run: cargo build --profile fast-release --locked -p r2r-cli --no-default-features --features web --bin r2r
       - name: Prove emitted zero_dsl Kani harnesses
@@ -111,6 +109,32 @@ jobs:
             ./target/fast-release/r2r build "test/fixtures/zero_dsl/${fixture}.rbst" -o "/tmp/r2r-kani-${fixture}"
             ./target/fast-release/r2r verify "/tmp/r2r-kani-${fixture}" --kani --strict
           done
+
+  kani-lsp-proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-verifier-0.61-${{ runner.os }}
+      - name: Install or verify Kani toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier --version 0.61.0
+            cargo kani setup
+          fi
+      - name: Prove lsp_codec Kani harnesses
+        run: cargo kani -p r2r-cli --no-default-features --features web --bin r2r --output-format terse
 
   post-llvm-ct:
     runs-on: ubuntu-24.04
