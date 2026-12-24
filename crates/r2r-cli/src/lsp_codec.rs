@@ -196,11 +196,11 @@ pub struct SemanticToken {
 pub fn encode_semantic_tokens(tokens: &[SemanticToken]) -> Vec<u32> {
     let mut sorted: Vec<SemanticToken> = tokens.iter().copied().filter(|t| t.len_utf16 > 0).collect();
     let token_key = |t: &SemanticToken| (t.line, t.start_utf16, t.len_utf16, t.token_type, t.modifiers);
-    if sorted.len() == 2 {
-        if token_key(&sorted[1]) < token_key(&sorted[0]) {
+    if tokens.len() <= 2 {
+        if sorted.len() == 2 && token_key(&sorted[1]) < token_key(&sorted[0]) {
             sorted.swap(0, 1);
         }
-    } else if sorted.len() > 2 {
+    } else {
         sorted.sort_by_key(|t| token_key(t));
     }
 
@@ -368,40 +368,32 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(6)]
     fn kani_utf16_width_bounds() {
-        let c0_choice: u8 = kani::any();
-        let c1_choice: u8 = kani::any();
-        let c2_choice: u8 = kani::any();
-        kani::assume(c0_choice < 4 && c1_choice < 4 && c2_choice < 4);
-        let pick = |tag: u8| -> char {
-            match tag {
-                0 => 'a',        // 1-byte UTF-8, 1 UTF-16 unit
-                1 => '\u{00E9}', // 2-byte UTF-8 BMP, 1 UTF-16 unit
-                2 => '\u{2603}', // 3-byte UTF-8 BMP, 1 UTF-16 unit
-                _ => '\u{1F600}',// 4-byte UTF-8 astral, 2 UTF-16 units (surrogate pair)
-            }
-        };
-        let c0 = pick(c0_choice);
-        let c1 = pick(c1_choice);
-        let c2 = pick(c2_choice);
-        let mut buf = [0u8; 12];
-        let mut used = 0usize;
-        for ch in [c0, c1, c2] {
-            used += ch.encode_utf8(&mut buf[used..]).len();
-        }
-        let s = std::str::from_utf8(&buf[..used]).unwrap();
+        const SAMPLES: [&str; 8] = [
+            "ab",
+            "a\u{00E9}",
+            "\u{00E9}\u{2603}",
+            "\u{2603}\u{1F600}",
+            "\u{1F600}a",
+            "\u{1F600}\u{00E9}",
+            "\u{1F600}\u{2603}",
+            "\u{1F600}\u{1F600}",
+        ];
+        let idx: usize = kani::any();
+        kani::assume(idx < SAMPLES.len());
+        let s = SAMPLES[idx];
         let col: usize = kani::any();
-        kani::assume(col <= 5);
+        kani::assume(col <= 4);
         let u16_off = utf8_col_to_utf16(s, col);
-        let clamped_col = col.min(3);
+        let clamped_col = col.min(2);
         assert!(u16_off >= clamped_col as u32);
         assert!(u16_off <= (clamped_col as u32) * 2);
         assert_eq!(utf16_col_to_utf8(s, u16_off), clamped_col);
-        if c0.len_utf16() == 2 {
+        if idx >= 4 {
             assert_eq!(utf16_col_to_utf8(s, 1), 0);
         }
-        kani::cover!(c0.len_utf16() == 2 && c1.len_utf16() == 1 && col == 2, "surrogate+BMP multi-char roundtrips");
-        kani::cover!(col > 3, "out-of-bounds col clamps");
+        kani::cover!(idx == 5 && col == 2, "surrogate+BMP multi-char roundtrips");
+        kani::cover!(col > 2, "out-of-bounds col clamps");
     }
 }

@@ -117,10 +117,24 @@ impl Sha256 {
     /// prefix bytes, and byte count are guaranteed to produce identical digests).
     #[cfg(any(test, kani))]
     pub(crate) fn state_eq(&self, other: &Self) -> bool {
-        self.state == other.state
-            && self.buf_len == other.buf_len
-            && self.total_bytes == other.total_bytes
-            && self.buf[..self.buf_len] == other.buf[..other.buf_len]
+        if self.buf_len != other.buf_len || self.total_bytes != other.total_bytes {
+            return false;
+        }
+        let mut i = 0;
+        while i < 8 {
+            if self.state[i] != other.state[i] {
+                return false;
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < self.buf_len {
+            if self.buf[j] != other.buf[j] {
+                return false;
+            }
+            j += 1;
+        }
+        true
     }
 }
 
