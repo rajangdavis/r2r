@@ -690,3 +690,235 @@ fn elf_relative_got_relocs_resolve_internal_ct_callees_and_reject_non_allowliste
     )
     .is_err());
 }
+
+#[test]
+fn x86_64_release_lto_rbp_gpr_tail_call_drop_glue_and_cold_unwrap_failed_passes() {
+    let cred_drop = concat!(
+        "0000000000074e30 <ct_target_b_credentials_drop>:\n",
+        "   74e30: 55                    pushq   %rbp\n",
+        "   74e31: 48 89 fd              movq    %rdi, %rbp\n",
+        "   74e34: c6 45 00 00           movb    $0x0, (%rbp)\n",
+        "   74e38: c6 45 01 00           movb    $0x0, 0x1(%rbp)\n",
+        "   74e3c: c6 45 02 00           movb    $0x0, 0x2(%rbp)\n",
+        "   74e40: c6 45 03 00           movb    $0x0, 0x3(%rbp)\n",
+        "   74e44: c6 45 04 00           movb    $0x0, 0x4(%rbp)\n",
+        "   74e48: c6 45 05 00           movb    $0x0, 0x5(%rbp)\n",
+        "   74e4c: c6 45 06 00           movb    $0x0, 0x6(%rbp)\n",
+        "   74e50: c6 45 07 00           movb    $0x0, 0x7(%rbp)\n",
+        "   74e54: 48 83 c5 08           addq    $0x8, %rbp\n",
+        "   74e58: 5d                    popq    %rbp\n",
+        "   74e59: e9 c2 bb ff ff        jmp     70a20 <core::ptr::drop_glue>\n",
+        "   74e5e: 48 8d 3d de 77 00 00  leaq    0x77de(%rip), %rdi\n",
+        "   74e65: ff 15 f0 7d 00 00     callq   *0x7df0(%rip) # <core::option::unwrap_failed>\n",
+        "   74e6b: 0f 0b                 ud2\n",
+        "   74e6d: 0f 0b                 ud2\n",
+        "   74e6f: cc                    int3\n",
+    );
+    let rep = verify_anti_dse_zeroize(cred_drop, "ct_target_b_credentials_drop", Arch::X86_64).unwrap();
+    assert!(rep.zero_store_evidence >= 8, "rep={rep:?}");
+}
+
+#[test]
+fn x86_64_frame_pointer_rbp_stack_spill_still_rejected() {
+    let fp_stack_ret = concat!(
+        "0000000000009000 <fp_spill>:\n",
+        "    9000: 55                    pushq   %rbp\n",
+        "    9001: 48 89 e5              movq    %rsp, %rbp\n",
+        "    9004: 48 c7 45 f8 00 00 00 00 movq  $0x0, -0x8(%rbp)\n",
+        "    900c: 48 c7 45 f0 01 00 00 00 movq  $0x1, -0x10(%rbp)\n",
+        "    9014: 5d                    popq    %rbp\n",
+        "    9015: c3                    retq\n",
+    );
+    let err = verify_anti_dse_zeroize(fp_stack_ret, "fp_spill", Arch::X86_64).unwrap_err();
+    assert!(err.contains("anti-DSE violation"), "err={err}");
+
+    let fp_stack_tail_drop = concat!(
+        "0000000000009040 <fp_spill_drop>:\n",
+        "    9040: 55                    pushq   %rbp\n",
+        "    9041: 48 89 e5              movq    %rsp, %rbp\n",
+        "    9044: 48 c7 45 f8 00 00 00 00 movq  $0x0, -0x8(%rbp)\n",
+        "    904c: 48 c7 45 f0 01 00 00 00 movq  $0x1, -0x10(%rbp)\n",
+        "    9054: 5d                    popq    %rbp\n",
+        "    9055: e9 c6 79 06 00        jmp     70a20 <core::ptr::drop_glue>\n",
+    );
+    assert!(verify_anti_dse_zeroize(fp_stack_tail_drop, "fp_spill_drop", Arch::X86_64).is_err());
+
+    let fp_intel = concat!(
+        "0000000000009080 <fp_spill_intel>:\n",
+        "    9080: 55                    push    rbp\n",
+        "    9081: 48 89 e5              mov     rbp, rsp\n",
+        "    9084: 48 c7 45 f8 00 00 00 00 mov   qword ptr [rbp - 8], 0\n",
+        "    908c: 48 c7 45 f0 01 00 00 00 mov   qword ptr [rbp - 16], 1\n",
+        "    9094: 5d                    pop     rbp\n",
+        "    9095: c3                    ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(fp_intel, "fp_spill_intel", Arch::X86_64).is_err());
+
+    let fp_lea = concat!(
+        "00000000000090c0 <fp_spill_lea>:\n",
+        "    90c0: 55                    pushq   %rbp\n",
+        "    90c1: 48 8d 6c 24 20        leaq    0x20(%rsp), %rbp\n",
+        "    90c6: 48 c7 45 f8 00 00 00 00 movq  $0x0, -0x8(%rbp)\n",
+        "    90ce: 48 c7 45 f0 01 00 00 00 movq  $0x1, -0x10(%rbp)\n",
+        "    90d6: 5d                    popq    %rbp\n",
+        "    90d7: c3                    retq\n",
+    );
+    assert!(verify_anti_dse_zeroize(fp_lea, "fp_spill_lea", Arch::X86_64).is_err());
+
+    let fp_enter = concat!(
+        "00000000000090e0 <fp_spill_enter>:\n",
+        "    90e0: c8 10 00 00           enter   $0x10, $0x0\n",
+        "    90e4: 48 c7 45 f8 00 00 00 00 movq  $0x0, -0x8(%rbp)\n",
+        "    90ec: 48 c7 45 f0 01 00 00 00 movq  $0x1, -0x10(%rbp)\n",
+        "    90f4: c9                    leave\n",
+        "    90f5: c3                    retq\n",
+    );
+    assert!(verify_anti_dse_zeroize(fp_enter, "fp_spill_enter", Arch::X86_64).is_err());
+}
+
+#[test]
+fn x86_64_reachable_call_after_rbp_wipe_before_retq_still_rejected() {
+    let reachable_other = concat!(
+        "0000000000009100 <wiped_before_call>:\n",
+        "    9100: 55                    pushq   %rbp\n",
+        "    9101: 48 89 fd              movq    %rdi, %rbp\n",
+        "    9104: c6 45 00 00           movb    $0x0, (%rbp)\n",
+        "    9108: e8 10 00 00 00        callq   911d <other_fn>\n",
+        "    910d: 5d                    popq    %rbp\n",
+        "    910e: c3                    retq\n",
+    );
+    assert!(verify_anti_dse_zeroize(reachable_other, "wiped_before_call", Arch::X86_64).is_err());
+
+    let reachable_unwrap = concat!(
+        "0000000000009140 <wiped_before_unwrap>:\n",
+        "    9140: 55                    pushq   %rbp\n",
+        "    9141: 48 89 fd              movq    %rdi, %rbp\n",
+        "    9144: c6 45 00 00           movb    $0x0, (%rbp)\n",
+        "    9148: ff 15 f0 7d 00 00     callq   *0x7df0(%rip) # <core::option::unwrap_failed>\n",
+        "    914e: 5d                    popq    %rbp\n",
+        "    914f: c3                    retq\n",
+    );
+    assert!(verify_anti_dse_zeroize(reachable_unwrap, "wiped_before_unwrap", Arch::X86_64).is_err());
+}
+
+#[test]
+fn x86_64_stripped_wipe_mutant_with_tail_call_drop_glue_and_cold_unwrap_failed_rejected() {
+    let stripped = concat!(
+        "0000000000074e30 <ct_target_b_credentials_drop>:\n",
+        "   74e30: 55                    pushq   %rbp\n",
+        "   74e31: 48 89 fd              movq    %rdi, %rbp\n",
+        "   74e54: 48 83 c5 08           addq    $0x8, %rbp\n",
+        "   74e58: 5d                    popq    %rbp\n",
+        "   74e59: e9 c2 bb ff ff        jmp     70a20 <core::ptr::drop_glue>\n",
+        "   74e5e: 48 8d 3d de 77 00 00  leaq    0x77de(%rip), %rdi\n",
+        "   74e65: ff 15 f0 7d 00 00     callq   *0x7df0(%rip) # <core::option::unwrap_failed>\n",
+        "   74e6b: 0f 0b                 ud2\n",
+        "   74e6d: 0f 0b                 ud2\n",
+        "   74e6f: cc                    int3\n",
+    );
+    let err = verify_anti_dse_zeroize(stripped, "ct_target_b_credentials_drop", Arch::X86_64).unwrap_err();
+    assert!(err.contains("anti-DSE violation"), "err={err}");
+}
+
+#[test]
+fn early_exit_plus_live_tail_call_and_trailing_cold_trap_fails_closed_on_x86_64_and_aarch64() {
+    // Early retq + live callq <other_fn> + jmp <drop_glue> + cold unwrap_failed/ud2 MUST fail closed.
+    let early_ret_live_tail = concat!(
+        "0000000000009200 <early_ret_bypass>:\n",
+        "    9200: 55                    pushq   %rbp\n",
+        "    9201: 48 89 fd              movq    %rdi, %rbp\n",
+        "    9204: c6 45 00 00           movb    $0x0, (%rbp)\n",
+        "    9208: 85 f6                 testl   %esi, %esi\n",
+        "    920a: 75 04                 jne     9210 <early_ret_bypass+0x10>\n",
+        "    920c: 5d                    popq    %rbp\n",
+        "    920d: c3                    retq\n",
+        "    9210: e8 50 00 00 00        callq   9265 <other_fn>\n",
+        "    9215: 5d                    popq    %rbp\n",
+        "    9216: e9 05 78 06 00        jmp     70a20 <core::ptr::drop_glue>\n",
+        "    921b: ff 15 f0 7d 00 00     callq   *0x7df0(%rip) # <core::option::unwrap_failed>\n",
+        "    9221: 0f 0b                 ud2\n",
+    );
+    assert!(verify_anti_dse_zeroize(early_ret_live_tail, "early_ret_bypass", Arch::X86_64).is_err());
+
+    // Early external tail-call jmp <drop_in_place> + live callq <other_fn> + jmp <drop_glue> + ud2 MUST fail closed.
+    let early_jmp_live_tail = concat!(
+        "0000000000009280 <early_jmp_bypass>:\n",
+        "    9280: c6 07 00              movb    $0x0, (%rdi)\n",
+        "    9283: 85 f6                 testl   %esi, %esi\n",
+        "    9285: 75 05                 jne     928c <early_jmp_bypass+0xc>\n",
+        "    9287: e9 94 77 06 00        jmp     70a20 <core::ptr::drop_in_place>\n",
+        "    928c: e8 50 00 00 00        callq   92e1 <other_fn>\n",
+        "    9291: e9 8a 77 06 00        jmp     70a20 <core::ptr::drop_glue>\n",
+        "    9296: ff 15 f0 7d 00 00     callq   *0x7df0(%rip) # <core::option::unwrap_failed>\n",
+        "    929c: 0f 0b                 ud2\n",
+    );
+    assert!(verify_anti_dse_zeroize(early_jmp_live_tail, "early_jmp_bypass", Arch::X86_64).is_err());
+
+    // Early retq + live noreturn non-panic callq <leak_and_exit> + ud2 MUST fail closed.
+    let early_ret_noreturn_other = concat!(
+        "0000000000009300 <noreturn_other_bypass>:\n",
+        "    9300: c6 07 00              movb    $0x0, (%rdi)\n",
+        "    9303: 75 01                 jne     9306 <noreturn_other_bypass+0x6>\n",
+        "    9305: c3                    retq\n",
+        "    9306: e8 40 00 00 00        callq   934b <leak_and_exit>\n",
+        "    930b: 0f 0b                 ud2\n",
+    );
+    assert!(verify_anti_dse_zeroize(early_ret_noreturn_other, "noreturn_other_bypass", Arch::X86_64).is_err());
+
+    // Post-retq block jumping back into body with trailing int3 padding MUST fail closed.
+    let jump_back_with_int3 = concat!(
+        "0000000000009340 <jump_back_int3>:\n",
+        "    9340: c6 07 00              movb    $0x0, (%rdi)\n",
+        "    9343: c3                    retq\n",
+        "    9344: c6 07 01              movb    $0x1, (%rdi)\n",
+        "    9347: eb fa                 jmp     9343 <jump_back_int3+0x3>\n",
+        "    9349: cc                    int3\n",
+    );
+    assert!(verify_anti_dse_zeroize(jump_back_with_int3, "jump_back_int3", Arch::X86_64).is_err());
+
+    // AArch64 valid tail-call b <drop_glue> + cold unwrap_failed/brk passes, while early ret + live bl <other_fn> + b <drop_glue> fails closed.
+    let arm_valid_tail = concat!(
+        "000000000000a000 <arm_cred_drop>:\n",
+        "    a000: aa0003fd      mov     x29, x0\n",
+        "    a004: f90003bf      str     xzr, [x29]\n",
+        "    a008: 14001000      b       e008 <core::ptr::drop_glue>\n",
+        "    a00c: 94002000      bl      1200c <core::option::unwrap_failed>\n",
+        "    a010: d4200020      brk     #0x1\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_valid_tail, "arm_cred_drop", Arch::AArch64).is_ok());
+
+    let arm_fp_spill = concat!(
+        "000000000000a020 <arm_fp_spill>:\n",
+        "    a020: 910003fd      mov     fp, sp\n",
+        "    a024: f81f83bf      stur    xzr, [fp, #-8]\n",
+        "    a028: f81f03a1      stur    x1, [fp, #-16]\n",
+        "    a02c: d65f03c0      ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_fp_spill, "arm_fp_spill", Arch::AArch64).is_err());
+
+    let arm_bypass = concat!(
+        "000000000000a040 <arm_bypass>:\n",
+        "    a040: f900001f      str     xzr, [x0]\n",
+        "    a044: b4000041      cbz     x1, a04c <arm_bypass+0xc>\n",
+        "    a048: d65f03c0      ret\n",
+        "    a04c: 94000100      bl      a44c <other_fn>\n",
+        "    a050: 14001000      b       e050 <core::ptr::drop_glue>\n",
+        "    a054: 94002000      bl      12054 <core::option::unwrap_failed>\n",
+        "    a058: d4200020      brk     #0x1\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_bypass, "arm_bypass", Arch::AArch64).is_err());
+
+    // Post-ret cold unwrap_failed + DWARF EH cleanup pad (drop_glue + panic_cannot_unwind + ud2) passes.
+    let eh_cleanup_pad = concat!(
+        "0000000000075400 <drop_with_eh_pad>:\n",
+        "   75400: c6 07 00              movb    $0x0, (%rdi)\n",
+        "   75403: c3                    retq\n",
+        "   75404: ff 15 05 7f 00 00     callq   *0x7f05(%rip) # <core::option::unwrap_failed>\n",
+        "   7540a: 0f 0b                 ud2\n",
+        "   7540c: 48 8b 7c 24 28        movq    0x28(%rsp), %rdi\n",
+        "   75411: e8 82 b5 ff ff        callq   70998 <core::ptr::drop_glue>\n",
+        "   75416: ff 15 24 7f 00 00     callq   *0x7f24(%rip) # <core::panicking::panic_cannot_unwind>\n",
+        "   7541c: 0f 0b                 ud2\n",
+    );
+    assert!(verify_anti_dse_zeroize(eh_cleanup_pad, "drop_with_eh_pad", Arch::X86_64).is_ok());
+}
