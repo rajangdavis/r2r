@@ -880,7 +880,7 @@ fn early_exit_plus_live_tail_call_and_trailing_cold_trap_fails_closed_on_x86_64_
     let arm_valid_tail = concat!(
         "000000000000a000 <arm_cred_drop>:\n",
         "    a000: aa0003fd      mov     x29, x0\n",
-        "    a004: f90003bf      str     xzr, [x29]\n",
+        "    a004: 390003bf      strb    wzr, [x29]\n",
         "    a008: 14001000      b       e008 <core::ptr::drop_glue>\n",
         "    a00c: 94002000      bl      1200c <core::option::unwrap_failed>\n",
         "    a010: d4200020      brk     #0x1\n",
@@ -921,4 +921,192 @@ fn early_exit_plus_live_tail_call_and_trailing_cold_trap_fails_closed_on_x86_64_
         "   7541c: 0f 0b                 ud2\n",
     );
     assert!(verify_anti_dse_zeroize(eh_cleanup_pad, "drop_with_eh_pad", Arch::X86_64).is_ok());
+}
+
+#[test]
+fn x86_64_btreemap_root_null_before_free_rejected() {
+    // Exact CI Mutant 2: BTreeMap::drop clears self.root = None (movq $0x0, (%rdi)) before free, no buffer wipe.
+    let mutant2 = concat!(
+        "0000000000074e30 <ct_target_b_credentials_drop>:\n",
+        "   74e30: 48 c7 07 00 00 00 00  movq    $0x0, (%rdi)\n",
+        "   74e37: 4c 8b 35 b0 7d 00 00  movq    0x7db0(%rip), %r14 # 7cbf0 <free>\n",
+        "   74e3e: 41 ff d6              callq   *%r14\n",
+        "   74e41: ff 25 58 7c 00 00     jmpq    *0x7c58(%rip) # 7caa0 <free>\n",
+        "   74e47: c3                    retq\n",
+    );
+    let err = verify_anti_dse_zeroize(mutant2, "ct_target_b_credentials_drop", Arch::X86_64).unwrap_err();
+    assert!(err.contains("anti-DSE violation"), "err={err}");
+
+    // Two scalar header clears (ptr = null, len = 0) before free MUST also fail closed.
+    let ptr_and_len_null = concat!(
+        "0000000000074e60 <ct_target_b_credentials_drop>:\n",
+        "   74e60: 48 c7 07 00 00 00 00  movq    $0x0, (%rdi)\n",
+        "   74e67: 48 c7 47 10 00 00 00 00 movq  $0x0, 0x10(%rdi)\n",
+        "   74e6f: e8 10 00 00 00        callq   74e84 <free@plt>\n",
+        "   74e74: c3                    retq\n",
+    );
+    let err2 = verify_anti_dse_zeroize(ptr_and_len_null, "ct_target_b_credentials_drop", Arch::X86_64).unwrap_err();
+    assert!(err2.contains("anti-DSE violation"), "err2={err2}");
+}
+
+#[test]
+fn aarch64_single_word_null_before_free_rejected() {
+    let arm_ptr_null = concat!(
+        "000000000000a100 <arm_cred_drop>:\n",
+        "    a100: f900001f      str     xzr, [x0]\n",
+        "    a104: 94000020      bl      a184 <free>\n",
+        "    a108: d65f03c0      ret\n",
+    );
+    let err = verify_anti_dse_zeroize(arm_ptr_null, "arm_cred_drop", Arch::AArch64).unwrap_err();
+    assert!(err.contains("anti-DSE violation"), "err={err}");
+}
+
+#[test]
+fn real_byte_wipe_and_multiword_key_wipe_before_free_or_drop_glue_pass() {
+    let byte_wipe_free = concat!(
+        "0000000000074f00 <cred_drop_byte_free>:\n",
+        "   74f00: 55                    pushq   %rbp\n",
+        "   74f01: 48 89 fd              movq    %rdi, %rbp\n",
+        "   74f04: c6 45 00 00           movb    $0x0, (%rbp)\n",
+        "   74f08: e8 10 00 00 00        callq   74f1d <free@plt>\n",
+        "   74f0d: 5d                    popq    %rbp\n",
+        "   74f0e: c3                    retq\n",
+    );
+    assert!(verify_anti_dse_zeroize(byte_wipe_free, "cred_drop_byte_free", Arch::X86_64).is_ok());
+
+    let byte_wipe_drop_glue = concat!(
+        "0000000000074f40 <cred_drop_byte_glue>:\n",
+        "   74f40: 55                    pushq   %rbp\n",
+        "   74f41: 48 89 fd              movq    %rdi, %rbp\n",
+        "   74f44: c6 45 00 00           movb    $0x0, (%rbp)\n",
+        "   74f48: 5d                    popq    %rbp\n",
+        "   74f49: e9 10 00 00 00        jmp     74f5e <core::ptr::drop_glue>\n",
+    );
+    assert!(verify_anti_dse_zeroize(byte_wipe_drop_glue, "cred_drop_byte_glue", Arch::X86_64).is_ok());
+
+    // 32-byte key wipe using 4x movq $0x0 before free MUST pass.
+    let multiword_wipe_free = concat!(
+        "0000000000074f80 <cred_drop_32b_qwords>:\n",
+        "   74f80: 48 c7 07 00 00 00 00  movq    $0x0, (%rdi)\n",
+        "   74f87: 48 c7 47 08 00 00 00 00 movq  $0x0, 0x8(%rdi)\n",
+        "   74f8f: 48 c7 47 10 00 00 00 00 movq  $0x0, 0x10(%rdi)\n",
+        "   74f97: 48 c7 47 18 00 00 00 00 movq  $0x0, 0x18(%rdi)\n",
+        "   74f9f: e8 10 00 00 00        callq   74fb4 <free@plt>\n",
+        "   74fa4: c3                    retq\n",
+    );
+    assert!(verify_anti_dse_zeroize(multiword_wipe_free, "cred_drop_32b_qwords", Arch::X86_64).is_ok());
+
+    // Intel byte wipe & SIMD wipe before free MUST pass.
+    let intel_byte_wipe_free = concat!(
+        "0000000000074fc0 <cred_drop_intel_byte>:\n",
+        "   74fc0: c6 07 00              mov     byte ptr [rdi], 0\n",
+        "   74fc3: e8 10 00 00 00        call    74fd8 <free@plt>\n",
+        "   74fc8: c3                    ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(intel_byte_wipe_free, "cred_drop_intel_byte", Arch::X86_64).is_ok());
+
+    let simd_wipe_free = concat!(
+        "0000000000075000 <cred_drop_simd_free>:\n",
+        "   75000: 0f 57 c0              xorps   xmm0, xmm0\n",
+        "   75003: 0f 11 07              movups  xmmword ptr [rdi], xmm0\n",
+        "   75006: e8 10 00 00 00        call    7501b <free@plt>\n",
+        "   7500b: c3                    ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(simd_wipe_free, "cred_drop_simd_free", Arch::X86_64).is_ok());
+}
+
+#[test]
+fn aarch64_stp_scalar_header_null_rejected_and_neon_vec_pair_wipe_passes() {
+    // ARM64 BTreeMap::drop merges self.root = None + self.length = 0 into one scalar stp xzr, xzr, [x0] before free: MUST fail closed.
+    let arm_stp_xzr_free = concat!(
+        "000000000000a200 <arm_btreemap_drop>:\n",
+        "    a200: a9007c1f      stp     xzr, xzr, [x0]\n",
+        "    a204: 94000020      bl      a284 <free>\n",
+        "    a208: d65f03c0      ret\n",
+    );
+    let err = verify_anti_dse_zeroize(arm_stp_xzr_free, "arm_btreemap_drop", Arch::AArch64).unwrap_err();
+    assert!(err.contains("anti-DSE violation"), "err={err}");
+
+    // Zeroed GPR pair stp x8, x8, [x0] before free MUST also fail closed.
+    let arm_stp_gpr_free = concat!(
+        "000000000000a240 <arm_btreemap_gpr_drop>:\n",
+        "    a240: d2800008      mov     x8, #0x0\n",
+        "    a244: a9002008      stp     x8, x8, [x0]\n",
+        "    a248: 94000020      bl      a2c8 <free>\n",
+        "    a24c: d65f03c0      ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_stp_gpr_free, "arm_btreemap_gpr_drop", Arch::AArch64).is_err());
+
+    // Mixed nonzero pair stores (stp xzr, x1 or stp q0, q1) MUST fail closed.
+    let arm_mixed_stp = concat!(
+        "000000000000a280 <arm_mixed_stp>:\n",
+        "    a280: a900041f      stp     xzr, x1, [x0]\n",
+        "    a284: d65f03c0      ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_mixed_stp, "arm_mixed_stp", Arch::AArch64).is_err());
+
+    let arm_mixed_vec_stp = concat!(
+        "000000000000a2a0 <arm_mixed_vec_stp>:\n",
+        "    a2a0: 4f000400      movi    v0.16b, #0x0\n",
+        "    a2a4: ad000400      stp     q0, q1, [x0]\n",
+        "    a2a8: d65f03c0      ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_mixed_vec_stp, "arm_mixed_vec_stp", Arch::AArch64).is_err());
+
+    // 32-byte NEON vector-pair wipe (movi v0.16b, #0x0; stp q0, q0, [x0]) before free MUST pass.
+    let arm_vec_stp_free = concat!(
+        "000000000000a300 <arm_key32_vec_drop>:\n",
+        "    a300: 4f000400      movi    v0.16b, #0x0\n",
+        "    a304: ad000000      stp     q0, q0, [x0]\n",
+        "    a308: 94000020      bl      a388 <free>\n",
+        "    a30c: d65f03c0      ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_vec_stp_free, "arm_key32_vec_drop", Arch::AArch64).is_ok());
+
+    // 32-byte 4-word scalar wipe (2x stp xzr, xzr) before free MUST pass.
+    let arm_key32_scalar_stp = concat!(
+        "000000000000a340 <arm_key32_scalar_drop>:\n",
+        "    a340: a9007c1f      stp     xzr, xzr, [x0]\n",
+        "    a344: a9017c1f      stp     xzr, xzr, [x0, #16]\n",
+        "    a348: 94000020      bl      a3c8 <free>\n",
+        "    a34c: d65f03c0      ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_key32_scalar_stp, "arm_key32_scalar_drop", Arch::AArch64).is_ok());
+}
+
+#[test]
+fn stack_slot_zero_spills_plus_header_null_before_free_rejected_on_x86_64_and_aarch64() {
+    // 1 heap pointer-null + 2 unrelated stack-slot zero stores (trailing_zero_stores == 3, nonstack == 1) + free MUST fail closed.
+    let x86_ptr_null_plus_stack_spills = concat!(
+        "0000000000075100 <cred_drop_stack_spill_bypass>:\n",
+        "   75100: 48 c7 07 00 00 00 00  movq    $0x0, (%rdi)\n",
+        "   75107: 48 c7 44 24 08 00 00 00 00 movq $0x0, 0x8(%rsp)\n",
+        "   75110: 48 c7 44 24 10 00 00 00 00 movq $0x0, 0x10(%rsp)\n",
+        "   75119: e8 10 00 00 00        callq   7512e <free@plt>\n",
+        "   7511e: c3                    retq\n",
+    );
+    let err = verify_anti_dse_zeroize(x86_ptr_null_plus_stack_spills, "cred_drop_stack_spill_bypass", Arch::X86_64).unwrap_err();
+    assert!(err.contains("anti-DSE violation"), "err={err}");
+
+    // Intel-syntax 2x qword header clear (root + len) + stack SIMD spill before free MUST fail closed.
+    let intel_qword_header_plus_stack_simd = concat!(
+        "0000000000075140 <cred_drop_intel_qword_bypass>:\n",
+        "   75140: 48 c7 07 00 00 00 00  mov     qword ptr [rdi], 0\n",
+        "   75147: 48 c7 47 10 00 00 00 00 mov   qword ptr [rdi + 0x10], 0\n",
+        "   7514f: 0f 57 c0              xorps   xmm0, xmm0\n",
+        "   75152: 0f 11 04 24           movups  xmmword ptr [rsp], xmm0\n",
+        "   75156: e8 10 00 00 00        call    7516b <free@plt>\n",
+        "   7515b: c3                    ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(intel_qword_header_plus_stack_simd, "cred_drop_intel_qword_bypass", Arch::X86_64).is_err());
+
+    // AArch64 1x str xzr, [x0] + stack stp xzr, xzr, [sp] before free MUST fail closed.
+    let arm_ptr_null_plus_stack_stp = concat!(
+        "000000000000a380 <arm_stack_spill_bypass>:\n",
+        "    a380: f900001f      str     xzr, [x0]\n",
+        "    a384: a9007fff      stp     xzr, xzr, [sp]\n",
+        "    a388: 94000020      bl      a408 <free>\n",
+        "    a38c: d65f03c0      ret\n",
+    );
+    assert!(verify_anti_dse_zeroize(arm_ptr_null_plus_stack_stp, "arm_stack_spill_bypass", Arch::AArch64).is_err());
 }

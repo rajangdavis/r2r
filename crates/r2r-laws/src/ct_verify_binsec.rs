@@ -143,7 +143,7 @@ pub fn verify_anti_dse_zeroize(disasm: &str, symbol: &str, arch: Arch) -> Result
     let (min_pc, max_pc) = (insns[0].pc, insns[insns.len() - 1].pc);
     let has_fp = match arch { Arch::X86_64 => has_x86_frame_pointer(&insns), Arch::AArch64 => has_aarch64_frame_pointer(&insns) };
     let (mut explicit_zeroize_calls, mut trailing_zero_stores, mut nonstack_zero_stores) = (0usize, 0usize, 0usize);
-    let mut stack_clobber_pending = false;
+    let (mut stack_clobber_pending, mut seen_dealloc_cleanup, mut strong_buffer_wipe) = (false, false, false);
     let mut x86_zero_regs: Vec<String> = Vec::new();
     let (mut arm_zero_vecs, mut arm_zero_gprs): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
     let mut rip_sym_regs: Vec<(String, String)> = Vec::new();
@@ -155,11 +155,11 @@ pub fn verify_anti_dse_zeroize(disasm: &str, symbol: &str, arch: Arch) -> Result
             || (is_uncond_jump(&insn.mnemonic, arch) && !is_intra_function_jump(insn, symbol, min_pc, max_pc));
         if is_call {
             match classify_dse_call(insn, arch, &x86_zero_regs, &arm_zero_gprs, &rip_sym_regs) {
-                CallKind::ExplicitZeroize => explicit_zeroize_calls += 1,
-                CallKind::VerifiedMemsetZero => { trailing_zero_stores += 1; nonstack_zero_stores += 1; stack_clobber_pending = false; }
+                CallKind::ExplicitZeroize => { explicit_zeroize_calls += 1; strong_buffer_wipe = true; }
+                CallKind::VerifiedMemsetZero => { trailing_zero_stores += 1; nonstack_zero_stores += 1; stack_clobber_pending = false; strong_buffer_wipe = true; }
                 CallKind::CompilerFence => {}
-                CallKind::DeallocCleanup => { if nonstack_zero_stores > 0 { stack_clobber_pending = false; } }
-                CallKind::OtherCall => { trailing_zero_stores = 0; nonstack_zero_stores = 0; stack_clobber_pending = false; }
+                CallKind::DeallocCleanup => { seen_dealloc_cleanup = true; if nonstack_zero_stores > 0 { stack_clobber_pending = false; } }
+                CallKind::OtherCall => { trailing_zero_stores = 0; nonstack_zero_stores = 0; stack_clobber_pending = false; strong_buffer_wipe = false; }
             }
             clobber_caller_saved(arch, &mut x86_zero_regs, &mut arm_zero_vecs, &mut arm_zero_gprs);
             if arch == Arch::X86_64 {
@@ -188,14 +188,14 @@ pub fn verify_anti_dse_zeroize(disasm: &str, symbol: &str, arch: Arch) -> Result
                     if is_x86_stos(&insn.mnemonic) || !is_x86_stack_mem_op(&insn.operands, has_fp) {
                         nonstack_zero_stores += 1;
                         stack_clobber_pending = false;
+                        if is_x86_strong_buffer_wipe(insn) { strong_buffer_wipe = true; }
                     }
                 } else if is_x86_nonzero_mem_store(insn, &x86_zero_regs) {
                     trailing_zero_stores = 0;
                     if is_x86_stack_mem_op(&insn.operands, has_fp) {
                         if nonstack_zero_stores > 0 { stack_clobber_pending = true; }
                     } else {
-                        nonstack_zero_stores = 0;
-                        stack_clobber_pending = false;
+                        nonstack_zero_stores = 0; stack_clobber_pending = false; strong_buffer_wipe = false;
                     }
                 }
             }
@@ -210,30 +210,33 @@ pub fn verify_anti_dse_zeroize(disasm: &str, symbol: &str, arch: Arch) -> Result
                 } else {
                     for clob in aarch64_clobbered_gprs(insn) { arm_zero_gprs.retain(|&g| g != clob); }
                 }
-                if is_aarch64_zr_store(insn)
+                if is_aarch64_gpr_zero_store(insn, &arm_zero_gprs)
                     || (insn.mnemonic == "dc" && insn.operands.to_ascii_lowercase().contains("zva"))
                     || aarch64_vec_store_uses_zero(insn, &arm_zero_vecs)
-                    || aarch64_gpr_store_uses_zero(insn, &arm_zero_gprs)
                 {
-                    trailing_zero_stores += 1;
+                    let n = if insn.mnemonic == "stp" { 2 } else { 1 };
+                    trailing_zero_stores += n;
                     if !is_aarch64_stack_mem_op(&insn.operands, has_fp) {
-                        nonstack_zero_stores += 1;
+                        nonstack_zero_stores += n;
                         stack_clobber_pending = false;
+                        if is_aarch64_strong_buffer_wipe(insn, &arm_zero_vecs) { strong_buffer_wipe = true; }
                     }
                 } else if is_aarch64_nonzero_mem_store(insn) {
                     trailing_zero_stores = 0;
                     if is_aarch64_stack_mem_op(&insn.operands, has_fp) {
                         if nonstack_zero_stores > 0 { stack_clobber_pending = true; }
                     } else {
-                        nonstack_zero_stores = 0;
-                        stack_clobber_pending = false;
+                        nonstack_zero_stores = 0; stack_clobber_pending = false; strong_buffer_wipe = false;
                     }
                 }
             }
         }
     }
     if stack_clobber_pending { nonstack_zero_stores = 0; }
-    let zero_store_evidence = explicit_zeroize_calls + trailing_zero_stores.max(nonstack_zero_stores);
+    let mut zero_store_evidence = explicit_zeroize_calls + trailing_zero_stores.max(nonstack_zero_stores);
+    if seen_dealloc_cleanup && explicit_zeroize_calls == 0 && !strong_buffer_wipe && nonstack_zero_stores <= 2 {
+        zero_store_evidence = 0;
+    }
     if zero_store_evidence == 0 {
         let preview: Vec<String> = insns.iter().take(32).map(|i| {
             if i.operands.is_empty() { i.mnemonic.clone() } else { format!("{} {}", i.mnemonic, i.operands) }
@@ -510,11 +513,13 @@ fn x86_mem_store_src_reg(insn: &Insn) -> Option<String> {
     else { None }
 }
 
-fn is_aarch64_zr_store(insn: &Insn) -> bool {
+fn is_aarch64_gpr_zero_store(insn: &Insn, zero_gprs: &[u8]) -> bool {
     if !matches!(insn.mnemonic.as_str(), "str" | "strb" | "strh" | "stur" | "sturb" | "sturh" | "stp") { return false; }
     let low = insn.operands.to_ascii_lowercase();
-    let before_mem = low.split('[').next().unwrap_or(&low);
-    before_mem.contains("xzr") || before_mem.contains("wzr")
+    let Some((before, _)) = low.split_once('[') else { return false; };
+    let mut toks = before.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty());
+    let is_z = |t: &str| matches!(t, "xzr" | "wzr") || aarch64_gpr_idx(t).is_some_and(|i| zero_gprs.contains(&i));
+    toks.next().is_some_and(|f| is_z(f) && toks.all(is_z))
 }
 
 fn is_aarch64_nonzero_mem_store(insn: &Insn) -> bool {
@@ -561,23 +566,33 @@ fn aarch64_clobbered_vecs(insn: &Insn) -> Vec<u8> {
 }
 
 fn aarch64_clobbered_gprs(insn: &Insn) -> Vec<u8> {
-    if matches!(insn.mnemonic.as_str(), "str" | "strb" | "strh" | "stur" | "stp" | "st1" | "stlr" | "cmp" | "cmn" | "tst") { return Vec::new(); }
+    if matches!(insn.mnemonic.as_str(), "str" | "strb" | "strh" | "stur" | "sturb" | "sturh" | "stp" | "st1" | "stlr" | "cmp" | "cmn" | "tst" | "cbz" | "cbnz" | "tbz" | "tbnz") { return Vec::new(); }
     let count = if insn.mnemonic == "ldp" { 2 } else { 1 };
     insn.operands.split(',').map(str::trim).take(count).filter_map(aarch64_gpr_idx).collect()
 }
 
 fn aarch64_vec_store_uses_zero(insn: &Insn, zero_vecs: &[u8]) -> bool {
     if zero_vecs.is_empty() || !matches!(insn.mnemonic.as_str(), "str" | "stur" | "stp") { return false; }
-    let low = insn.operands.to_ascii_lowercase();
-    low.contains('[') && low.split('[').next().unwrap_or(&low)
-        .split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty())
-        .any(|t| aarch64_vec_idx(t).is_some_and(|idx| zero_vecs.contains(&idx)))
+    let Some((before, _)) = insn.operands.split_once('[') else { return false; };
+    let mut toks = before.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty());
+    let is_z = |t: &str| aarch64_vec_idx(t).is_some_and(|idx| zero_vecs.contains(&idx));
+    toks.next().is_some_and(|f| is_z(f) && toks.all(is_z))
 }
 
-fn aarch64_gpr_store_uses_zero(insn: &Insn, zero_gprs: &[u8]) -> bool {
-    if zero_gprs.is_empty() || !matches!(insn.mnemonic.as_str(), "str" | "strb" | "strh" | "stur" | "sturb" | "sturh" | "stp") { return false; }
-    let low = insn.operands.to_ascii_lowercase();
-    low.contains('[') && low.split('[').next().unwrap_or(&low)
-        .split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty())
-        .any(|t| aarch64_gpr_idx(t).is_some_and(|idx| zero_gprs.contains(&idx)))
+fn is_x86_strong_buffer_wipe(insn: &Insn) -> bool {
+    let (m, low) = (insn.mnemonic.as_str(), strip_objdump_comment(&insn.operands).to_ascii_lowercase());
+    let byte_gpr = split_two_operands(&low).is_some_and(|(a, b)| {
+        a.contains('[') && matches!(b, "al" | "bl" | "cl" | "dl" | "sil" | "dil" | "bpl" | "spl"
+            | "r8b" | "r9b" | "r10b" | "r11b" | "r12b" | "r13b" | "r14b" | "r15b")
+    });
+    is_x86_stos(m) || m == "movb" || low.contains("byte ptr") || byte_gpr
+        || matches!(m, "movaps" | "movups" | "movdqa" | "movdqu" | "movntdq")
+        || m.starts_with("vmovdqu") || m.starts_with("vmovdqa") || m.starts_with("vmovaps") || m.starts_with("vmovups") || m.starts_with("vmovntdq")
+        || (matches!(m, "movq" | "vmovq") && low.contains("xmm"))
+}
+
+fn is_aarch64_strong_buffer_wipe(insn: &Insn, arm_zero_vecs: &[u8]) -> bool {
+    matches!(insn.mnemonic.as_str(), "strb" | "sturb")
+        || (insn.mnemonic == "dc" && insn.operands.to_ascii_lowercase().contains("zva"))
+        || aarch64_vec_store_uses_zero(insn, arm_zero_vecs)
 }
